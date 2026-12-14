@@ -1,0 +1,336 @@
+import { Account, Asset, Keypair, Memo, Operation, StrKey, Transaction, TransactionBuilder, rpc, xdr } from '@stellar/stellar-sdk';
+import type { Logger } from 'pino';
+import type { Pool } from 'pg';
+import { withTx } from '@obiba/db';
+import { publishUserEvents, type EventPublisher } from '@obiba/domain';
+
+export interface HolderState {
+  exists: boolean;
+  native: bigint;
+  trustline: boolean;
+  authorized: boolean;
+  usdc: bigint;
+}
+
+export type Sent = 'pending' | 'duplicate' | 'retry' | 'rejected';
+
+export interface TxStatus {
+  state: 'success' | 'failed' | 'missing';
+  ledger: number | null;
+  fee: bigint | null;
+  closeTime: number;
+}
+
+export type WithdrawalRoute = 'direct' | 'intents';
+
+export interface BuildInput {
+  destination: string;
+  memo: { type: 'text' | 'id'; value: string } | null;
+  stroops: bigint;
+  ttlSeconds: number;
+  route: WithdrawalRoute;
+}
+
+export interface WithdrawalChain {
+  readonly funder: string;
+  readonly routes: WithdrawalRoute[];
+  holder(account: string, route: WithdrawalRoute): Promise<HolderState>;
+  build(input: BuildInput): Promise<{ envelope: string; hash: string; validUntil: number }>;
+  send(envelope: string): Promise<Sent>;
+  status(hash: string): Promise<TxStatus>;
+}
+
+const PASSPHRASE = { testnet: 'Test SDF Network ; September 2015', mainnet: 'Public Global Stellar Network ; September 2015' } as const;
+
+export class RpcWithdrawalChain implements WithdrawalChain {
+  readonly funder: string;
+  readonly routes: WithdrawalRoute[];
+  private readonly assets: Record<WithdrawalRoute, Asset | null>;
+  private readonly passphrase: string;
+
+  constructor(
+    private readonly server: rpc.Server,
+    network: 'testnet' | 'mainnet',
+    asset: { code: string; issuer: string },
+    private readonly signer: Keypair,
+    private readonly source: Keypair,
+    routeAsset: { code: string; issuer: string } | null = null,
+  ) {
+    this.funder = signer.publicKey();
+    this.assets = { direct: new Asset(asset.code, asset.issuer), intents: routeAsset ? new Asset(routeAsset.code, routeAsset.issuer) : null };
+    this.routes = routeAsset ? ['direct', 'intents'] : ['direct'];
+    this.passphrase = PASSPHRASE[network];
+  }
+
+  private asset(route: WithdrawalRoute): Asset {
+    const a = this.assets[route];
+    if (!a) throw new Error('route not configured');
+    return a;
+  }
+
+  async holder(account: string, route: WithdrawalRoute): Promise<HolderState> {
+    const id = Keypair.fromPublicKey(account).xdrAccountId();
+    const aKey = xdr.LedgerKey.account(new xdr.LedgerKeyAccount({ accountId: id }));
+    const tKey = xdr.LedgerKey.trustline(new xdr.LedgerKeyTrustLine({ accountId: id, asset: this.asset(route).toTrustLineXDRObject() }));
+    const res = await this.server.getLedgerEntries(aKey, tKey);
+    const found = new Map(res.entries.map((e) => [e.key.toXDR('base64'), e.val]));
+    const out: HolderState = { exists: false, native: 0n, trustline: false, authorized: false, usdc: 0n };
+    const acc = found.get(aKey.toXDR('base64'));
+    if (!acc || acc.type !== 'account') return out;
+    out.exists = true;
+    out.native = BigInt(acc.account.balance);
+    const line = found.get(tKey.toXDR('base64'));
+    if (line && line.type === 'trustline') {
+      out.trustline = true;
+      out.authorized = (line.trustLine.flags & 1) === 1;
+      out.usdc = BigInt(line.trustLine.balance);
+    }
+    return out;
+  }
+
+  async build(input: BuildInput): Promise<{ envelope: string; hash: string; validUntil: number }> {
+    const loaded = await this.server.getAccount(this.source.publicKey());
+    const builder = new TransactionBuilder(new Account(loaded.accountId(), loaded.sequenceNumber()), { fee: '1000', networkPassphrase: this.passphrase })
+      .addOperation(Operation.payment({ source: this.funder, destination: input.destination, asset: this.asset(input.route), amount: stroopsToAmount(input.stroops) }))
+      .setTimeout(input.ttlSeconds);
+    if (input.memo) builder.addMemo(input.memo.type === 'id' ? Memo.id(input.memo.value) : Memo.text(input.memo.value));
+    const tx = builder.build();
+    tx.sign(this.source);
+    if (this.signer.publicKey() !== this.source.publicKey()) tx.sign(this.signer);
+    const maxTime = Number(tx.timeBounds?.maxTime ?? 0);
+    return { envelope: tx.toXDR(), hash: Buffer.from(tx.hash()).toString('hex'), validUntil: maxTime };
+  }
+
+  async send(envelope: string): Promise<Sent> {
+    const sent = await this.server.sendTransaction(new Transaction(envelope, this.passphrase));
+    if (sent.status === 'PENDING') return 'pending';
+    if (sent.status === 'DUPLICATE') return 'duplicate';
+    if (sent.status === 'TRY_AGAIN_LATER') return 'retry';
+    return 'rejected';
+  }
+
+  async status(hash: string): Promise<TxStatus> {
+    const got = await this.server.getTransaction(hash);
+    const closeTime = Number(got.latestLedgerCloseTime);
+    if (got.status === rpc.Api.GetTransactionStatus.SUCCESS || got.status === rpc.Api.GetTransactionStatus.FAILED) {
+      const fee = BigInt(got.resultXdr.feeCharged);
+      return { state: got.status === rpc.Api.GetTransactionStatus.SUCCESS ? 'success' : 'failed', ledger: got.ledger, fee, closeTime };
+    }
+    return { state: 'missing', ledger: null, fee: null, closeTime };
+  }
+}
+
+export function stroopsToAmount(stroops: bigint): string {
+  const whole = stroops / 10_000_000n;
+  const frac = (stroops % 10_000_000n).toString().padStart(7, '0');
+  return `${whole}.${frac}`;
+}
+
+interface DueRow {
+  withdrawal_id: string;
+  uid: string;
+  destination: string;
+  memo: string | null;
+  route: WithdrawalRoute;
+  memo_id: string | null;
+  target: { decimals?: number } | null;
+  updated_at: Date;
+  amount: string;
+  network: string;
+  state: 'QUEUED' | 'SIGNED' | 'SUBMITTED' | 'ROUTING';
+  tx_hash: string | null;
+  envelope: string | null;
+  valid_until: Date | null;
+}
+
+export interface StellarWithdrawalOptions {
+  network: 'stellar-testnet' | 'stellar-mainnet';
+  asset: string;
+  ttlSeconds: number;
+  retentionSeconds: number;
+  graceSeconds: number;
+  paused: () => Promise<boolean>;
+  publisher?: EventPublisher;
+  routeAsset?: string | null;
+  intents?: { status(depositAddress: string, depositMemo?: string | null): Promise<IntentsStatus> } | null;
+  routeStallSeconds?: number;
+}
+
+export interface IntentsStatus {
+  status: string;
+  swapDetails?: { destinationChainTxHashes?: Array<{ hash: string }>; amountOut?: string; refundedAmount?: string };
+}
+
+function decimalOf(raw: string | undefined, decimals: number | undefined): string | null {
+  if (!raw || !/^\d{1,40}$/.test(raw) || decimals === undefined || decimals < 0 || decimals > 24) return null;
+  const v = BigInt(raw);
+  const base = 10n ** BigInt(decimals);
+  const frac = (v % base).toString().padStart(decimals, '0').replace(/0+$/, '');
+  return frac ? `${v / base}.${frac}` : `${v / base}`;
+}
+
+export class StellarWithdrawals {
+  constructor(
+    private readonly pool: Pool,
+    private readonly chain: WithdrawalChain,
+    private readonly log: Logger,
+    private readonly opts: StellarWithdrawalOptions,
+  ) {}
+
+  async refreshFunder(): Promise<Record<WithdrawalRoute, bigint>> {
+    const usable = (h: HolderState) => (h.trustline && h.authorized ? h.usdc : 0n);
+    const direct = await this.chain.holder(this.chain.funder, 'direct');
+    const routed = this.chain.routes.includes('intents') ? usable(await this.chain.holder(this.chain.funder, 'intents')) : 0n;
+    await this.pool.query('select ops.record_stellar_funder_status($1, $2, $3, $4, $5, $6)', [
+      this.chain.funder,
+      this.opts.asset,
+      (usable(direct) / 10n).toString(),
+      direct.native.toString(),
+      this.chain.routes.includes('intents') ? (this.opts.routeAsset ?? null) : null,
+      (routed / 10n).toString(),
+    ]);
+    return { direct: usable(direct), intents: routed };
+  }
+
+  async run(limit = 10): Promise<number> {
+    const float = await this.refreshFunder();
+    const paused = await this.opts.paused();
+    const { rows } = await this.pool.query<DueRow>('select * from ops.stellar_withdrawals_due($1)', [limit]);
+    let moved = 0;
+    for (const row of rows) {
+      if (row.network !== this.opts.network) continue;
+      try {
+        if (row.state === 'QUEUED') {
+          if (paused) continue;
+          const stroops = BigInt(row.amount) * 10n;
+          const result = await this.start(row, stroops, float[row.route]);
+          if (result === 'started') float[row.route] -= stroops;
+          if (result !== 'waiting') moved++;
+        } else if (await this.follow(row)) {
+          moved++;
+        }
+      } catch (err) {
+        this.log.warn({ withdrawalId: row.withdrawal_id, err: (err as Error).message.slice(0, 120) }, 'stellar withdrawal step deferred');
+      }
+    }
+    if (this.opts.intents) {
+      const routing = await this.pool.query<DueRow>('select * from ops.route_withdrawals_due($1)', [limit]);
+      for (const row of routing.rows) {
+        if (row.network !== this.opts.network) continue;
+        try {
+          if (await this.followRoute(row)) moved++;
+        } catch (err) {
+          this.log.warn({ withdrawalId: row.withdrawal_id, err: (err as Error).message.slice(0, 120) }, 'routed withdrawal check deferred');
+        }
+      }
+    }
+    return moved;
+  }
+
+  private async followRoute(row: DueRow): Promise<boolean> {
+    const st = await this.opts.intents!.status(row.destination, row.memo_id);
+    const status = st.status.toUpperCase();
+    if (status === 'SUCCESS') {
+      const tx = st.swapDetails?.destinationChainTxHashes?.[0]?.hash ?? null;
+      await this.pool.query("select ops.settle_route_withdrawal($1, 'SUCCESS', $2, $3, null)", [row.withdrawal_id, tx, decimalOf(st.swapDetails?.amountOut, row.target?.decimals)]);
+      await this.notify(row, 'COMPLETED');
+      this.log.info({ withdrawalId: row.withdrawal_id }, 'routed withdrawal settled');
+      return true;
+    }
+    if (status === 'REFUNDED') {
+      const refunded = st.swapDetails?.refundedAmount;
+      if (!refunded || !/^\d{1,40}$/.test(refunded)) {
+        await this.pool.query("select ops.review_stellar_withdrawal($1, 'refund_unknown')", [row.withdrawal_id]);
+        return true;
+      }
+      await this.pool.query("select ops.settle_route_withdrawal($1, 'REFUNDED', null, null, $2)", [row.withdrawal_id, (BigInt(refunded) / 10n).toString()]);
+      await this.notify(row, 'FAILED');
+      this.log.warn({ withdrawalId: row.withdrawal_id }, 'routed withdrawal refunded and returned');
+      return true;
+    }
+    const stalled = Date.now() - row.updated_at.getTime() > (this.opts.routeStallSeconds ?? 21_600) * 1000;
+    if (status === 'FAILED' || status === 'INCOMPLETE_DEPOSIT' || stalled) {
+      await this.pool.query('select ops.review_stellar_withdrawal($1, $2)', [row.withdrawal_id, stalled ? 'route_stalled' : 'route_failed']);
+      this.log.error({ withdrawalId: row.withdrawal_id }, 'routed withdrawal needs review');
+      return true;
+    }
+    return false;
+  }
+
+  private async start(row: DueRow, stroops: bigint, float: bigint): Promise<'started' | 'failed' | 'waiting'> {
+    if (!this.chain.routes.includes(row.route)) return this.fail(row, 'route_unavailable');
+    if (!StrKey.isValidEd25519PublicKey(row.destination) || row.destination === this.chain.funder) return this.fail(row, 'invalid_destination');
+    if (row.route === 'intents' && (!row.memo_id || !this.opts.intents)) return this.fail(row, 'route_unavailable');
+    const dest = await this.chain.holder(row.destination, row.route);
+    if (!dest.exists) return this.fail(row, 'destination_missing');
+    if (!dest.trustline || !dest.authorized) return this.fail(row, 'no_trustline');
+    if (float < stroops) return this.fail(row, 'funder_unavailable');
+    const memo = row.route === 'intents' ? { type: 'id' as const, value: row.memo_id! } : row.memo ? { type: 'text' as const, value: row.memo } : null;
+    const built = await this.chain.build({ destination: row.destination, memo, stroops, ttlSeconds: this.opts.ttlSeconds, route: row.route });
+    const signed = await this.pool.query<{ s: string }>('select ops.sign_stellar_withdrawal($1, $2, $3, to_timestamp($4)) as s', [
+      row.withdrawal_id,
+      built.hash,
+      built.envelope,
+      built.validUntil,
+    ]);
+    if (signed.rows[0]?.s !== 'OK') return 'waiting';
+    const sent = await this.chain.send(built.envelope);
+    if (sent === 'pending' || sent === 'duplicate') await this.pool.query('select ops.mark_stellar_withdrawal_submitted($1)', [row.withdrawal_id]);
+    this.log.info({ withdrawalId: row.withdrawal_id, sent }, 'stellar withdrawal sent');
+    return 'started';
+  }
+
+  private async follow(row: DueRow): Promise<boolean> {
+    const hash = row.tx_hash!;
+    const status = await this.chain.status(hash);
+    if (status.state === 'success') {
+      const out = await this.pool.query<{ s: string }>('select ops.complete_stellar_withdrawal($1, $2, $3, $4) as s', [
+        row.withdrawal_id,
+        hash,
+        status.ledger,
+        (status.fee ?? 0n).toString(),
+      ]);
+      if (out.rows[0]?.s === 'OK') await this.notify(row, row.route === 'intents' ? 'ROUTING' : 'COMPLETED');
+      this.log.info({ withdrawalId: row.withdrawal_id }, 'stellar withdrawal confirmed');
+      return true;
+    }
+    if (status.state === 'failed') {
+      await this.fail(row, 'tx_failed');
+      return true;
+    }
+    const validUntil = row.valid_until ? Math.floor(row.valid_until.getTime() / 1000) : 0;
+    if (status.closeTime > validUntil + this.opts.graceSeconds) {
+      if (status.closeTime - validUntil <= this.opts.retentionSeconds) {
+        await this.fail(row, 'expired');
+      } else {
+        await this.pool.query("select ops.review_stellar_withdrawal($1, 'outcome_unknown')", [row.withdrawal_id]);
+        this.log.error({ withdrawalId: row.withdrawal_id }, 'stellar withdrawal outcome unknown; needs review');
+      }
+      return true;
+    }
+    const sent = await this.chain.send(row.envelope!);
+    if (sent === 'pending' || sent === 'duplicate') {
+      if (row.state === 'SIGNED') await this.pool.query('select ops.mark_stellar_withdrawal_submitted($1)', [row.withdrawal_id]);
+      return false;
+    }
+    if (sent === 'rejected') {
+      const again = await this.chain.status(hash);
+      if (again.state === 'missing') {
+        await this.fail(row, 'rejected');
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private async fail(row: DueRow, reason: string): Promise<'failed'> {
+    await withTx(this.pool, (c) => c.query('select ops.fail_stellar_withdrawal($1, $2)', [row.withdrawal_id, reason]));
+    await this.notify(row, 'FAILED');
+    this.log.warn({ withdrawalId: row.withdrawal_id, reason }, 'stellar withdrawal failed and released');
+    return 'failed';
+  }
+
+  private async notify(row: DueRow, status: string): Promise<void> {
+    if (this.opts.publisher) await publishUserEvents(this.opts.publisher, [{ uid: row.uid, kind: 'withdrawal', id: row.withdrawal_id, status }]);
+  }
+}

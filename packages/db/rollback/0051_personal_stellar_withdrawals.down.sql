@@ -1,0 +1,17 @@
+drop function if exists ops.stellar_withdrawal_reconciliation();
+drop function if exists ops.settle_route_withdrawal(uuid, text, text, text, numeric);
+drop function if exists ops.route_withdrawals_due(integer);
+drop function if exists ops.review_stellar_withdrawal(uuid, text);
+drop function if exists ops.fail_stellar_withdrawal(uuid, text);
+drop function if exists ops.complete_stellar_withdrawal(uuid, text, bigint, numeric);
+drop function if exists ops.mark_stellar_withdrawal_submitted(uuid);
+drop function if exists ops.sign_stellar_withdrawal(uuid, text, text, timestamptz);
+drop function if exists ops.record_stellar_funder_status(text, text, numeric, numeric, text, numeric);
+drop function if exists ops.stellar_withdrawals_due(integer);
+drop function if exists ops.my_personal_withdrawals(integer);
+drop function if exists ops.request_personal_withdrawal(uuid, text, uuid, text, text, numeric, text, text, jsonb);
+drop function if exists ops.withdrawal_json(ops.personal_withdrawals);
+drop function if exists ops.stellar_withdrawal_room(text);
+drop table if exists ops.personal_withdrawals;
+drop table if exists ops.stellar_funder_status;
+drop table if exists ops.stellar_withdrawal_policy;

@@ -1,0 +1,115 @@
+import type { Logger } from 'pino';
+import type { Pool } from 'pg';
+import { publishUserEvents, type EventPublisher } from '@obiba/domain';
+import type { DepositRouteAdapter, DepositRouteRegistry } from '@obiba/intents';
+
+export interface DepositRouteRunnerOptions {
+  paused: () => Promise<boolean>;
+  publisher?: EventPublisher;
+  pagesPerRun?: number;
+  pageSize?: number;
+  batch?: number;
+}
+
+type DueRow = { id: string; tx_hash: string; destination: string; state: 'DETECTED' | 'CREDIT_FAILED' | 'UNATTRIBUTED'; attempts: number };
+
+const SAFE_ERROR = /^[a-z_]{3,60}$/;
+
+function errorCode(err: unknown): string {
+  const msg = err instanceof Error ? err.message : '';
+  return SAFE_ERROR.test(msg) ? msg : 'credit_failed';
+}
+
+export class DepositRouteRunner {
+  constructor(
+    private readonly pool: Pool,
+    private readonly registry: DepositRouteRegistry,
+    private readonly log: Logger,
+    private readonly opts: DepositRouteRunnerOptions,
+  ) {}
+
+  async run(): Promise<void> {
+    if (await this.opts.paused()) return;
+    for (const adapter of this.registry.list()) {
+      const live = await this.scan(adapter);
+      if (live) await this.settle(adapter);
+    }
+  }
+
+  private async touch(scanner: string, cursor: string | null, error: string | null): Promise<void> {
+    await this.pool.query('select ops.touch_scan_cursor($1, $2, $3)', [scanner, cursor, error]);
+  }
+
+  async scan(adapter: DepositRouteAdapter): Promise<boolean> {
+    const { scanner } = adapter.spec;
+    if (!(await adapter.checkNetwork())) {
+      await this.touch(scanner, null, 'wrong_network');
+      this.log.error({ scanner }, 'deposit route network mismatch');
+      return false;
+    }
+    let cursor = (await this.pool.query<{ c: string | null }>('select ops.scan_cursor($1) as c', [scanner])).rows[0]?.c ?? null;
+    try {
+      for (let page = 0; page < (this.opts.pagesPerRun ?? 5); page += 1) {
+        const res = await adapter.scan(cursor, this.opts.pageSize ?? 100);
+        for (const item of res.items) {
+          await this.pool.query('select ops.record_route_inbound($1, $2, $3, $4, $5, $6)', [
+            adapter.spec.adapter,
+            adapter.spec.chain,
+            adapter.spec.network,
+            item.txHash,
+            item.logIndex,
+            adapter.spec.destination,
+          ]);
+        }
+        const moved = res.cursor !== cursor;
+        cursor = res.cursor;
+        await this.touch(scanner, cursor, null);
+        if (!moved) break;
+      }
+      return true;
+    } catch (err) {
+      await this.touch(scanner, null, errorCode(err) === 'credit_failed' ? 'scan_failed' : errorCode(err)).catch(() => undefined);
+      this.log.warn({ scanner, err: errorCode(err) }, 'deposit route scan failed');
+      return false;
+    }
+  }
+
+  async settle(adapter: DepositRouteAdapter): Promise<void> {
+    const due = await this.pool.query<DueRow>('select * from ops.route_inbound_due($1, $2)', [adapter.spec.adapter, this.opts.batch ?? 25]);
+    for (const row of due.rows) {
+      const v = await adapter.verify(row.tx_hash);
+      if (!v.ok) {
+        const state = v.final ? 'REJECTED' : row.state;
+        await this.pool.query('select ops.reject_route_inbound($1, $2, $3, $4)', [row.id, state, v.reason, !v.final]);
+        continue;
+      }
+      try {
+        const out = await this.pool.query<{ s: string }>('select ops.settle_route_inbound($1, $2::numeric, $3, $4, $5, $6, $7, $8) as s', [
+          row.id,
+          v.amount.toString(),
+          v.assetId,
+          v.issuer,
+          v.reference,
+          v.referenceType,
+          v.ledger.toString(),
+          v.source,
+        ]);
+        if (out.rows[0]?.s === 'CREDITED') await this.announce(row.id);
+      } catch (err) {
+        const code = errorCode(err);
+        await this.pool.query("select ops.reject_route_inbound($1, 'CREDIT_FAILED', $2, true)", [row.id, code]);
+        this.log.error({ inbound: row.id, err: code }, 'deposit route credit failed');
+      }
+    }
+  }
+
+  private async announce(id: string): Promise<void> {
+    if (!this.opts.publisher) return;
+    const owner = (await this.pool.query<{ uid: string; deposit_id: string }>('select * from ops.route_inbound_owner($1)', [id])).rows[0];
+    if (!owner) return;
+    await publishUserEvents(this.opts.publisher, [
+      { uid: owner.uid, kind: 'deposit', id: owner.deposit_id, status: 'CREDITED' },
+      { uid: owner.uid, kind: 'balance', id: owner.deposit_id, status: 'CREDITED' },
+    ]);
+  }
+}

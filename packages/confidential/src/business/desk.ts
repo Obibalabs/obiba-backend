@@ -1,0 +1,324 @@
+import { randomUUID } from 'node:crypto';
+import { isDate } from './schedule';
+import { ContactsService, type BusinessContactInput, type PersonalContactInput } from './contacts';
+import { Recipients, type RecipientInput } from './recipients';
+import { BusinessTreasuryService } from './treasury';
+import type { Relayer } from '../relayer';
+import type { InvocationRequest } from '../soroban';
+import { parseInvocation } from '../submit';
+import type { Action } from './access';
+import { BusinessError } from './errors';
+import type { VerifiedCaller } from './identity';
+import { routeFor, type Payroll, type PayrollLine } from './payroll';
+import type { PayrollSchedules, ScheduleInput, ScheduleView } from './schedules';
+import type { BusinessContext, Team } from './team';
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+function id(value: string): string {
+  if (!UUID.test(value)) throw new BusinessError('NOT_FOUND', 'Not found');
+  return value;
+}
+
+const seconds = (d: Date | null): number | null => (d ? d.getTime() / 1000 : null);
+
+function runView(r: Record<string, any>) {
+  return {
+    id: r.id, period: r.period, state: r.state, privacy: Number(r.public_payees ?? 0) > 0 ? Number(r.public_payees) === r.payees ? 'public' : 'mixed' : r.privacy, instructionHash: r.instruction_hash, payees: r.payees,
+    preparedBy: r.prepared_by, preparedAt: seconds(r.prepared_at)!, payDate: r.pay_day ?? null, scheduled: r.scheduled === true, decidedBy: r.decided_by, decidedAt: seconds(r.decided_at), finishedAt: seconds(r.finished_at), blockedReason: r.blocked_reason, total: null as string | null, items: null as unknown[] | null,
+  };
+}
+
+const seesAmounts = (b: BusinessContext) => b.actions.includes('payroll.prepare') || b.actions.includes('payroll.approve');
+
+export class PayrollDesk {
+  constructor(
+    readonly team: Team,
+    private readonly payroll: Payroll,
+    private readonly schedules: PayrollSchedules,
+    private readonly relayer: Relayer,
+  ) {}
+
+  private get db() {
+    return this.team.db;
+  }
+
+  private async view(businessId: string, caller: VerifiedCaller, action: Action): Promise<BusinessContext> {
+    const business = await this.team.provision(caller, businessId);
+    if (!business.actions.includes(action)) {
+      await this.team.audit(this.db, business.id, caller.uid, `denied:${action}`);
+      throw new BusinessError('FORBIDDEN', 'You do not have permission to do this');
+    }
+    return business;
+  }
+
+  private async inside(businessId: string, caller: VerifiedCaller): Promise<string> {
+    return (await this.team.provision(caller, businessId)).id;
+  }
+
+  async drafts(caller: VerifiedCaller, businessId: string) {
+    const business = await this.view(businessId, caller, 'payroll.prepare');
+    const { rows } = await this.db.query('SELECT id, pay_date AS "payDate", lines, version FROM payroll_drafts WHERE business_id=$1 AND author=$2 ORDER BY updated_at DESC', [business.id, caller.uid]);
+    return rows;
+  }
+
+  async saveDraft(caller: VerifiedCaller, businessId: string, date: string, lines: { employeeId: string; amount: string }[], draftId?: string | null, version?: number | null) {
+    if (!isDate(date) || lines.length > 500 || new Set(lines.map((line) => line.employeeId)).size !== lines.length ||
+      lines.some((line) => !UUID.test(line.employeeId) || !/^\d{0,38}(?:\.\d{0,18})?$/.test(line.amount))) {
+      throw new BusinessError('INVALID_INPUT', 'Check the draft date and amounts');
+    }
+    const businessIdInternal = await this.inside(businessId, caller);
+    return this.team.tx(async (c) => {
+      await this.team.require(c, businessIdInternal, caller, 'payroll.prepare');
+      const belongs = await c.query("SELECT id FROM employees WHERE business_id=$1 AND state <> 'removed' AND id = ANY($2::uuid[])", [businessIdInternal, lines.map((line) => line.employeeId)]);
+      if (belongs.rowCount !== lines.length) throw new BusinessError('INVALID_INPUT', 'Review the selected recipients');
+      const values = [draftId ? id(draftId) : randomUUID(), businessIdInternal, caller.uid, date, JSON.stringify(lines), this.team.now()];
+      const result = draftId
+        ? await c.query('UPDATE payroll_drafts SET pay_date=$4, lines=$5, updated_at=to_timestamp($6), version=version+1 WHERE id=$1 AND business_id=$2 AND author=$3 AND version=$7', [...values, version])
+        : await c.query('INSERT INTO payroll_drafts (id,business_id,author,pay_date,lines,updated_at) VALUES ($1,$2,$3,$4,$5,to_timestamp($6))', values);
+      if (!result.rowCount) throw new BusinessError('STALE_REVIEW', 'Open the latest draft and try again');
+      return values[0] as string;
+    });
+  }
+
+  async discardDraft(caller: VerifiedCaller, businessId: string, draftId: string, version: number) {
+    const business = await this.view(businessId, caller, 'payroll.prepare');
+    const result = await this.db.query('DELETE FROM payroll_drafts WHERE id=$1 AND business_id=$2 AND author=$3 AND version=$4', [id(draftId), business.id, caller.uid, version]);
+    if (!result.rowCount) throw new BusinessError('STALE_REVIEW', 'Open the latest draft and try again');
+    return true;
+  }
+
+  async editEmployee(caller: VerifiedCaller, businessId: string, employeeId: string, department: string, payrollId: string) {
+    const business = await this.inside(businessId, caller);
+    const dept = department.trim().normalize('NFKC');
+    const pid = payrollId.trim().normalize('NFKC');
+    if ([dept, pid].some((s) => s.length > 80 || /[<>\x00-\x1f]/.test(s))) throw new BusinessError('INVALID_INPUT', 'Enter valid employee details');
+    const empId = id(employeeId);
+    return this.team.tx(async (c) => {
+      await this.team.require(c, business, caller, 'employees.invite');
+      if (pid) {
+        const conflict = await c.query(
+          "SELECT 1 FROM employees WHERE business_id = $1 AND id <> $2 AND state <> 'removed' AND lower(payroll_id) = lower($3)",
+          [business, empId, pid],
+        );
+        if (conflict.rowCount) throw new BusinessError('DUPLICATE_RECIPIENT', 'Payroll ID is already assigned to another recipient');
+      }
+      const result = await c.query("UPDATE employees SET department=$3, payroll_id=$4 WHERE business_id=$1 AND id=$2 AND state <> 'removed'", [business, empId, dept || null, pid || null]);
+      if (!result.rowCount) throw new BusinessError('NOT_FOUND', 'This person is not on your team');
+      await this.team.audit(c, business, caller.uid, 'employees.details');
+      return true;
+    });
+  }
+
+  async recipientPreview(caller: VerifiedCaller, businessId: string, rows: RecipientInput[]) {
+    return new Recipients(this.team).preview(caller, businessId, rows);
+  }
+
+  async saveRecipients(caller: VerifiedCaller, businessId: string, rows: RecipientInput[], publicConfirmed: boolean) {
+    return new Recipients(this.team).save(caller, businessId, rows, publicConfirmed);
+  }
+
+  async businessTreasury(caller: VerifiedCaller, businessId: string) {
+    return new BusinessTreasuryService(this.team).summary(caller, businessId);
+  }
+
+  async fundBusinessTreasury(caller: VerifiedCaller, businessId: string, units: string, clientId: string, note?: string | null, sourceAccountId?: string | null) {
+    return new BusinessTreasuryService(this.team).fund(caller, businessId, { units, clientId, note, sourceAccountId });
+  }
+
+  async createTreasuryTransfer(
+    caller: VerifiedCaller,
+    businessId: string,
+    kind: 'business_to_personal' | 'business_to_recipient',
+    units: string,
+    clientId: string,
+    recipientTag?: string | null,
+    note?: string | null,
+  ) {
+    return new BusinessTreasuryService(this.team).createTransfer(caller, businessId, { kind, units, clientId, recipientTag, note });
+  }
+
+  async decideTreasuryTransfer(
+    caller: VerifiedCaller,
+    businessId: string,
+    transferId: string,
+    decision: 'APPROVED' | 'REJECTED',
+    instructionHash: string,
+  ) {
+    return new BusinessTreasuryService(this.team).decideTransfer(caller, businessId, transferId, decision, instructionHash);
+  }
+
+  async personalContacts(caller: VerifiedCaller) {
+    return new ContactsService(this.team).listPersonal(caller);
+  }
+
+  async savePersonalContact(caller: VerifiedCaller, input: PersonalContactInput) {
+    return new ContactsService(this.team).savePersonal(caller, input);
+  }
+
+  async deletePersonalContact(caller: VerifiedCaller, contactId: string) {
+    return new ContactsService(this.team).deletePersonal(caller, contactId);
+  }
+
+  async businessContacts(caller: VerifiedCaller, businessId: string) {
+    return new ContactsService(this.team).listBusiness(caller, businessId);
+  }
+
+  async saveBusinessContact(caller: VerifiedCaller, businessId: string, input: BusinessContactInput) {
+    return new ContactsService(this.team).saveBusiness(caller, businessId, input);
+  }
+
+  async deleteBusinessContact(caller: VerifiedCaller, businessId: string, contactId: string) {
+    return new ContactsService(this.team).deleteBusiness(caller, businessId, contactId);
+  }
+
+  async addPersonalContactToBusiness(
+    caller: VerifiedCaller,
+    businessId: string,
+    personalContactId: string,
+    opts: { category?: string | null; department?: string | null; payrollId?: string | null },
+  ) {
+    return new ContactsService(this.team).addPersonalToBusiness(caller, businessId, personalContactId, opts);
+  }
+
+  async members(caller: VerifiedCaller, businessId: string) {
+    const business = await this.view(businessId, caller, 'employees.view');
+    const seesPay = business.actions.includes('compensation.set') || business.actions.includes('payroll.approve');
+    const { rows } = await this.db.query(
+      `SELECT e.id, e.name, e.contact_kind, e.state, e.handle, e.recipient_kind, e.wallet, e.network, e.asset, e.email, e.contact, e.payroll_id, e.department, (SELECT count(*)::int FROM payroll_items pi WHERE pi.employee_id = e.id AND pi.state = 'settled') AS payment_count, (SELECT extract(epoch FROM max(pr.finished_at))::float FROM payroll_items pi JOIN payroll_runs pr ON pr.id = pi.run_id WHERE pi.employee_id = e.id AND pi.state = 'settled') AS last_paid_at, (p.uid IS NOT NULL) AS payout_ready, comp.units::text AS pay
+         FROM employees e LEFT JOIN payout_accounts p ON p.uid = e.uid
+         LEFT JOIN compensation comp ON comp.employee_id = e.id AND comp.business_id = e.business_id
+        WHERE e.business_id = $1 AND e.state <> 'removed' ORDER BY e.name`,
+      [business.id],
+    );
+    return rows.map((r) => ({ id: r.id, name: r.name, contactKind: r.contact_kind, state: r.state, handle: r.handle, payoutReady: r.recipient_kind === 'external_wallet' || r.payout_ready, recipientKind: r.recipient_kind, wallet: r.wallet, network: r.network ?? 'stellar-testnet', asset: r.asset ?? 'USDC', email: r.email ?? (r.contact_kind === 'email' ? r.contact : null), payrollId: r.payroll_id, department: r.department, paymentCount: r.payment_count, lastPaidAt: r.last_paid_at, privacy: r.recipient_kind === 'external_wallet' ? 'public' : 'confidential', pay: seesPay ? r.pay : null }));
+  }
+
+  async terms(caller: VerifiedCaller, businessId: string) {
+    const business = await this.view(businessId, caller, 'payroll.view');
+    const { rows } = await this.db.query('SELECT privacy_mode, timezone, treasury_account IS NOT NULL AS treasury_ready FROM businesses WHERE id = $1', [business.id]);
+    const terms = this.payroll.terms();
+    return {
+      privacy: rows[0].privacy_mode, route: routeFor(rows[0].privacy_mode), asset: terms.asset, decimals: terms.decimals, maxUnits: terms.maxUnits.toString(),
+      treasuryReady: rows[0].treasury_ready, timezone: rows[0].timezone, today: this.payroll.today(rows[0].timezone),
+    };
+  }
+
+  async runs(caller: VerifiedCaller, businessId: string) {
+    const business = await this.view(businessId, caller, 'payroll.view');
+    const { rows } = await this.db.query(
+      "SELECT r.*, (SELECT count(*) FROM payroll_items i WHERE i.run_id = r.id AND i.privacy = 'public') AS public_payees, to_char(r.pay_date, 'YYYY-MM-DD') AS pay_day, (SELECT sum(i.units)::text FROM payroll_items i WHERE i.run_id = r.id) AS total FROM payroll_runs r WHERE r.business_id = $1 ORDER BY coalesce(r.pay_date, r.prepared_at::date) DESC, r.prepared_at DESC LIMIT 50",
+      [business.id],
+    );
+    return rows.map((r) => ({ ...runView(r), total: seesAmounts(business) ? r.total ?? '0' : null }));
+  }
+
+  async run(caller: VerifiedCaller, businessId: string, runId: string) {
+    const business = await this.view(businessId, caller, 'payroll.view');
+    const { rows } = await this.db.query("SELECT *, to_char(pay_date, 'YYYY-MM-DD') AS pay_day FROM payroll_runs WHERE business_id = $1 AND id = $2", [business.id, id(runId)]);
+    if (!rows[0]) return null;
+    const items = await this.db.query('SELECT i.employee_id, e.name, i.units::text AS units, i.asset, i.account, i.recipient_kind, i.network, e.handle, i.state, i.privacy, i.route, i.tx_hash FROM payroll_items i JOIN employees e ON e.id = i.employee_id WHERE i.run_id = $1 ORDER BY e.name', [runId]);
+    const total = items.rows.reduce((sum, i) => sum + BigInt(i.units), 0n).toString();
+    const visible = seesAmounts(business);
+    return { ...runView({ ...rows[0], public_payees: items.rows.filter((i) => i.privacy === 'public').length }), total: visible ? total : null, items: visible ? items.rows.map((i) => ({ employeeId: i.employee_id, name: i.name, account: i.account, recipientKind: i.recipient_kind, network: i.network, handle: i.handle, units: i.units, asset: i.asset, state: i.state, privacy: i.privacy, route: i.route, txHash: i.tx_hash })) : null };
+  }
+
+  async schedule(caller: VerifiedCaller, businessId: string): Promise<ScheduleView | null> {
+    return this.schedules.get(caller, await this.inside(businessId, caller));
+  }
+
+  async auditLog(caller: VerifiedCaller, businessId: string, before: string | null) {
+    const business = await this.view(businessId, caller, 'audit.view');
+    const { rows } = await this.db.query(
+      'SELECT id, actor_uid, action, subject, extract(epoch FROM at)::float AS at FROM business_audit WHERE business_id = $1 AND ($2::bigint IS NULL OR id < $2) ORDER BY id DESC LIMIT 100',
+      [business.id, before && /^\d{1,18}$/.test(before) ? before : null],
+    );
+    return rows.map((r) => ({ id: String(r.id), actor: r.actor_uid, action: r.action, subject: r.subject, at: r.at }));
+  }
+
+  async provision(
+    caller: VerifiedCaller,
+    businessId: string,
+    preferredMode: 'confidential' | 'public' = 'confidential',
+    opts?: { autoTreasury?: boolean },
+  ): Promise<boolean> {
+    await this.team.provision(caller, businessId, preferredMode, opts);
+    return true;
+  }
+
+  async ensureTreasury(caller: VerifiedCaller, businessId: string): Promise<boolean> {
+    const business = await this.view(businessId, caller, 'payroll.view');
+    await this.team.ensureTreasuryAccount(business.id, business.canonicalId);
+    return true;
+  }
+
+  async inspectBusinessPrivacy(businessId: string) {
+    return this.team.inspectPrivacyState(businessId);
+  }
+
+  async syncBusinessPrivacyMode(caller: VerifiedCaller, businessId: string, targetMode: 'confidential' | 'public') {
+    return this.team.syncPrivacyMode(caller, businessId, targetMode);
+  }
+
+  async invite(caller: VerifiedCaller, a: { businessId: string; name: string; email: string }) {
+    return this.team.invite(caller, await this.inside(a.businessId, caller), a);
+  }
+
+  async resend(caller: VerifiedCaller, businessId: string, employeeId: string) {
+    return this.team.resend(caller, await this.inside(businessId, caller), id(employeeId));
+  }
+
+  async withdraw(caller: VerifiedCaller, businessId: string, employeeId: string, reason: 'CANCELLED' | 'REVOKED'): Promise<boolean> {
+    await this.team.withdraw(caller, await this.inside(businessId, caller), id(employeeId), reason);
+    return true;
+  }
+
+  async accept(caller: VerifiedCaller, token: string) {
+    return this.team.accept(caller, token);
+  }
+
+  async remove(caller: VerifiedCaller, businessId: string, employeeId: string): Promise<boolean> {
+    await this.team.remove(caller, await this.inside(businessId, caller), id(employeeId));
+    return true;
+  }
+
+  async setTreasury(caller: VerifiedCaller, businessId: string, account: string): Promise<boolean> {
+    await this.payroll.setTreasury(caller, await this.inside(businessId, caller), account);
+    return true;
+  }
+
+  async setCompensation(caller: VerifiedCaller, businessId: string, employeeId: string, units: string): Promise<boolean> {
+    await this.payroll.setCompensation(caller, await this.inside(businessId, caller), id(employeeId), units);
+    return true;
+  }
+
+  async prepare(caller: VerifiedCaller, businessId: string, period: string, lines: PayrollLine[] | null, publicConfirmed = false, draft?: { id: string; version: number }) {
+    return this.payroll.prepare(caller, await this.inside(businessId, caller), period, lines, publicConfirmed, draft);
+  }
+
+  async saveSchedule(caller: VerifiedCaller, businessId: string, input: ScheduleInput, version: number | null): Promise<ScheduleView> {
+    return this.schedules.save(caller, await this.inside(businessId, caller), { ...input, endsOn: input.endsOn ?? null, maxPayments: input.maxPayments ?? null }, version);
+  }
+
+  async setScheduleState(caller: VerifiedCaller, businessId: string, state: 'ACTIVE' | 'PAUSED', version: number): Promise<ScheduleView> {
+    return this.schedules.setState(caller, await this.inside(businessId, caller), state === 'ACTIVE' ? 'active' : 'paused', version);
+  }
+
+  async removeSchedule(caller: VerifiedCaller, businessId: string, version: number): Promise<boolean> {
+    await this.schedules.remove(caller, await this.inside(businessId, caller), version);
+    return true;
+  }
+
+  async decide(caller: VerifiedCaller, businessId: string, runId: string, decision: 'APPROVED' | 'REJECTED', instructionHash: string, publicConfirmed = false): Promise<boolean> {
+    await this.payroll.decide(caller, await this.inside(businessId, caller), id(runId), decision, instructionHash, publicConfirmed);
+    return true;
+  }
+
+  async relay(caller: VerifiedCaller, a: InvocationRequest & { operationId: string }) {
+    if (a.fn === 'confidential_transfer_batch') throw new BusinessError('FORBIDDEN', 'You do not have permission to do this');
+    const bound = await this.db.query('SELECT coalesce((SELECT account FROM payout_accounts WHERE uid = $1), (SELECT account FROM personal_accounts WHERE uid = $1)) AS account', [caller.uid]);
+    const invocation = parseInvocation({ contract: a.contract, fn: a.fn, args: a.args, auth: a.auth });
+    const job = await this.relayer.submit(`u-${a.operationId}`, invocation, { kind: 'user', id: caller.uid, account: bound.rows[0]?.account ?? null });
+    return { operationId: job.operationId, state: job.state };
+  }
+}

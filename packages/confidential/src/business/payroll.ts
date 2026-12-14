@@ -1,0 +1,453 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { StrKey } from '@stellar/stellar-sdk';
+import type { Pool, PoolClient } from 'pg';
+import { emailJob } from '@obiba/domain';
+import type { AlertSink } from '../alerts';
+import { authorizers, type RelayCaller, type RelayJob } from '../relayer';
+import type { InvocationRequest } from '../soroban';
+import { BusinessError, suspicious } from './errors';
+import { queueEmail } from './handoff';
+import type { VerifiedCaller } from './identity';
+import { isDate, isOccurrence, todayIn } from './schedule';
+import { activeRule } from './schedules';
+import type { Team } from './team';
+
+export interface BatchInput {
+  businessId: string;
+  runId: string;
+  batch: number;
+  treasury: string;
+  recipients: string[];
+  units: bigint[];
+}
+
+export interface BatchProver {
+  readonly requiresConfirmation?: boolean;
+  prove(input: BatchInput): Promise<InvocationRequest>;
+  provePublic?(input: BatchInput): Promise<InvocationRequest>;
+}
+
+export class ProverUnavailable extends Error {}
+
+export const NO_PROVER: BatchProver = {
+  async prove() {
+    throw new ProverUnavailable('business prover is not configured');
+  },
+};
+
+export interface RelaySubmitter {
+  submit(operationId: string, request: InvocationRequest, caller: RelayCaller): Promise<RelayJob>;
+  job(operationId: string): Promise<RelayJob | undefined>;
+}
+
+export interface PayrollOptions {
+  now: () => number;
+  token: string;
+  batchSize: number;
+  maxUnits: bigint;
+}
+
+export type PaymentPrivacy = 'confidential' | 'public';
+
+interface Item { employee_id: string; uid: string | null; account: string; units: string; privacy: PaymentPrivacy; route: string; asset: string; recipient_kind?: string; network?: string }
+
+const ROUTES: Record<PaymentPrivacy, string | null> = { confidential: 'stellar_confidential', public: null };
+
+export const routeFor = (privacy: string): string | null => (privacy === 'confidential' || privacy === 'public' ? ROUTES[privacy] : null);
+
+export const PAYROLL_ASSET = 'USDC';
+export const TOKEN_DECIMALS = 7;
+
+const PERIOD = /^\d{4}-(0[1-9]|1[0-2])$/;
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+const periodLabel = (p: string) => (p.length === 10 ? `${Number(p.slice(8))} ${MONTHS[Number(p.slice(5, 7)) - 1]} ${p.slice(0, 4)}` : `${MONTHS[Number(p.slice(5)) - 1]} ${p.slice(0, 4)}`);
+const UNITS = /^[1-9]\d{0,38}$/;
+
+export interface PayrollLine {
+  employeeId: string;
+  units: string;
+  expectedAccount?: string | null;
+}
+
+export interface PreparedRun {
+  runId: string;
+  instructionHash: string;
+  privacy: PaymentPrivacy;
+  payees: number;
+  notReady: string[];
+  alreadyPaid: string[];
+  payDate: string | null;
+  scheduled: boolean;
+}
+
+export function instructionHash(run: { businessId: string; period: string; token: string; treasury: string; privacy: string }, items: Item[]): string {
+  const sorted = [...items].sort((a, b) => (a.employee_id < b.employee_id ? -1 : 1)).map((i) => [i.employee_id, i.uid, i.account, String(i.units), i.privacy, i.route, i.asset, ...(i.recipient_kind === 'external_wallet' ? [i.recipient_kind, i.network] : [])]);
+  const canonical = JSON.stringify({ v: 2, business: run.businessId, period: run.period, token: run.token, treasury: run.treasury, privacy: run.privacy, items: sorted });
+  return createHash('sha256').update(canonical).digest('hex');
+}
+
+function privacyConflict(run: { privacy: string; privacy_mode: string }, items: Item[]): boolean {
+  const route = routeFor(run.privacy);
+  return run.privacy !== run.privacy_mode || items.some((i) => i.recipient_kind === 'external_wallet' ? i.privacy !== 'public' || i.route !== 'stellar_public' || i.uid !== null || i.network !== 'stellar-testnet' || i.asset !== 'USDC' : i.privacy !== run.privacy || i.route !== route);
+}
+
+export class Payroll {
+  constructor(
+    private readonly team: Team,
+    private readonly relayer: RelaySubmitter,
+    private readonly prover: BatchProver,
+    private readonly alerts: AlertSink,
+    private readonly opts: PayrollOptions,
+  ) {}
+
+  today(timezone: string): string {
+    return todayIn(timezone, new Date(this.opts.now() * 1000));
+  }
+
+  terms(): { asset: string; decimals: number; maxUnits: bigint } {
+    return { asset: PAYROLL_ASSET, decimals: TOKEN_DECIMALS, maxUnits: this.opts.maxUnits };
+  }
+
+  private get db(): Pool {
+    return this.team.db;
+  }
+
+  async setTreasury(caller: VerifiedCaller, businessId: string, account: string): Promise<void> {
+    if (!StrKey.isValidEd25519PublicKey(account) && !StrKey.isValidContract(account)) throw new BusinessError('INVALID_INPUT', 'Enter a valid account');
+    await this.team.tx(async (c) => {
+      const { name } = await this.team.require(c, businessId, caller, 'treasury.manage');
+      const busy = await c.query("SELECT 1 FROM payroll_runs WHERE business_id = $1 AND state IN ('pending_approval', 'approved', 'executing')", [businessId]);
+      if (busy.rowCount) throw new BusinessError('PAYROLL_OPEN', 'Finish or reject open payrolls first');
+      await c.query('UPDATE businesses SET treasury_account = $2 WHERE id = $1', [businessId, account]);
+      const auditId = await this.team.audit(c, businessId, caller.uid, 'treasury.set');
+      for (const admin of await this.team.recipients(c, businessId, ['admin', 'treasury_operator'])) {
+        await queueEmail(c, emailJob('BUSINESS_ROLE_CHANGED', { uid: admin }, `confidential:treasury:${auditId}:${admin}`, { businessName: name, memberName: 'Business account', role: null, change: 'CHANGED' }), this.opts.now());
+      }
+    });
+  }
+
+  async setCompensation(caller: VerifiedCaller, businessId: string, employeeId: string, units: string): Promise<void> {
+    if (!/^[1-9]\d{0,38}$/.test(units) || BigInt(units) > this.opts.maxUnits) throw new BusinessError('INVALID_INPUT', 'Enter a valid amount');
+    await this.team.tx(async (c) => {
+      await this.team.require(c, businessId, caller, 'compensation.set');
+      const e = await c.query("SELECT 1 FROM employees WHERE id = $1 AND business_id = $2 AND state <> 'removed'", [employeeId, businessId]);
+      if (!e.rowCount) throw new BusinessError('NOT_FOUND', 'This person is not on your team');
+      await c.query(
+        `INSERT INTO compensation (business_id, employee_id, units, currency, set_by, set_at) VALUES ($1, $2, $3, 'USDC', $4, to_timestamp($5))
+         ON CONFLICT (business_id, employee_id) DO UPDATE SET units = EXCLUDED.units, set_by = EXCLUDED.set_by, set_at = EXCLUDED.set_at`,
+        [businessId, employeeId, units, caller.uid, this.opts.now()],
+      );
+      await this.team.audit(c, businessId, caller.uid, 'compensation.set', employeeId);
+    });
+  }
+
+  private async items(c: PoolClient, runId: string): Promise<Item[]> {
+    const { rows } = await c.query('SELECT employee_id, uid, account, units::text AS units, privacy, route, asset, recipient_kind, network FROM payroll_items WHERE run_id = $1 ORDER BY employee_id', [runId]);
+    return rows;
+  }
+
+  async prepare(caller: VerifiedCaller, businessId: string, period: string, lines: PayrollLine[] | null = null, publicConfirmed = false, draft?: { id: string; version: number }): Promise<PreparedRun> {
+    const payDate = isDate(period) ? period : null;
+    if (!payDate && !PERIOD.test(period)) throw new BusinessError('INVALID_INPUT', 'Choose a valid pay date');
+    if (lines !== null) {
+      if (lines.length === 0 || lines.length > 500 || new Set(lines.map((l) => l.employeeId)).size !== lines.length) throw new BusinessError('INVALID_INPUT', 'Choose who to pay');
+      if (lines.some((l) => !UNITS.test(l.units) || BigInt(l.units) > this.opts.maxUnits)) throw new BusinessError('INVALID_INPUT', 'Enter a valid amount');
+    }
+    return this.team.tx(async (c) => {
+      const { name } = await this.team.require(c, businessId, caller, 'payroll.prepare');
+      const b = await c.query('SELECT treasury_account, privacy_mode, timezone FROM businesses WHERE id = $1 FOR UPDATE', [businessId]);
+      if (draft) {
+        const removed = await c.query('DELETE FROM payroll_drafts WHERE id=$1 AND business_id=$2 AND author=$3 AND version=$4', [draft.id, businessId, caller.uid, draft.version]);
+        if (!removed.rowCount) throw new BusinessError('STALE_REVIEW', 'Open the latest draft and try again');
+      }
+      const treasury = b.rows[0]?.treasury_account as string | null;
+      const privacy = b.rows[0]?.privacy_mode as PaymentPrivacy;
+      const route = routeFor(privacy);
+      if (!route) throw new BusinessError('ROUTE_UNAVAILABLE', 'Public payroll is not available yet');
+      if (!treasury) throw new BusinessError('NO_TREASURY', 'Set up the business account first');
+      if (payDate && payDate < todayIn(b.rows[0].timezone, new Date(this.opts.now() * 1000))) throw new BusinessError('INVALID_INPUT', 'Choose a pay date from today', 'payDate');
+      const { rows } = await c.query(
+        `SELECT e.id AS employee_id, e.uid, CASE WHEN e.recipient_kind = 'external_wallet' THEN e.wallet ELSE p.account END AS account, e.recipient_kind, coalesce(e.network, 'stellar-testnet') AS network, comp.units::text AS units, coalesce(comp.currency, 'USDC') AS asset
+           FROM employees e LEFT JOIN compensation comp ON comp.employee_id = e.id AND comp.business_id = e.business_id
+           LEFT JOIN payout_accounts p ON p.uid = e.uid
+          WHERE e.business_id = $1 AND e.state = 'linked' ORDER BY e.id`,
+        [businessId],
+      );
+      const entitled = new Set((await c.query('SELECT employee_id FROM payroll_entitlements WHERE business_id = $1 AND period = $2', [businessId, period])).rows.map((r) => r.employee_id as string));
+      const byId = new Map(rows.map((r) => [r.employee_id as string, r]));
+      let candidates: Item[];
+      let notReady: string[];
+      if (lines) {
+        if (lines.some((l) => !byId.get(l.employeeId)?.account)) throw new BusinessError('RECIPIENT_NOT_READY', 'Someone on this payroll is no longer ready');
+        if (lines.some((line) => {
+          const recipient = byId.get(line.employeeId)!;
+          return recipient.recipient_kind === 'external_wallet' && recipient.account !== line.expectedAccount;
+        })) throw new BusinessError('STALE_REVIEW', 'A recipient changed. Review the payroll again');
+        candidates = lines.map((l) => ({ ...byId.get(l.employeeId)!, units: l.units, privacy: byId.get(l.employeeId)!.recipient_kind === 'external_wallet' ? 'public' : privacy, route: byId.get(l.employeeId)!.recipient_kind === 'external_wallet' ? 'stellar_public' : route }) as Item);
+        notReady = [];
+      } else {
+        candidates = rows.filter((r) => r.account && r.units).map((r) => ({ ...r, privacy: r.recipient_kind === 'external_wallet' ? 'public' : privacy, route: r.recipient_kind === 'external_wallet' ? 'stellar_public' : route })) as Item[];
+        notReady = rows.filter((r) => !r.account).map((r) => r.employee_id as string);
+      }
+      const alreadyPaid = candidates.filter((i) => entitled.has(i.employee_id)).map((i) => i.employee_id);
+      const ready = candidates.filter((i) => !entitled.has(i.employee_id));
+      if (ready.length === 0) {
+        if (alreadyPaid.length) throw new BusinessError('ALREADY_PAID', 'Everyone on this payroll is already paid for this date');
+        throw new BusinessError('NO_PAYEES', 'Nobody on this payroll is ready to be paid');
+      }
+      if (ready.some((i) => i.recipient_kind === 'external_wallet') && (!publicConfirmed || !lines)) throw new BusinessError('INVALID_INPUT', 'Confirm the public payroll payouts');
+      const schedule = payDate ? await activeRule(c, businessId) : null;
+      const scheduled = !!schedule && isOccurrence(schedule, payDate!);
+      const runId = randomUUID();
+      const hash = instructionHash({ businessId, period, token: this.opts.token, treasury, privacy }, ready);
+      await c.query(
+        `INSERT INTO payroll_runs (id, business_id, period, state, instruction_hash, payees, prepared_by, prepared_at, privacy, pay_date, scheduled, public_confirmed)
+         VALUES ($1, $2, $3, 'pending_approval', $4, $5, $6, to_timestamp($7), $8, $9, $10, $11)`,
+        [runId, businessId, period, hash, ready.length, caller.uid, this.opts.now(), privacy, payDate, scheduled, publicConfirmed],
+      );
+      for (const item of ready) {
+        const claimed = await c.query(
+          'INSERT INTO payroll_entitlements (business_id, employee_id, period, run_id) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING',
+          [businessId, item.employee_id, period, runId],
+        );
+        if (!claimed.rowCount) throw new BusinessError('ALREADY_PAID', 'Someone on this payroll is already paid for this date');
+        await c.query(
+          `INSERT INTO payroll_items (run_id, employee_id, uid, account, units, state, privacy, route, asset, verified_at, recipient_kind, network)
+           VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7, $8, to_timestamp($9), $10, $11)`,
+          [runId, item.employee_id, item.uid, item.account, item.units, item.privacy, item.route, item.asset, this.opts.now(), item.recipient_kind ?? 'obiba_account', item.network ?? 'stellar-testnet'],
+        );
+      }
+      await this.team.audit(c, businessId, caller.uid, 'payroll.prepared', runId);
+      await this.team.audit(c, businessId, caller.uid, `payroll.route.${route}`, runId);
+      const facts = { businessName: name, runId, period: periodLabel(period) };
+      for (const checker of await this.team.recipients(c, businessId, ['payroll_checker'], [caller.uid])) {
+        await queueEmail(c, emailJob('PAYROLL_APPROVAL_REQUIRED', { uid: checker }, `confidential:payroll:${runId}:approval:${checker}`, { ...facts, payees: ready.length }), this.opts.now());
+      }
+      return { runId, instructionHash: hash, privacy, payees: ready.length, notReady, alreadyPaid, payDate, scheduled };
+    });
+  }
+
+  async decide(caller: VerifiedCaller, businessId: string, runId: string, decision: 'APPROVED' | 'REJECTED', reviewedHash: string, publicConfirmed = false): Promise<void> {
+    await this.team.tx(async (c) => {
+      const { name } = await this.team.require(c, businessId, caller, 'payroll.approve');
+      const { rows } = await c.query('SELECT r.*, b.treasury_account, b.privacy_mode FROM payroll_runs r JOIN businesses b ON b.id = r.business_id WHERE r.id = $1 AND r.business_id = $2 FOR UPDATE OF r', [runId, businessId]);
+      const run = rows[0];
+      if (!run || run.state !== 'pending_approval') throw new BusinessError('NOT_PENDING', 'This payroll is not waiting for approval');
+      if (run.prepared_by === caller.uid) throw new BusinessError('SAME_PERSON', 'Someone else must approve a payroll you prepared');
+      const items = await this.items(c, runId);
+      if (privacyConflict(run, items)) {
+        await this.team.audit(c, businessId, caller.uid, 'payroll.privacy_mismatch', runId);
+        await this.alerts.fire({ rule: 'payroll_privacy_mismatch', severity: 'page', summary: 'Payroll privacy does not match the business privacy mode', metrics: { stage: 'approve' }, at: this.opts.now() });
+        throw suspicious(4202);
+      }
+      const recomputed = instructionHash({ businessId, period: run.period, token: this.opts.token, treasury: run.treasury_account, privacy: run.privacy }, items);
+      if (recomputed !== run.instruction_hash) {
+        await this.team.audit(c, businessId, caller.uid, 'payroll.hash_mismatch', runId);
+        await this.alerts.fire({ rule: 'payroll_instruction_mismatch', severity: 'page', summary: 'Stored payroll items do not match the prepared instruction', metrics: { stage: 'approve' }, at: this.opts.now() });
+        throw suspicious(4201);
+      }
+      if (reviewedHash !== run.instruction_hash) throw new BusinessError('STALE_REVIEW', 'This payroll changed. Review it again');
+      if (decision === 'APPROVED' && items.some((i) => i.recipient_kind === 'external_wallet') && (!run.public_confirmed || !publicConfirmed)) throw new BusinessError('INVALID_INPUT', 'Confirm the public payroll payouts');
+      const state = decision === 'APPROVED' ? 'approved' : 'rejected';
+      await c.query('UPDATE payroll_runs SET state = $2, decided_by = $3, decided_at = to_timestamp($4), public_approved = $5 WHERE id = $1', [runId, state, caller.uid, this.opts.now(), publicConfirmed]);
+      if (state === 'rejected') await c.query('DELETE FROM payroll_entitlements WHERE run_id = $1', [runId]);
+      await this.team.audit(c, businessId, caller.uid, `payroll.${state}`, runId);
+      const facts = { businessName: name, runId, period: periodLabel(run.period) };
+      const to = new Set([run.prepared_by as string, ...(await this.team.recipients(c, businessId, ['admin'], [caller.uid]))]);
+      for (const uid of to) await queueEmail(c, emailJob('PAYROLL_DECIDED', { uid }, `confidential:payroll:${runId}:decided:${uid}`, { ...facts, decision }), this.opts.now());
+    });
+  }
+
+  async execute(runId: string): Promise<'executing' | 'blocked' | 'skipped'> {
+    const { rows } = await this.db.query(
+      "SELECT r.*, to_char(r.pay_date, 'YYYY-MM-DD') AS pay_day, b.treasury_account, b.name, b.privacy_mode, b.timezone FROM payroll_runs r JOIN businesses b ON b.id = r.business_id WHERE r.id = $1",
+      [runId],
+    );
+    const run = rows[0];
+    if (!run || run.state !== 'approved') return 'skipped';
+    if (run.pay_day && run.pay_day > todayIn(run.timezone, new Date(this.opts.now() * 1000))) return 'skipped';
+    const client = await this.db.connect();
+    let items: Item[];
+    try {
+      items = await this.items(client, runId);
+    } finally {
+      client.release();
+    }
+    const treasury = run.treasury_account as string;
+    const recomputed = instructionHash({ businessId: run.business_id, period: run.period, token: this.opts.token, treasury, privacy: run.privacy }, items);
+    if (recomputed !== run.instruction_hash) return this.block(run, 'instruction_mismatch', 'page');
+    if (privacyConflict(run, items)) return this.block(run, 'privacy_mismatch', 'page');
+    if (items.some((i) => i.recipient_kind === 'external_wallet') && (!run.public_confirmed || !run.public_approved)) return this.block(run, 'public_not_approved', 'page');
+    if (routeFor(run.privacy) !== 'stellar_confidential') return this.block(run, 'route_unavailable', 'page');
+    const current = await this.db.query(
+      `SELECT e.id FROM employees e JOIN payroll_items i ON i.employee_id = e.id AND i.run_id = $1
+       LEFT JOIN payout_accounts p ON p.uid = e.uid
+       WHERE e.business_id = $2 AND e.state = 'linked' AND e.recipient_kind = i.recipient_kind AND (
+         (i.route = 'stellar_confidential' AND e.uid = i.uid AND p.account = i.account)
+         OR (i.route = 'stellar_public' AND e.wallet = i.account AND e.network = i.network AND e.asset = i.asset))`,
+      [runId, run.business_id],
+    );
+    const still = new Set(current.rows.map((r) => r.id as string));
+    if (items.some((i) => !still.has(i.employee_id))) return this.block(run, 'team_changed', 'warn');
+
+    const caller: RelayCaller = { kind: 'business', id: run.business_id, account: treasury };
+    const batches: Item[][] = [];
+    const confidential = items.filter((i) => i.route === 'stellar_confidential');
+    for (let i = 0; i < confidential.length; i += this.opts.batchSize) batches.push(confidential.slice(i, i + this.opts.batchSize));
+    for (const item of items.filter((i) => i.route === 'stellar_public')) batches.push([item]);
+    const submitted: Array<{ batch: number; operationId: string; members: Item[] }> = [];
+    for (const [index, members] of batches.entries()) {
+      const operationId = `payroll-${runId}-${index}`;
+      if (index > 0 && this.prover.requiresConfirmation) {
+        const previous = await this.relayer.job(`payroll-${runId}-${index - 1}`);
+        if (previous?.state !== 'confirmed') break;
+      }
+      if (!(await this.relayer.job(operationId))) {
+        let request: InvocationRequest;
+        try {
+          const prove = members[0]!.route === 'stellar_public' ? this.prover.provePublic?.bind(this.prover) : this.prover.prove.bind(this.prover);
+          if (!prove) throw new ProverUnavailable('Public payout prover is not configured');
+          request = await prove({ businessId: run.business_id, runId, batch: index, treasury, recipients: members.map((m) => m.account), units: members.map((m) => BigInt(m.units)) });
+        } catch (error) {
+          if (submitted.length > 0) break;
+          return this.block(run, error instanceof ProverUnavailable ? 'prover_unavailable' : 'prover_failed', 'page');
+        }
+        if (request.fn !== (members[0]!.route === 'stellar_public' ? 'withdraw' : 'confidential_transfer_batch') || request.contract !== this.opts.token) {
+          if (submitted.length > 0) break;
+          return this.block(run, 'not_confidential', 'page');
+        }
+        try {
+          await this.relayer.submit(operationId, request, caller);
+        } catch {
+          if (submitted.length > 0) break;
+          return this.block(run, 'relay_refused', 'page');
+        }
+      }
+      submitted.push({ batch: index, operationId, members });
+    }
+    await this.team.tx(async (c) => {
+      for (const s of submitted) {
+        await c.query("UPDATE payroll_items SET batch = $3, operation_id = $4, state = 'submitted' WHERE run_id = $1 AND employee_id = ANY($2) AND state = 'pending'", [runId, s.members.map((m) => m.employee_id), s.batch, s.operationId]);
+      }
+      await c.query("UPDATE payroll_runs SET state = 'executing', blocked_reason = NULL WHERE id = $1 AND state = 'approved'", [runId]);
+      await this.team.audit(c, run.business_id, null, 'payroll.submitted', runId);
+    });
+    if (submitted.length < batches.length) {
+      await this.db.query("UPDATE payroll_runs SET state = 'approved' WHERE id = $1 AND state = 'executing'", [runId]);
+      await this.alerts.fire({ rule: 'payroll_partially_submitted', severity: 'warn', summary: 'Part of an approved payroll is waiting to be sent', metrics: { submitted: submitted.length, batches: batches.length }, at: this.opts.now() });
+    }
+    return 'executing';
+  }
+
+  private async block(run: Record<string, any>, reason: string, severity: 'page' | 'warn'): Promise<'blocked'> {
+    await this.team.tx(async (c) => {
+      await c.query("UPDATE payroll_runs SET state = 'blocked', blocked_reason = $2 WHERE id = $1 AND state = 'approved'", [run.id, reason]);
+      await c.query('DELETE FROM payroll_entitlements WHERE run_id = $1', [run.id]);
+      await this.team.audit(c, run.business_id, null, `payroll.blocked.${reason}`, run.id);
+      const facts = { businessName: run.name, runId: run.id, period: periodLabel(run.period) };
+      for (const uid of await this.team.recipients(c, run.business_id, ['admin', 'payroll_maker'])) {
+        await queueEmail(c, emailJob('PAYROLL_FAILED', { uid }, `confidential:payroll:${run.id}:blocked:${uid}`, { ...facts, audience: 'ADMIN' }), this.opts.now());
+      }
+    });
+    await this.alerts.fire({ rule: 'payroll_blocked', severity, summary: 'An approved payroll was not sent', metrics: { reason }, at: this.opts.now() });
+    return 'blocked';
+  }
+
+  async reconcile(): Promise<number> {
+    const { rows: runs } = await this.db.query("SELECT r.id, r.business_id, r.period, r.prepared_by, r.decided_by, b.name FROM payroll_runs r JOIN businesses b ON b.id = r.business_id WHERE r.state = 'executing'");
+    let changed = 0;
+    for (const run of runs) {
+      const { rows: ops } = await this.db.query("SELECT DISTINCT operation_id FROM payroll_items WHERE run_id = $1 AND state = 'submitted'", [run.id]);
+      for (const { operation_id: op } of ops) {
+        const job = await this.relayer.job(op);
+        if (!job) continue;
+        const routes = await this.db.query('SELECT DISTINCT route FROM payroll_items WHERE run_id = $1 AND operation_id = $2', [run.id, op]);
+        const expected = routes.rows[0]?.route === 'stellar_public' ? 'withdraw' : 'confidential_transfer_batch';
+        if (routes.rows.length !== 1 || job.request.fn !== expected || job.request.contract !== this.opts.token) {
+          await this.alerts.fire({ rule: 'payroll_privacy_mismatch', severity: 'page', summary: 'A payroll operation is not a confidential batch', metrics: { stage: 'settle' }, at: this.opts.now() });
+          continue;
+        }
+        if (job.state === 'confirmed' && job.txHash) {
+          const seen = await this.db.query('SELECT 1 FROM chain_events WHERE tx_hash = $1 AND contract = $2 LIMIT 1', [job.txHash, this.opts.token]);
+          if (!seen.rowCount) continue;
+          changed += await this.finishBatch(run, op, 'settled', job.txHash);
+        } else if (job.state === 'failed') {
+          changed += await this.finishBatch(run, op, 'failed', job.txHash);
+        }
+      }
+      await this.closeRun(run);
+    }
+    return changed;
+  }
+
+  private async finishBatch(run: Record<string, any>, operationId: string, state: 'settled' | 'failed', txHash: string | null): Promise<number> {
+    return this.team.tx(async (c) => {
+      const { rows } = await c.query(
+        "UPDATE payroll_items SET state = $3, tx_hash = $4 WHERE run_id = $1 AND operation_id = $2 AND state = 'submitted' RETURNING employee_id, uid",
+        [run.id, operationId, state, txHash],
+      );
+      const facts = { businessName: run.name, runId: run.id, period: periodLabel(run.period) };
+      for (const item of rows) {
+        if (state === 'settled') {
+          if (item.uid) await queueEmail(c, emailJob('PAYROLL_PAID', { uid: item.uid }, `confidential:payroll:${run.id}:paid:${item.employee_id}`, facts), this.opts.now());
+        } else {
+          await c.query('DELETE FROM payroll_entitlements WHERE run_id = $1 AND employee_id = $2', [run.id, item.employee_id]);
+          if (item.uid) await queueEmail(c, emailJob('PAYROLL_FAILED', { uid: item.uid }, `confidential:payroll:${run.id}:failed:${item.employee_id}`, { ...facts, audience: 'EMPLOYEE' }), this.opts.now());
+        }
+      }
+      if (rows.length) await this.team.audit(c, run.business_id, null, `payroll.batch_${state}`, run.id);
+      return rows.length;
+    });
+  }
+
+  private async closeRun(run: Record<string, any>): Promise<void> {
+    await this.team.tx(async (c) => {
+      const { rows } = await c.query(
+        `SELECT count(*) FILTER (WHERE state IN ('pending', 'submitted'))::int AS open, count(*) FILTER (WHERE state = 'settled')::int AS settled,
+                count(*) FILTER (WHERE state = 'failed')::int AS failed FROM payroll_items WHERE run_id = $1`,
+        [run.id],
+      );
+      const t = rows[0];
+      if (t.open > 0) return;
+      const final = t.failed === 0 ? 'settled' : t.settled === 0 ? 'failed' : 'partially_failed';
+      const closed = await c.query("UPDATE payroll_runs SET state = $2, finished_at = to_timestamp($3) WHERE id = $1 AND state = 'executing'", [run.id, final, this.opts.now()]);
+      if (!closed.rowCount) return;
+      await this.team.audit(c, run.business_id, null, `payroll.${final}`, run.id);
+      const facts = { businessName: run.name, runId: run.id, period: periodLabel(run.period) };
+      const to = new Set([run.prepared_by as string, run.decided_by as string, ...(await this.team.recipients(c, run.business_id, ['admin']))]);
+      for (const uid of to) {
+        if (t.settled > 0) await queueEmail(c, emailJob('PAYROLL_SETTLED', { uid }, `confidential:payroll:${run.id}:settled:${uid}`, { ...facts, payees: t.settled }), this.opts.now());
+        if (t.failed > 0) await queueEmail(c, emailJob('PAYROLL_FAILED', { uid }, `confidential:payroll:${run.id}:failed-admin:${uid}`, { ...facts, audience: 'ADMIN' }), this.opts.now());
+      }
+    });
+  }
+}
+
+export class RelayBindings {
+  constructor(
+    private readonly db: Pool,
+    private readonly team: Team,
+    private readonly now: () => number,
+  ) {}
+
+  async sweep(limit = 100): Promise<number> {
+    const { rows } = await this.db.query(
+      `SELECT operation_id, request->>'fn' AS fn, caller_id, caller_account FROM relay_jobs
+        WHERE state = 'confirmed' AND caller_kind = 'user' AND post_processed_at IS NULL AND request->>'fn' IN ('register', 'rekey')
+        ORDER BY updated_at LIMIT $1`,
+      [limit],
+    );
+    for (const job of rows) {
+      const full = await this.db.query('SELECT request FROM relay_jobs WHERE operation_id = $1', [job.operation_id]);
+      const who = authorizers(full.rows[0].request);
+      const account = who.length === 1 ? who[0]! : null;
+      try {
+        if (account && job.fn === 'register') await this.team.bindPayoutAccount(job.caller_id, account, job.operation_id);
+        if (account && job.fn === 'rekey') await this.team.recordKeysUpdated(job.caller_id, account, job.operation_id);
+      } finally {
+        await this.db.query('UPDATE relay_jobs SET post_processed_at = to_timestamp($2) WHERE operation_id = $1', [job.operation_id, this.now()]);
+      }
+    }
+    return rows.length;
+  }
+}

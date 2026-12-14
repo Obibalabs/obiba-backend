@@ -1,0 +1,166 @@
+import type { Pool } from 'pg';
+import type { BusinessRole, TypedEmailJob } from '@obiba/domain';
+
+export interface VerifiedCaller {
+  uid: string;
+  email: string | null;
+  emailVerified: boolean;
+  authTime: number;
+}
+
+export class InvalidToken extends Error {}
+
+export interface IdentityVerifier {
+  verify(token: string): Promise<VerifiedCaller>;
+}
+
+export interface FirebaseAuthLike {
+  verifyIdToken(token: string, checkRevoked: boolean): Promise<{ uid: string; email?: string; email_verified?: boolean; auth_time: number }>;
+}
+
+export class FirebaseVerifier implements IdentityVerifier {
+  constructor(private readonly auth: FirebaseAuthLike) {}
+
+  async verify(token: string): Promise<VerifiedCaller> {
+    if (!token || token.length > 4096) throw new InvalidToken('invalid token');
+    let decoded;
+    try {
+      decoded = await this.auth.verifyIdToken(token, true);
+    } catch {
+      throw new InvalidToken('invalid token');
+    }
+    return { uid: decoded.uid, email: decoded.email ?? null, emailVerified: decoded.email_verified === true, authTime: decoded.auth_time };
+  }
+}
+
+export interface LiveProfile {
+  uid: string;
+  handle: string | null;
+  displayName: string;
+  active: boolean;
+}
+
+export interface CanonicalBusiness {
+  name: string;
+  ownerUid: string;
+}
+
+export interface BusinessAccess {
+  role: BusinessRole;
+  actions: string[];
+}
+
+export interface BusinessMember {
+  uid: string;
+  role: BusinessRole;
+  displayName: string;
+}
+
+export interface TreasuryFundingStart {
+  fundingId: string;
+  uid: string;
+  businessId: string;
+  sourceAccountId: string;
+  clientId: string;
+  units: string;
+  note: string | null;
+}
+
+export interface PendingTreasuryFunding {
+  fundingId: string;
+  businessId: string;
+  businessName: string;
+  clientId: string;
+  units: string;
+  note: string | null;
+  createdBy: string;
+}
+
+export interface LiveDirectory {
+  profile(uid: string): Promise<LiveProfile | null>;
+  resolveHandle(handle: string): Promise<LiveProfile | null>;
+  enqueueEmail(job: TypedEmailJob): Promise<void>;
+  business(businessId: string): Promise<CanonicalBusiness | null>;
+  access(businessId: string, uid: string): Promise<BusinessAccess | null>;
+  members(businessId: string): Promise<BusinessMember[]>;
+  beginTreasuryFunding(input: TreasuryFundingStart): Promise<{ status: string; fundingId: string | null; state: string | null }>;
+  completeTreasuryFunding(fundingId: string, transferId: string): Promise<string>;
+  failTreasuryFunding(fundingId: string, reason: string): Promise<string>;
+  pendingTreasuryFundings(limit: number, minAgeSeconds: number): Promise<PendingTreasuryFunding[]>;
+  treasuryPayout(transferId: string, businessId: string, recipientUid: string, units: string): Promise<string>;
+}
+
+interface ProfileRow { uid: string; handle: string | null; display_name: string; active: boolean }
+
+const toProfile = (r: ProfileRow): LiveProfile => ({ uid: r.uid, handle: r.handle, displayName: r.display_name, active: r.active });
+
+export class PgLiveDirectory implements LiveDirectory {
+  constructor(private readonly live: Pool) {}
+
+  async profile(uid: string): Promise<LiveProfile | null> {
+    const { rows } = await this.live.query<ProfileRow>('select $1::text as uid, handle, display_name, active from bridge.profile($1)', [uid]);
+    return rows[0] ? toProfile(rows[0]) : null;
+  }
+
+  async resolveHandle(handle: string): Promise<LiveProfile | null> {
+    const { rows } = await this.live.query<ProfileRow>('select uid, handle, display_name, active from bridge.resolve_handle($1)', [handle]);
+    return rows[0] ? toProfile(rows[0]) : null;
+  }
+
+  async enqueueEmail(job: TypedEmailJob): Promise<void> {
+    await this.live.query('select bridge.enqueue_email($1::jsonb)', [JSON.stringify(job)]);
+  }
+
+  async business(businessId: string): Promise<CanonicalBusiness | null> {
+    const { rows } = await this.live.query<{ name: string; owner_uid: string }>('select name, owner_uid from bridge.business($1)', [businessId]);
+    return rows[0] ? { name: rows[0].name, ownerUid: rows[0].owner_uid } : null;
+  }
+
+  async access(businessId: string, uid: string): Promise<BusinessAccess | null> {
+    const { rows } = await this.live.query<{ role: BusinessRole; actions: string[] }>('select role, actions from bridge.business_access($1, $2)', [businessId, uid]);
+    return rows[0] ? { role: rows[0].role, actions: rows[0].actions } : null;
+  }
+
+  async members(businessId: string): Promise<BusinessMember[]> {
+    const { rows } = await this.live.query<{ uid: string; role: BusinessRole; display_name: string }>('select uid, role, display_name from bridge.business_members($1)', [businessId]);
+    return rows.map((r) => ({ uid: r.uid, role: r.role, displayName: r.display_name }));
+  }
+
+  async beginTreasuryFunding(i: TreasuryFundingStart): Promise<{ status: string; fundingId: string | null; state: string | null }> {
+    const { rows } = await this.live.query<{ status: string; funding_id: string | null; state: string | null }>(
+      'select status, funding_id, state from bridge.begin_treasury_funding($1, $2, $3, $4, $5, $6, $7)',
+      [i.fundingId, i.uid, i.businessId, i.sourceAccountId, i.clientId, i.units, i.note],
+    );
+    const r = rows[0];
+    return r ? { status: r.status, fundingId: r.funding_id, state: r.state } : { status: 'INVALID', fundingId: null, state: null };
+  }
+
+  async completeTreasuryFunding(fundingId: string, transferId: string): Promise<string> {
+    const { rows } = await this.live.query<{ s: string }>('select bridge.complete_treasury_funding($1, $2) as s', [fundingId, transferId]);
+    return rows[0]?.s ?? 'NOT_FOUND';
+  }
+
+  async failTreasuryFunding(fundingId: string, reason: string): Promise<string> {
+    const { rows } = await this.live.query<{ s: string }>('select bridge.fail_treasury_funding($1, $2) as s', [fundingId, reason]);
+    return rows[0]?.s ?? 'NOT_FOUND';
+  }
+
+  async treasuryPayout(transferId: string, businessId: string, recipientUid: string, units: string): Promise<string> {
+    const { rows } = await this.live.query<{ status: string }>('select status from bridge.treasury_payout($1, $2, $3, $4)', [transferId, businessId, recipientUid, units]);
+    return rows[0]?.status ?? 'INVALID';
+  }
+
+  async pendingTreasuryFundings(limit: number, minAgeSeconds: number): Promise<PendingTreasuryFunding[]> {
+    const { rows } = await this.live.query('select * from bridge.pending_treasury_fundings($1, $2)', [limit, minAgeSeconds]);
+    return rows.map((r) => ({
+      fundingId: r.funding_id, businessId: r.business_id, businessName: r.business_name, clientId: r.client_id,
+      units: r.units, note: r.note ?? null, createdBy: r.created_by,
+    }));
+  }
+}
+
+export function normalizeEmail(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const value = raw.normalize('NFKC').trim().toLowerCase();
+  return /^[^\s@]{1,64}@[^\s@]{1,189}\.[a-z]{2,24}$/.test(value) ? value : null;
+}

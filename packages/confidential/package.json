@@ -1,0 +1,73 @@
+{
+  "name": "@obiba/confidential",
+  "version": "0.1.0",
+  "private": true,
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "test": "jest --runInBand",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "start": "node dist/bin/run.js"
+  },
+  "jest": {
+    "testEnvironment": "node",
+    "roots": [
+      "<rootDir>/test"
+    ],
+    "testTimeout": 120000,
+    "transform": {
+      "^.+\\.(ts|js|mjs)$": [
+        "ts-jest",
+        {
+          "tsconfig": {
+            "allowJs": true,
+            "esModuleInterop": true
+          },
+          "diagnostics": {
+            "ignoreCodes": [
+              151001
+            ]
+          }
+        }
+      ]
+    },
+    "moduleFileExtensions": [
+      "ts",
+      "js",
+      "mjs",
+      "json"
+    ],
+    "transformIgnorePatterns": [
+      "/node_modules/\\.pnpm/(?!(uint8array-extras@|@exodus\\+bytes@|@noble\\+))"
+    ],
+    "moduleNameMapper": {
+      "^@obiba/(domain|db)$": "<rootDir>/../$1/src"
+    }
+  },
+  "dependencies": {
+    "@stellar/stellar-sdk": "17.4.0",
+    "pg": "^8.23.1",
+    "@google-cloud/kms": "^5.7.0",
+    "@obiba/domain": "workspace:*",
+    "graphql": "^16.14.2",
+    "graphql-yoga": "^5.24.4",
+    "@graphql-yoga/plugin-persisted-operations": "^3.24.4",
+    "@escape.tech/graphql-armor": "^3.2.0",
+    "firebase-admin": "^14.5.0"
+  },
+  "devDependencies": {
+    "@testcontainers/postgresql": "^11.14.0",
+    "@types/jest": "^30.0.0",
+    "@types/node": "^22.20.5",
+    "@types/pg": "^8.23.1",
+    "jest": "^30.5.2",
+    "testcontainers": "^11.14.0",
+    "ts-jest": "^29.4.14",
+    "typescript": "5.9.3",
+    "@obiba/db": "workspace:*"
+  },
+  "files": [
+    "dist"
+  ]
+}

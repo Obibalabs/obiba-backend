@@ -1,0 +1,11 @@
+drop function if exists bridge.complete_treasury_deposit(uuid, uuid);
+drop function if exists bridge.pending_treasury_deposits(integer);
+drop function if exists ops.credit_verified_stellar_public_deposit(uuid, text, numeric, bigint, text, text);
+alter function ops.credit_verified_stellar_personal_deposit(uuid, text, numeric, bigint, text, text) rename to credit_verified_stellar_public_deposit;
+grant execute on function ops.credit_verified_stellar_public_deposit(uuid, text, numeric, bigint, text, text) to obiba_app, obiba_worker;
+drop function if exists ops.credit_verified_stellar_business_deposit(uuid, text, numeric, bigint, text, text);
+drop table if exists ops.treasury_deposits;
+drop trigger if exists deposits_business_guard on ops.deposits;
+drop function if exists ops.guard_business_deposit();
+drop index if exists ops.deposits_by_business;
+alter table ops.deposits drop constraint if exists deposits_business_target, drop column if exists business_id;
