@@ -337,7 +337,7 @@ export class DepositPoller {
     private readonly stellar: StellarDepositVerifyOptions = {},
   ) {}
 
-  private async verifyAndSettleStellar(d: DepositPollRow, txHash: string): Promise<'credited' | 'shielding_failed' | 'review' | 'pending'> {
+  private async verifyAndSettleStellar(d: DepositPollRow, txHash: string): Promise<'credited' | 'shielding_pending' | 'review' | 'pending'> {
     const destNet = (d.destination_network ?? 'stellar-testnet').toLowerCase();
     const horizonUrl = this.stellar.horizonUrl ?? (destNet === 'stellar' || destNet === 'stellar-mainnet' ? 'https://horizon.stellar.org' : 'https://horizon-testnet.stellar.org');
     const issuer = stellarIssuerFromContract(d.destination_usdc_contract, this.stellar.defaultUsdcIssuer ?? DEFAULT_TIDEPOOL_STELLAR_ISSUER);
@@ -392,22 +392,23 @@ export class DepositPoller {
     await withTx(this.pool, async (c) => {
       await c.query(
         `update ops.deposits
-            set status = 'SHIELDING_FAILED',
+            set status = 'SHIELDING_PENDING',
                 destination_tx_hash = $2,
                 actual_settled_amount = $3::numeric,
-                shielding_status = 'FAILED',
-                shielding_error = 'Stellar USDC settled on-chain; awaiting confidential shielding execution.',
+                shielding_status = 'PENDING',
+                shielding_error = null,
+                shielding_next_at = now(),
                 updated_at = now()
           where id = $1 and status in ('VERIFYING_SETTLEMENT', 'DESTINATION_SETTLEMENT_CONFIRMED')`,
         [d.id, txHash, check.amount.toString()],
       );
       await c.query(
-        "insert into ops.deposit_events(deposit_id, uid, from_status, to_status, source, reference, details) values ($1, $2, $3, 'SHIELDING_FAILED', 'destination_adapter', $4, $5)",
+        "insert into ops.deposit_events(deposit_id, uid, from_status, to_status, source, reference, details) values ($1, $2, $3, 'SHIELDING_PENDING', 'destination_adapter', $4, $5)",
         [d.id, d.uid, d.status, txHash, JSON.stringify({ destination_network: destNet, settled_stroops: check.amount.toString() })],
       );
     });
-    await publishUserEvents(this.publisher, [{ uid: d.uid, kind: 'deposit', id: d.id, status: 'SHIELDING_FAILED' }]);
-    return 'shielding_failed';
+    await publishUserEvents(this.publisher, [{ uid: d.uid, kind: 'deposit', id: d.id, status: 'SHIELDING_PENDING' }]);
+    return 'shielding_pending';
   }
 
   async pollBatch(limit = 25): Promise<number> {

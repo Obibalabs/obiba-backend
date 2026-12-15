@@ -12,6 +12,7 @@ import { NativeProver, type Param, type Toolchain } from './native';
 
 export const TESTNET_PASSPHRASE = 'Test SDF Network ; September 2015';
 export const IDENTITY = '0'.repeat(128);
+export const SHIELD_SUBJECT = 'shield';
 const K = 8;
 const TAG = 'obiba/testnet-custody/v1';
 const AUTH_LEDGERS = 200;
@@ -219,9 +220,11 @@ export class TestnetKeyStore implements ScalarCustody {
         return request;
       }
       if (op.kind === 'public') return await this.publicPayout(row, secret, op);
+      if (op.kind === 'shield_batch') return await this.shieldBatch(row, secret, op);
       return await this.batch(row, secret, op);
     } catch (error) {
-      if (!(error instanceof CustodyRefused)) await this.audit(keyRef, op.kind, row.subject, op.kind === 'batch' ? op.authorization.runId : null, 'failed', 'operation failed');
+      const ref = op.kind === 'batch' ? op.authorization.runId : op.kind === 'shield_batch' ? op.batchId : null;
+      if (!(error instanceof CustodyRefused)) await this.audit(keyRef, op.kind, row.subject, ref, 'failed', 'operation failed');
       throw error;
     }
   }
@@ -249,18 +252,51 @@ export class TestnetKeyStore implements ScalarCustody {
       await this.audit(row.key_ref, 'batch', row.subject, authorization.runId, 'denied', 'payroll run is not approved for this key');
       throw new CustodyRefused('This payroll run is not approved for this key');
     }
+    return this.proveBatch(row, s, op.statement, lines, op.senderAuditorKey, op.latestLedger, 'batch', authorization.runId, `batch ${authorization.batch}`);
+  }
+
+  private async shieldBatch(row: Row, s: Secret, op: Extract<CustodyOperation, { kind: 'shield_batch' }>): Promise<InvocationRequest> {
+    const { rows } = await this.db.query<{ state: string; lines: Array<{ account: string; units: string }> }>('SELECT state, lines FROM shield_batches WHERE id = $1', [op.batchId]);
+    const batch = rows[0];
+    const same = !!batch && Array.isArray(batch.lines) && batch.lines.length === K && op.lines.length === K
+      && batch.lines.every((l, i) => l.account === op.lines[i]!.account && BigInt(l.units) === op.lines[i]!.units);
+    if (!batch || batch.state !== 'proving' || row.subject !== SHIELD_SUBJECT || !same) {
+      await this.audit(row.key_ref, 'shield_batch', row.subject, op.batchId, 'denied', 'shield batch is not approved for this key');
+      throw new CustodyRefused('This shield batch is not approved for this key');
+    }
+    return this.proveBatch(row, s, op.statement, op.lines, op.senderAuditorKey, op.latestLedger, 'shield_batch', op.batchId, 'shield batch');
+  }
+
+  async balance(keyRef: string): Promise<{ spendable: bigint; receiving: bigint }> {
+    const row = await this.row(keyRef);
+    const state = this.unseal<State>(keyRef, 'state', row.state);
+    const spend = state.pending ? state.pending.spend : state.spend;
+    return { spendable: BigInt(spend.v), receiving: BigInt(state.receiving.v) };
+  }
+
+  private async proveBatch(
+    row: Row,
+    s: Secret,
+    statement: bigint,
+    lines: BatchLineRequest[],
+    senderAuditorKey: string,
+    latestLedger: number,
+    action: string,
+    reference: string,
+    detail: string,
+  ): Promise<InvocationRequest> {
     const state = await this.sync(row);
     if (state.receiving.v !== '0' || state.receiving.r !== '0') throw new MergeRequired('The treasury must merge its incoming balance first');
     const spend = open(state.spend);
     const total = lines.reduce((t, l) => t + l.units, 0n);
     if (total > spend.v) {
-      await this.audit(row.key_ref, 'batch', row.subject, authorization.runId, 'denied', 'treasury balance too low');
+      await this.audit(row.key_ref, action, row.subject, reference, 'denied', 'treasury balance too low');
       throw new CustodyRefused('The treasury balance is too low for this payroll');
     }
     const rE = randomField();
     const sigma = randomField();
-    const [kx, ky] = split(op.senderAuditorKey);
-    const inputs: bigint[] = [BigInt(s.sk), spend.v, spend.r, rE, BigInt(s.addrF), sigma, kx, ky, op.statement];
+    const [kx, ky] = split(senderAuditorKey);
+    const inputs: bigint[] = [BigInt(s.sk), spend.v, spend.r, rE, BigInt(s.addrF), sigma, kx, ky, statement];
     const sigmas: bigint[] = [];
     for (const line of lines) {
       const [vx, vy] = split(line.viewingKey);
@@ -303,8 +339,8 @@ export class TestnetKeyStore implements ScalarCustody {
     });
     const data = bytes(record({ payload, proof: bytes(proof) }).toXDR());
     const to = xdr.ScVal.scvVec(lines.map((l) => new Address(l.account).toScVal()));
-    const request = await this.sign(row, s, 'confidential_transfer_batch', [new Address(row.account).toScVal(), to, data], op.latestLedger);
-    await this.audit(row.key_ref, 'batch', row.subject, authorization.runId, 'allowed', `batch ${authorization.batch}`);
+    const request = await this.sign(row, s, 'confidential_transfer_batch', [new Address(row.account).toScVal(), to, data], latestLedger);
+    await this.audit(row.key_ref, action, row.subject, reference, 'allowed', detail);
     return request;
   }
 

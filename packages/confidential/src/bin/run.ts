@@ -36,6 +36,7 @@ import { PgPendingLedger } from '../personal/pending';
 import { PERSONAL_SCHEMA } from '../personal/schema';
 import { PERSONAL_DEFAULTS, PersonalAccounts, importAuditorKeys } from '../personal/service';
 import { PgRequestLedger } from '../personal/requests';
+import { DepositShielding, SHIELD_DEFAULTS, SHIELD_SCHEMA } from '../personal/shielding';
 
 const COMPONENTS = ['relayer', 'indexer', 'monitor', 'archive', 'deadman', 'business'] as const;
 const DEFAULT_COMPONENTS = ['relayer', 'indexer', 'monitor', 'archive', 'deadman'];
@@ -353,6 +354,20 @@ async function main(): Promise<void> {
           const treasuries = new TreasurySetup(db, keystore, chain, submitter, { groupId: p.groupId, allowanceLedgers: PERSONAL_DEFAULTS.allowanceLedgers, maxAttempts: 5, now });
           launch('business', cfg.pollMs * 5, () => treasuries.provision());
           launch('business', cfg.pollMs * 5, () => treasuries.recordDeposits());
+          const shieldSecret = process.env.CONFIDENTIAL_SHIELD_FUNDER_SECRET;
+          let shieldFunder: Keypair | null = null;
+          if (shieldSecret) {
+            if (!/^S[A-Z2-7]{55}$/.test(shieldSecret)) throw new ConfigurationError('CONFIDENTIAL_SHIELD_FUNDER_SECRET is invalid');
+            shieldFunder = Keypair.fromSecret(shieldSecret);
+            if ([p.funder, p.registrar, p.owner].some((k) => k.publicKey() === shieldFunder!.publicKey())) throw new ConfigurationError('The shield funder must be its own account');
+          }
+          const windowSeconds = Number(process.env.CONFIDENTIAL_SHIELD_WINDOW_SECONDS ?? SHIELD_DEFAULTS.windowSeconds);
+          if (!Number.isInteger(windowSeconds) || windowSeconds < 0 || windowSeconds > 3_600) throw new ConfigurationError('CONFIDENTIAL_SHIELD_WINDOW_SECONDS is invalid');
+          await db.query(SHIELD_SCHEMA);
+          const shielding = new DepositShielding(db, live, accounts, chain, keystore, submitter, shieldFunder, {
+            ...SHIELD_DEFAULTS, groupId: p.groupId, allowanceLedgers: PERSONAL_DEFAULTS.allowanceLedgers, now, windowSeconds,
+          });
+          launch('business', cfg.pollMs * 2, () => shielding.run());
         }
       }
       const payroll = new Payroll(team, submitter, prover, cfg.alerts, { now, token: cfg.token, batchSize: 8, maxUnits: 10n ** 12n });

@@ -29,7 +29,8 @@ export type CustodyOperation =
   | { kind: 'register'; auditorId: number; latestLedger: number }
   | { kind: 'merge'; latestLedger: number }
   | { kind: 'public'; authorization: PayrollAuthorization; account: string; units: bigint; senderAuditorKey: string; latestLedger: number }
-  | { kind: 'batch'; authorization: PayrollAuthorization; statement: bigint; lines: BatchLineRequest[]; senderAuditorKey: string; latestLedger: number };
+  | { kind: 'batch'; authorization: PayrollAuthorization; statement: bigint; lines: BatchLineRequest[]; senderAuditorKey: string; latestLedger: number }
+  | { kind: 'shield_batch'; batchId: string; statement: bigint; lines: BatchLineRequest[]; senderAuditorKey: string; latestLedger: number };
 
 export interface ScalarCustody {
   readonly kind: 'testnet-software' | 'attested-enclave';

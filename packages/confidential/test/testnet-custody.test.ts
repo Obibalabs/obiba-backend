@@ -8,7 +8,8 @@ import { instructionHash } from '../src/business/payroll';
 import { CustodyRefused } from '../src/custody/custody';
 import { CustodyBatchProver } from '../src/custody/batch-prover';
 import { TreasurySetup } from '../src/custody/treasury';
-import { TESTNET_PASSPHRASE, TestnetCustodyRefused, TestnetKeyStore, refuseOutsideTestnet, testnetCustodyConfig, type TestnetKeyStoreOptions } from '../src/custody/testnet-keystore';
+import { SHIELD_SUBJECT, TESTNET_PASSPHRASE, TestnetCustodyRefused, TestnetKeyStore, fieldOf, refuseOutsideTestnet, testnetCustodyConfig, type TestnetKeyStoreOptions } from '../src/custody/testnet-keystore';
+import { SHIELD_SCHEMA } from '../src/personal/shielding';
 import { H, commit, mul, pointToHex } from '../src/personal/request-proof';
 import { FakePersonalChain, TOKEN } from './personal-fixtures';
 import { startTwoDatabases, type TwoDatabases } from './live-db';
@@ -263,4 +264,65 @@ describe('the testnet payroll key store with the real proving toolchain', () => 
     expect(request.auth).toHaveLength(1);
   }, 600_000);
 
+
+  test('a shield batch gets a real proof only for its exact approved lines, from the shield key, and hides every amount', async () => {
+    await dbs.confidential.query(SHIELD_SCHEMA);
+    const handle = await store.generate('business_prover', SHIELD_SUBJECT);
+    const auditorId = 5001;
+    chain.auditors.set(auditorId, { point: point(), account: handle.account });
+    const deposited = pointToHex(commit(30_000_000n, 0n)!);
+    chain.registered.set(handle.account, { spendingKey: handle.spendingKey, viewingKey: handle.viewingKey, spendable: '0'.repeat(128), receiving: deposited, auditorId });
+    await store.recordDeposits(handle.keyRef, [{ id: 'shield-dep-1', units: 30_000_000n }]);
+    expect((await store.authorize(handle.keyRef, { kind: 'merge', latestLedger: 5_000 })).fn).toBe('merge');
+    chain.registered.set(handle.account, { ...chain.registered.get(handle.account)!, spendable: deposited, receiving: '0'.repeat(128) });
+    await store.afterMerge(handle.keyRef);
+    expect(await store.balance(handle.keyRef)).toEqual({ spendable: 30_000_000n, receiving: 0n });
+    let next = 5100;
+    const person = (units: bigint) => {
+      const account = Keypair.random().publicKey();
+      const auditorKey = point();
+      next += 1;
+      chain.auditors.set(next, { point: auditorKey, account });
+      return { account, viewingKey: point(), auditorKey, units };
+    };
+    const self = { account: handle.account, viewingKey: handle.viewingKey, auditorKey: chain.auditors.get(auditorId)!.point, units: 0n };
+    const lines = [person(0n), self, person(2_883_237n), person(0n), self, person(14_423_477n), self, person(0n)];
+    const batchId = randomBytes(12).toString('hex');
+    await dbs.confidential.query("INSERT INTO shield_batches (id, state, lines, real_lines, created_at) VALUES ($1, 'proving', $2, 2, now())", [
+      batchId, JSON.stringify(lines.map((l) => ({ account: l.account, units: l.units.toString() }))),
+    ]);
+    const op = {
+      kind: 'shield_batch' as const, batchId, statement: fieldOf(`shield:${batchId}`),
+      lines: lines.map((l, i) => ({ ...l, data: fieldOf(`shield:${batchId}:${i}`) })), senderAuditorKey: self.auditorKey, latestLedger: 5_000,
+    };
+    await expect(store.authorize(handle.keyRef, { ...op, lines: op.lines.map((l, i) => (i === 2 ? { ...l, units: l.units + 1n } : l)) })).rejects.toBeInstanceOf(CustodyRefused);
+    await expect(store.authorize(handle.keyRef, { ...op, lines: [op.lines[1]!, op.lines[0]!, ...op.lines.slice(2)] })).rejects.toBeInstanceOf(CustodyRefused);
+    const other = await store.generate('business_prover', randomUUID());
+    await expect(store.authorize(other.keyRef, op)).rejects.toBeInstanceOf(CustodyRefused);
+
+    const request = await store.authorize(handle.keyRef, op);
+    expect(request).toMatchObject({ contract: TOKEN, fn: 'confidential_transfer_batch' });
+    const vec = (v: xdr.ScVal): xdr.ScVal[] => (v.type === 'scvVec' ? v.vec ?? [] : []);
+    const raw = (v: xdr.ScVal): Buffer => (v.type === 'scvBytes' ? Buffer.from(v.bytes.value) : Buffer.alloc(0));
+    const field = (m: xdr.ScVal, k: string): xdr.ScVal => (m.type === 'scvMap' ? (m.map ?? []).find((e) => e.key.type === 'scvSymbol' && e.key.sym.toString() === k)!.val : m);
+    expect(Address.fromScVal(xdr.ScVal.fromXDR(request.args[0]!, 'base64')).toString()).toBe(handle.account);
+    expect(vec(xdr.ScVal.fromXDR(request.args[1]!, 'base64')).map((v) => Address.fromScVal(v).toString())).toEqual(lines.map((l) => l.account));
+    const data = xdr.ScVal.fromXDR(raw(xdr.ScVal.fromXDR(request.args[2]!, 'base64')));
+    expect(raw(field(data, 'proof')).length).toBeGreaterThan(1_000);
+    const payload = field(data, 'payload').toXDR('hex');
+    for (const units of [2_883_237n, 14_423_477n, 17_306_714n, 30_000_000n - 17_306_714n]) expect(payload).not.toContain(units.toString(16).padStart(64, '0'));
+    expect(await store.balance(handle.keyRef)).toEqual({ spendable: 30_000_000n - 17_306_714n, receiving: 0n });
+
+    await dbs.confidential.query("UPDATE shield_batches SET state = 'submitted' WHERE id = $1", [batchId]);
+    await expect(store.authorize(handle.keyRef, op)).rejects.toBeInstanceOf(CustodyRefused);
+    const denied = (await dbs.confidential.query("SELECT key_ref, run_id, reason FROM custody_audit WHERE action = 'shield_batch' AND outcome = 'denied' ORDER BY id")).rows;
+    expect(denied).toEqual([
+      { key_ref: handle.keyRef, run_id: batchId, reason: 'shield batch is not approved for this key' },
+      { key_ref: handle.keyRef, run_id: batchId, reason: 'shield batch is not approved for this key' },
+      { key_ref: other.keyRef, run_id: batchId, reason: 'shield batch is not approved for this key' },
+      { key_ref: handle.keyRef, run_id: batchId, reason: 'shield batch is not approved for this key' },
+    ]);
+    const allowed = (await dbs.confidential.query("SELECT run_id, reason FROM custody_audit WHERE key_ref = $1 AND action = 'shield_batch' AND outcome = 'allowed'", [handle.keyRef])).rows;
+    expect(allowed).toEqual([{ run_id: batchId, reason: 'shield batch' }]);
+  }, 600_000);
 });

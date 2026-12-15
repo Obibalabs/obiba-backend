@@ -1248,49 +1248,10 @@ export class DepositsResolver {
                   );
                   return refreshed.rows[0] ?? row;
                 }
-                if (row.requires_shielding && adapter.executeShielding) {
-                  const shield = await adapter.executeShielding({
-                    depositId: row.id,
-                    uid,
-                    destination,
-                    settlementTxHash: verified.txHash,
-                    settledAmount: verified.settledAmount,
-                    idempotencyKey: `stellar-shield:${row.id}:${verified.txHash}`,
-                  });
-                  if (shield.ok) {
-                    const confCheck = adapter.verifyConfidentialSettlement
-                      ? await adapter.verifyConfidentialSettlement({
-                          depositId: row.id,
-                          destination,
-                          shieldingTxHash: shield.shieldingTxHash,
-                          confidentialRef: shield.confidentialRef,
-                          expectedAmount: shield.shieldedAmount,
-                        })
-                      : { verified: true as const, confidentialRef: shield.confidentialRef, creditedAmount: shield.shieldedAmount, poolContract: destination.poolContract ?? '' };
-                    if (confCheck.verified) {
-                      await withUserTx(this.pool, uid, async (c) => {
-                        await c.query(
-                          'select * from ops.record_verified_stellar_confidential_deposit($1, $2, $3::numeric, $4, $5, $6::numeric)',
-                          [row.id, verified.txHash, verified.settledAmount, shield.shieldingTxHash, confCheck.confidentialRef, confCheck.creditedAmount],
-                        );
-                      });
-                      const refreshed = await withUserTx(this.pool, uid, (c) =>
-                        c.query<DepositRow>(`${DEPOSIT_SELECT} where d.id = $1`, [row.id]),
-                      );
-                      return refreshed.rows[0] ?? row;
-                    }
-                    nextStatus = 'SHIELDING_FAILED';
-                    shieldingStatus = 'FAILED';
-                    shieldingError = confCheck.reason.slice(0, 200);
-                  } else {
-                    nextStatus = 'SHIELDING_FAILED';
-                    shieldingStatus = 'FAILED';
-                    shieldingError = shield.reason.slice(0, 200);
-                  }
-                } else if (row.requires_shielding) {
-                  nextStatus = 'SHIELDING_FAILED';
-                  shieldingStatus = 'FAILED';
-                  shieldingError = 'Stellar USDC settled on-chain; Soroban shielding relayer is awaiting configuration.';
+                if (row.requires_shielding) {
+                  nextStatus = 'SHIELDING_PENDING';
+                  shieldingStatus = 'PENDING';
+                  shieldingError = null;
                 } else {
                   nextStatus = 'DESTINATION_SETTLEMENT_CONFIRMED';
                 }
@@ -1325,9 +1286,10 @@ export class DepositsResolver {
                  actual_settled_amount = coalesce($6, actual_settled_amount),
                  shielding_status = $7,
                  shielding_error = $8,
+                 shielding_next_at = case when $2 = 'SHIELDING_PENDING' then coalesce(shielding_next_at, now()) else shielding_next_at end,
                  updated_at = now()
-           where id = $1`,
-          [row.id, nextStatus, st.status, JSON.stringify(txHashes), pickedDestHash, actualSettled, shieldingStatus, shieldingError],
+           where id = $1 and status = $9`,
+          [row.id, nextStatus, st.status, JSON.stringify(txHashes), pickedDestHash, actualSettled, shieldingStatus, shieldingError, row.status],
         );
         if (nextStatus !== row.status) {
           await c.query(
@@ -1377,51 +1339,13 @@ export class DepositsResolver {
   async retryDepositShielding(@Context('req') req: ObibaRequest, @Args('depositId', { type: () => ID }) depositId: string): Promise<DepositInstructions> {
     const { uid } = identityOf(req);
     if (!UUID.test(depositId)) throw appError('BAD_INPUT', 'depositId');
-    let row = await withUserTx(this.pool, uid, async (c) => {
-      const current = (await c.query<DepositRow>(`${DEPOSIT_SELECT} where d.id = $1 for update`, [depositId])).rows[0];
-      if (!current) throw appError('NOT_FOUND');
-      if (current.status === 'CREDITED' || current.status === 'CONFIDENTIAL_VERIFIED') return current;
-      if (current.status !== 'SHIELDING_FAILED') throw appError('CONFLICT');
-      await c.query("update ops.deposits set status = 'SHIELDING_PENDING', shielding_attempts = shielding_attempts + 1, updated_at = now() where id = $1 and status = 'SHIELDING_FAILED'", [depositId]);
-      await c.query("insert into ops.deposit_events(deposit_id, uid, from_status, to_status, source, reference) values ($1, $2, 'SHIELDING_FAILED', 'SHIELDING_PENDING', 'api', 'retry')", [depositId, uid]);
-      await this.audit.record({ actor: uid, action: 'deposit.shield_retry', target: depositId, outcome: 'ALLOWED', requestId: req.requestId }, c);
+    const row = await withUserTx(this.pool, uid, async (c) => {
+      const status = (await c.query<{ s: string }>('select ops.request_shield_retry($1) as s', [depositId])).rows[0]!.s;
+      if (status === 'NOT_FOUND') throw appError('NOT_FOUND');
+      if (status === 'CONFLICT') throw appError('CONFLICT');
+      await this.audit.record({ actor: uid, action: 'deposit.shield_retry', target: depositId, outcome: 'ALLOWED', requestId: req.requestId, details: { status } }, c);
       return (await c.query<DepositRow>(`${DEPOSIT_SELECT} where d.id = $1`, [depositId])).rows[0]!;
     });
-
-    if (row.status === 'SHIELDING_PENDING' && row.destination_chain === 'stellar' && row.destination_tx_hash && row.actual_settled_amount) {
-      const ctx = await this.accountContext(uid);
-      const destId = row.destination_id ?? `${row.destination_network ?? 'stellar-testnet'}:usdc:confidential`;
-      try {
-        const { adapter, destination } = this.registry.resolveDestination(ctx, destId);
-        if (adapter.recoverOrRetryShielding) {
-          const shield = await adapter.recoverOrRetryShielding({
-            depositId: row.id,
-            uid,
-            destination,
-            settlementTxHash: row.destination_tx_hash,
-            settledAmount: row.actual_settled_amount,
-            attempt: 1,
-          });
-          if (shield.ok) {
-            await withUserTx(this.pool, uid, async (c) => {
-              await c.query(
-                'select * from ops.record_verified_stellar_confidential_deposit($1, $2, $3::numeric, $4, $5, $6::numeric)',
-                [row.id, row.destination_tx_hash, row.actual_settled_amount, shield.shieldingTxHash, shield.confidentialRef, shield.shieldedAmount],
-              );
-            });
-          } else {
-            await withUserTx(this.pool, uid, async (c) => {
-              await c.query(
-                "update ops.deposits set status = 'SHIELDING_FAILED', shielding_status = 'FAILED', shielding_error = $2, updated_at = now() where id = $1",
-                [row.id, shield.reason.slice(0, 200)],
-              );
-            });
-          }
-          row = await withUserTx(this.pool, uid, async (c) => (await c.query<DepositRow>(`${DEPOSIT_SELECT} where d.id = $1`, [depositId])).rows[0]!);
-        }
-      } catch {
-      }
-    }
 
     const origin = await this.resolveOrigin(row.origin_asset);
     return toDepositView(row, this.config, origin);
