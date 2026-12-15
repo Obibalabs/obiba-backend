@@ -227,7 +227,7 @@ export class DepositShielding {
       await this.chain.allowRegistration(handle.account, auditorId, this.opts.groupId, (await this.chain.latestLedger()) + this.opts.allowanceLedgers, randomBytes(32));
     }
     for (let attempt = 0; attempt < 5; attempt++) {
-      const operationId = `shield-register-${attempt}`;
+      const operationId = `shield-register-${handle.account}-${attempt}`;
       const job = await this.relayer.job(operationId);
       if (job && job.state !== 'failed') return null;
       if (job) continue;

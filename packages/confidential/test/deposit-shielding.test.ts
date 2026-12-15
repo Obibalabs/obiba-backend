@@ -169,8 +169,8 @@ test('the omnibus shield account registers itself without anyone connecting it',
   const handle = custody.handles.get(SHIELD_SUBJECT)!;
   expect(chain.created.has(handle.account)).toBe(true);
   expect(chain.allowed.has(handle.account)).toBe(true);
-  expect([...relayer.jobs.keys()]).toEqual(['shield-register-0']);
-  expect(relayer.jobs.get('shield-register-0')!.caller).toEqual({ kind: 'business', id: SHIELD_SUBJECT, account: handle.account });
+  expect([...relayer.jobs.keys()]).toEqual([`shield-register-${handle.account}-0`]);
+  expect(relayer.jobs.get(`shield-register-${handle.account}-0`)!.caller).toEqual({ kind: 'business', id: SHIELD_SUBJECT, account: handle.account });
   expect(await d.ensureAccount()).toBeNull();
   expect(relayer.jobs.size).toBe(1);
   const assigned = await dbs.confidential.query("SELECT count(*)::int AS n FROM auditor_key_pool WHERE uid = 'shield:omnibus'");
@@ -498,5 +498,18 @@ test('an auditor key already bound to another account is retired, and the omnibu
   const used = Number((await dbs.confidential.query("SELECT auditor_id FROM auditor_key_pool WHERE uid = 'shield:omnibus'")).rows[0].auditor_id);
   expect(used).not.toBe(taken);
   expect(chain.auditors.get(used)!.account).toBe(handle.account);
-  expect([...relayer.jobs.keys()]).toEqual(['shield-register-0']);
+  expect([...relayer.jobs.keys()]).toEqual([`shield-register-${handle.account}-0`]);
+});
+
+test('an omnibus that replaces one whose registration gave up gets attempts of its own', async () => {
+  await dbs.confidential.query("UPDATE auditor_key_pool SET uid = NULL, assigned_at = NULL WHERE uid = 'shield:omnibus'");
+  const chain = new ShieldFakeChain();
+  const custody = new FakeCustody(chain);
+  const relayer = new FakeRelayer();
+  const old = Keypair.random().publicKey();
+  for (let i = 0; i < 5; i++) relayer.jobs.set(`shield-register-${old}-${i}`, { state: 'failed', txHash: null, request: {} as InvocationRequest, caller: null });
+  const d = desk(chain, custody, relayer);
+  expect(await d.ensureAccount()).toBeNull();
+  const handle = custody.handles.get(SHIELD_SUBJECT)!;
+  expect(relayer.jobs.get(`shield-register-${handle.account}-0`)?.state).toBe('submitted');
 });
