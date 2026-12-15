@@ -377,18 +377,20 @@ async function main(): Promise<void> {
             if (new Asset(assetCode, assetIssuer).contractId(cfg.passphrase) !== cfg.underlyingAsset) throw new ConfigurationError('CONFIDENTIAL_SHIELD_ASSET does not match the token');
             const unlabeled = process.env.CONFIDENTIAL_SHIELD_UNLABELED_ASSET ?? null;
             if (unlabeled !== null && !/^USDC:G[A-Z2-7]{55}$/.test(unlabeled)) throw new ConfigurationError('CONFIDENTIAL_SHIELD_UNLABELED_ASSET is invalid');
-            const windowSeconds = Number(process.env.CONFIDENTIAL_SHIELD_WINDOW_SECONDS ?? SHIELD_DEFAULTS.windowSeconds);
+            const windowSeconds = Number(process.env.CONFIDENTIAL_SHIELD_WINDOW_SECONDS ?? 0);
             if (!Number.isInteger(windowSeconds) || windowSeconds < 0 || windowSeconds > 3_600) throw new ConfigurationError('CONFIDENTIAL_SHIELD_WINDOW_SECONDS is invalid');
+            const jitterSeconds = Number(process.env.CONFIDENTIAL_SHIELD_JITTER_SECONDS ?? 0);
+            if (!Number.isInteger(jitterSeconds) || jitterSeconds < 0 || jitterSeconds > 3_600) throw new ConfigurationError('CONFIDENTIAL_SHIELD_JITTER_SECONDS is invalid');
             await db.query(SHIELD_SCHEMA);
             const shielding = new DepositShielding(db, live, accounts, chain, keystore, submitter, shieldCustody, {
-              ...SHIELD_DEFAULTS, groupId: p.groupId, allowanceLedgers: PERSONAL_DEFAULTS.allowanceLedgers, now, windowSeconds, asset: shieldAsset, unlabeledAsset: unlabeled, record: () => treasuries.recordDeposits(),
+              ...SHIELD_DEFAULTS, groupId: p.groupId, allowanceLedgers: PERSONAL_DEFAULTS.allowanceLedgers, now, windowSeconds, jitterSeconds, asset: shieldAsset, unlabeledAsset: unlabeled, record: () => treasuries.recordDeposits(),
               custodyBalance: (holder) => chain.assetBalance(cfg.underlyingAsset, holder),
             });
             launch('business', cfg.pollMs * 2, () => shielding.run());
           }
         }
       }
-      const payroll = new Payroll(team, submitter, prover, cfg.alerts, { now, token: cfg.token, batchSize: 8, maxUnits: 10n ** 12n });
+      const payroll = new Payroll(team, submitter, prover, cfg.alerts, { now, token: cfg.token, batchSize: 8, maxUnits: 10n ** 12n, funding: process.env.CONFIDENTIAL_PAYROLL_FUNDING === 'account' ? 'account' : 'treasury' });
       if (b.port !== null) {
         const port = b.port;
         const yoga = buildYoga({ verifier, team, payroll, relayer: submitter, operations: b.operations, allowArbitraryOperations: b.allowArbitrary, appOrigin: b.appOrigin, deviceReports: process.env.CONFIDENTIAL_DEVICE_REPORTS === '1' && process.env.NODE_ENV !== 'production' });

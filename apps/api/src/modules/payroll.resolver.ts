@@ -6,7 +6,7 @@ import { withUserTx } from '@obiba/db';
 import { BusinessError, RelayRejected, type PayrollDesk, type VerifiedCaller } from '@obiba/confidential';
 import {
   BusinessContact, BusinessContactInput, PaymentApproval, BusinessTreasury, PayrollDraft, PayrollDraftLine, PayrollDraftRevision, PersonalContact, PersonalContactInput, RecipientInput, RecipientPreview, AcceptResult, AuditEntry, Decision, Employee, InvitationIssued, PayrollLineInput, PayrollRun, PayrollSchedule, PayrollScheduleInput, PayrollTerms,
-  PreparedPayroll, ScheduleState, TreasuryTransfer, TreasuryTransferKind, WithdrawReason,
+  PreparedPayroll, PrivacyMode, ScheduleState, TreasuryTransfer, TreasuryTransferKind, WithdrawReason,
 } from '../graphql/types';
 import { appError } from '../errors';
 import { AuditService } from '../infra/audit';
@@ -391,8 +391,19 @@ export class PayrollResolver {
     @Args('lines', { type: () => [PayrollLineInput], nullable: true }) lines: PayrollLineInput[] | null,
     @Args('externalApproved', { defaultValue: false }) externalApproved: boolean,
     @Args('draft', { type: () => PayrollDraftRevision, nullable: true }) draft?: PayrollDraftRevision,
+    @Args('privacy', { type: () => PrivacyMode, nullable: true }) privacy?: PrivacyMode | null,
   ): Promise<PreparedPayroll> {
-    return this.run(req, 'prepare', (d, c) => d.prepare(c, businessId, period, lines ? lines.map((l) => ({ employeeId: l.employeeId, units: l.units, expectedAccount: l.expectedAccount })) : null, externalApproved, draft) as Promise<PreparedPayroll>);
+    return this.run(req, 'prepare', (d, c) => d.prepare(c, businessId, period, lines ? lines.map((l) => ({ employeeId: l.employeeId, units: l.units, expectedAccount: l.expectedAccount })) : null, externalApproved, draft, privacy ?? null) as Promise<PreparedPayroll>);
+  }
+
+  @Mutation(() => Int)
+  @RateLimit('money')
+  async cancelPayroll(
+    @Context('req') req: ObibaRequest,
+    @Args('businessId', { type: () => ID }) businessId: string,
+    @Args('runId', { type: () => ID }) runId: string,
+  ): Promise<number> {
+    return this.run(req, 'cancel', (d, c) => d.cancel(c, businessId, runId));
   }
 
   @Mutation(() => PayrollSchedule)

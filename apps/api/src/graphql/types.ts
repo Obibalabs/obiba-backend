@@ -701,6 +701,7 @@ export class PayrollTerms {
   @Field() treasuryReady!: boolean;
   @Field() timezone!: string;
   @Field() today!: string;
+  @Field() choosePrivacy!: boolean;
 }
 
 @ObjectType()
@@ -720,6 +721,14 @@ export class AcceptResult {
 }
 
 @ObjectType()
+export class PayrollSummary {
+  @Field(() => Int) confidentialPayees!: number;
+  @Field() confidentialUnits!: string;
+  @Field(() => Int) publicPayees!: number;
+  @Field() publicUnits!: string;
+}
+
+@ObjectType()
 export class PreparedPayroll {
   @Field(() => ID) runId!: string;
   @Field() instructionHash!: string;
@@ -729,6 +738,7 @@ export class PreparedPayroll {
   @Field(() => [ID]) alreadyPaid!: string[];
   @Field(() => String, { nullable: true }) payDate!: string | null;
   @Field() scheduled!: boolean;
+  @Field(() => PayrollSummary, { nullable: true }) summary?: PayrollSummary | null;
 }
 
 @ObjectType()
@@ -791,6 +801,8 @@ export class PayrollItem {
   @Field() privacy!: string;
   @Field() route!: string;
   @Field(() => String, { nullable: true }) txHash!: string | null;
+  @Field(() => String, { nullable: true }) stage!: string | null;
+  @Field(() => String, { nullable: true }) failure!: string | null;
 }
 
 @ObjectType()
@@ -811,6 +823,9 @@ export class PayrollRun {
   @Field() scheduled!: boolean;
   @Field(() => String, { nullable: true }) total!: string | null;
   @Field(() => [PayrollItem], { nullable: true }) items!: PayrollItem[] | null;
+  @Field() paymentPrivacy!: string;
+  @Field() funding!: string;
+  @Field(() => PayrollSummary, { nullable: true }) summary!: PayrollSummary | null;
 }
 
 @ObjectType()

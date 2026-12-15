@@ -720,3 +720,29 @@ test('a move whose private account never becomes ready is refunded once, after a
   expect(chain.deposits).toHaveLength(0);
   expect(await count("SELECT count(*)::int AS n FROM shield_credits WHERE kind = 'move'")).toBe(0);
 }, 120_000);
+
+test('with no batch window a lone deposit is credited in one pass', async () => {
+  const chain = new ShieldFakeChain();
+  const custody = new FakeCustody(chain);
+  const relayer = new FakeRelayer();
+  const shield = await shieldAccountReady(chain, custody);
+  const esi = await user(chain);
+  for (let i = 0; i < 3; i++) await user(chain);
+  const dep = await settledDeposit(esi.uid, 2_500_000);
+  let polls = 0;
+  const d = new DepositShielding(dbs.confidential, dbs.bridge, accounts, chain, custody as never, relayer as never, vault, {
+    ...SHIELD_DEFAULTS, windowSeconds: 0, jitterSeconds: 0, groupId: 1, allowanceLedgers: 100, asset: TIDEPOOL, unlabeledAsset: TIDEPOOL, now: () => clock,
+    sleep: async () => {
+      polls += 1;
+      land(chain, custody, shield);
+      relayer.finish('shield-', 'confirmed');
+    },
+  });
+
+  const tick = await d.run();
+  expect(tick).toMatchObject({ submitted: true });
+  expect(polls).toBeLessThanOrEqual(4);
+  expect((await deposit(dep)).status).toBe('CREDITED');
+  const batch = (await dbs.confidential.query("SELECT lines FROM shield_batches WHERE state = 'confirmed' ORDER BY created_at DESC LIMIT 1")).rows[0];
+  expect(batch.lines as unknown[]).toHaveLength(8);
+}, 120_000);

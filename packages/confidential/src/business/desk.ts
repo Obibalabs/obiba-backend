@@ -9,7 +9,7 @@ import { parseInvocation } from '../submit';
 import type { Action } from './access';
 import { BusinessError } from './errors';
 import type { VerifiedCaller } from './identity';
-import { routeFor, type Payroll, type PayrollLine } from './payroll';
+import { summarize, type PaymentPrivacy, type Payroll, type PayrollLine, type PayrollSummary } from './payroll';
 import type { PayrollSchedules, ScheduleInput, ScheduleView } from './schedules';
 import type { BusinessContext, Team } from './team';
 
@@ -26,6 +26,7 @@ function runView(r: Record<string, any>) {
   return {
     id: r.id, period: r.period, state: r.state, privacy: Number(r.public_payees ?? 0) > 0 ? Number(r.public_payees) === r.payees ? 'public' : 'mixed' : r.privacy, instructionHash: r.instruction_hash, payees: r.payees,
     preparedBy: r.prepared_by, preparedAt: seconds(r.prepared_at)!, payDate: r.pay_day ?? null, scheduled: r.scheduled === true, decidedBy: r.decided_by, decidedAt: seconds(r.decided_at), finishedAt: seconds(r.finished_at), blockedReason: r.blocked_reason, total: null as string | null, items: null as unknown[] | null,
+    paymentPrivacy: r.privacy, funding: r.funding ?? 'account', summary: null as PayrollSummary | null,
   };
 }
 
@@ -191,36 +192,41 @@ export class PayrollDesk {
         WHERE e.business_id = $1 AND e.state <> 'removed' ORDER BY e.name`,
       [business.id],
     );
-    return rows.map((r) => ({ id: r.id, name: r.name, contactKind: r.contact_kind, state: r.state, handle: r.handle, payoutReady: r.recipient_kind === 'external_wallet' || r.payout_ready, recipientKind: r.recipient_kind, wallet: r.wallet, network: r.network ?? 'stellar-testnet', asset: r.asset ?? 'USDC', email: r.email ?? (r.contact_kind === 'email' ? r.contact : null), payrollId: r.payroll_id, department: r.department, paymentCount: r.payment_count, lastPaidAt: r.last_paid_at, privacy: r.recipient_kind === 'external_wallet' ? 'public' : 'confidential', pay: seesPay ? r.pay : null }));
+    return rows.map((r) => ({ id: r.id, name: r.name, contactKind: r.contact_kind, state: r.state, handle: r.handle, payoutReady: r.recipient_kind === 'external_wallet' || this.payroll.terms().choosePrivacy || r.payout_ready, recipientKind: r.recipient_kind, wallet: r.wallet, network: r.network ?? 'stellar-testnet', asset: r.asset ?? 'USDC', email: r.email ?? (r.contact_kind === 'email' ? r.contact : null), payrollId: r.payroll_id, department: r.department, paymentCount: r.payment_count, lastPaidAt: r.last_paid_at, privacy: r.recipient_kind === 'external_wallet' ? 'public' : 'confidential', pay: seesPay ? r.pay : null }));
   }
 
   async terms(caller: VerifiedCaller, businessId: string) {
     const business = await this.view(businessId, caller, 'payroll.view');
-    const { rows } = await this.db.query('SELECT privacy_mode, timezone, treasury_account IS NOT NULL AS treasury_ready FROM businesses WHERE id = $1', [business.id]);
     const terms = this.payroll.terms();
+    const ready = terms.choosePrivacy ? 'EXISTS (SELECT 1 FROM business_treasury_accounts t WHERE t.business_id = b.id)' : 'b.treasury_account IS NOT NULL';
+    const { rows } = await this.db.query(`SELECT b.privacy_mode, b.timezone, ${ready} AS treasury_ready FROM businesses b WHERE b.id = $1`, [business.id]);
     return {
-      privacy: rows[0].privacy_mode, route: routeFor(rows[0].privacy_mode), asset: terms.asset, decimals: terms.decimals, maxUnits: terms.maxUnits.toString(),
-      treasuryReady: rows[0].treasury_ready, timezone: rows[0].timezone, today: this.payroll.today(rows[0].timezone),
+      privacy: rows[0].privacy_mode, route: this.payroll.routeFor(rows[0].privacy_mode), asset: terms.asset, decimals: terms.decimals, maxUnits: terms.maxUnits.toString(),
+      treasuryReady: rows[0].treasury_ready, timezone: rows[0].timezone, today: this.payroll.today(rows[0].timezone), choosePrivacy: terms.choosePrivacy,
     };
   }
 
   async runs(caller: VerifiedCaller, businessId: string) {
     const business = await this.view(businessId, caller, 'payroll.view');
     const { rows } = await this.db.query(
-      "SELECT r.*, (SELECT count(*) FROM payroll_items i WHERE i.run_id = r.id AND i.privacy = 'public') AS public_payees, to_char(r.pay_date, 'YYYY-MM-DD') AS pay_day, (SELECT sum(i.units)::text FROM payroll_items i WHERE i.run_id = r.id) AS total FROM payroll_runs r WHERE r.business_id = $1 ORDER BY coalesce(r.pay_date, r.prepared_at::date) DESC, r.prepared_at DESC LIMIT 50",
+      "SELECT r.*, (SELECT count(*) FROM payroll_items i WHERE i.run_id = r.id AND i.privacy = 'public') AS public_payees, to_char(r.pay_date, 'YYYY-MM-DD') AS pay_day, (SELECT sum(i.units)::text FROM payroll_items i WHERE i.run_id = r.id) AS total, (SELECT count(*)::int FROM payroll_items i WHERE i.run_id = r.id AND i.privacy = 'confidential') AS confidential_payees, (SELECT coalesce(sum(i.units), 0)::text FROM payroll_items i WHERE i.run_id = r.id AND i.privacy = 'confidential') AS confidential_total, (SELECT coalesce(sum(i.units), 0)::text FROM payroll_items i WHERE i.run_id = r.id AND i.privacy = 'public') AS public_total FROM payroll_runs r WHERE r.business_id = $1 ORDER BY coalesce(r.pay_date, r.prepared_at::date) DESC, r.prepared_at DESC LIMIT 50",
       [business.id],
     );
-    return rows.map((r) => ({ ...runView(r), total: seesAmounts(business) ? r.total ?? '0' : null }));
+    const visible = seesAmounts(business);
+    return rows.map((r) => ({
+      ...runView(r), total: visible ? r.total ?? '0' : null,
+      summary: visible ? { confidentialPayees: r.confidential_payees, confidentialUnits: r.confidential_total, publicPayees: Number(r.public_payees), publicUnits: r.public_total } : null,
+    }));
   }
 
   async run(caller: VerifiedCaller, businessId: string, runId: string) {
     const business = await this.view(businessId, caller, 'payroll.view');
     const { rows } = await this.db.query("SELECT *, to_char(pay_date, 'YYYY-MM-DD') AS pay_day FROM payroll_runs WHERE business_id = $1 AND id = $2", [business.id, id(runId)]);
     if (!rows[0]) return null;
-    const items = await this.db.query('SELECT i.employee_id, e.name, i.units::text AS units, i.asset, i.account, i.recipient_kind, i.network, e.handle, i.state, i.privacy, i.route, i.tx_hash FROM payroll_items i JOIN employees e ON e.id = i.employee_id WHERE i.run_id = $1 ORDER BY e.name', [runId]);
+    const items = await this.db.query('SELECT i.employee_id, e.name, i.units::text AS units, i.asset, i.account, i.recipient_kind, i.network, e.handle, i.state, i.privacy, i.route, i.tx_hash, i.stage, i.failure FROM payroll_items i JOIN employees e ON e.id = i.employee_id WHERE i.run_id = $1 ORDER BY e.name', [runId]);
     const total = items.rows.reduce((sum, i) => sum + BigInt(i.units), 0n).toString();
     const visible = seesAmounts(business);
-    return { ...runView({ ...rows[0], public_payees: items.rows.filter((i) => i.privacy === 'public').length }), total: visible ? total : null, items: visible ? items.rows.map((i) => ({ employeeId: i.employee_id, name: i.name, account: i.account, recipientKind: i.recipient_kind, network: i.network, handle: i.handle, units: i.units, asset: i.asset, state: i.state, privacy: i.privacy, route: i.route, txHash: i.tx_hash })) : null };
+    return { ...runView({ ...rows[0], public_payees: items.rows.filter((i) => i.privacy === 'public').length }), total: visible ? total : null, summary: visible ? summarize(items.rows) : null, items: visible ? items.rows.map((i) => ({ employeeId: i.employee_id, name: i.name, account: i.account, recipientKind: i.recipient_kind, network: i.network, handle: i.handle, units: i.units, asset: i.asset, state: i.state, privacy: i.privacy, route: i.route, txHash: i.tx_hash, stage: i.stage ?? null, failure: i.failure ?? null })) : null };
   }
 
   async schedule(caller: VerifiedCaller, businessId: string): Promise<ScheduleView | null> {
@@ -292,8 +298,12 @@ export class PayrollDesk {
     return true;
   }
 
-  async prepare(caller: VerifiedCaller, businessId: string, period: string, lines: PayrollLine[] | null, publicConfirmed = false, draft?: { id: string; version: number }) {
-    return this.payroll.prepare(caller, await this.inside(businessId, caller), period, lines, publicConfirmed, draft);
+  async prepare(caller: VerifiedCaller, businessId: string, period: string, lines: PayrollLine[] | null, publicConfirmed = false, draft?: { id: string; version: number }, privacy: PaymentPrivacy | null = null) {
+    return this.payroll.prepare(caller, await this.inside(businessId, caller), period, lines, publicConfirmed, draft, privacy);
+  }
+
+  async cancel(caller: VerifiedCaller, businessId: string, runId: string): Promise<number> {
+    return this.payroll.cancel(caller, await this.inside(businessId, caller), id(runId));
   }
 
   async saveSchedule(caller: VerifiedCaller, businessId: string, input: ScheduleInput, version: number | null): Promise<ScheduleView> {

@@ -128,7 +128,7 @@ export function stroopsToAmount(stroops: bigint): string {
 
 interface DueRow {
   withdrawal_id: string;
-  uid: string;
+  uid: string | null;
   destination: string;
   memo: string | null;
   route: WithdrawalRoute;
@@ -331,6 +331,6 @@ export class StellarWithdrawals {
   }
 
   private async notify(row: DueRow, status: string): Promise<void> {
-    if (this.opts.publisher) await publishUserEvents(this.opts.publisher, [{ uid: row.uid, kind: 'withdrawal', id: row.withdrawal_id, status }]);
+    if (this.opts.publisher && row.uid) await publishUserEvents(this.opts.publisher, [{ uid: row.uid, kind: 'withdrawal', id: row.withdrawal_id, status }]);
   }
 }

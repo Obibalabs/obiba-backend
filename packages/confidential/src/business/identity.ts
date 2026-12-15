@@ -88,6 +88,34 @@ export interface LiveDirectory {
   failTreasuryFunding(fundingId: string, reason: string): Promise<string>;
   pendingTreasuryFundings(limit: number, minAgeSeconds: number): Promise<PendingTreasuryFunding[]>;
   treasuryPayout(transferId: string, businessId: string, recipientUid: string, units: string): Promise<string>;
+  openPayrollPayout(input: PayrollPayoutOpen): Promise<string>;
+  payrollPayoutStates(runId: string): Promise<PayrollPayoutState[]>;
+  cancelPayrollPayout(payoutId: string): Promise<string>;
+}
+
+export type PayrollRail = 'CONFIDENTIAL' | 'PUBLIC_ACCOUNT' | 'EXTERNAL_WALLET';
+
+export interface PayrollPayoutOpen {
+  payoutId: string;
+  businessId: string;
+  runId: string;
+  employeeId: string;
+  recipientUid: string | null;
+  rail: PayrollRail;
+  units: string;
+  destination: string | null;
+  network: string | null;
+}
+
+export interface PayrollPayoutState {
+  payoutId: string;
+  employeeId: string;
+  rail: PayrollRail;
+  status: 'PENDING' | 'SHIELDING' | 'SENDING' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
+  waitReason: string | null;
+  failure: string | null;
+  txHash: string | null;
+  withdrawalState: string | null;
 }
 
 interface ProfileRow { uid: string; handle: string | null; display_name: string; active: boolean }
@@ -148,6 +176,27 @@ export class PgLiveDirectory implements LiveDirectory {
   async treasuryPayout(transferId: string, businessId: string, recipientUid: string, units: string): Promise<string> {
     const { rows } = await this.live.query<{ status: string }>('select status from bridge.treasury_payout($1, $2, $3, $4)', [transferId, businessId, recipientUid, units]);
     return rows[0]?.status ?? 'INVALID';
+  }
+
+  async openPayrollPayout(i: PayrollPayoutOpen): Promise<string> {
+    const { rows } = await this.live.query<{ s: string }>(
+      'select bridge.open_payroll_payout($1, $2, $3, $4, $5, $6, $7, $8, $9) as s',
+      [i.payoutId, i.businessId, i.runId, i.employeeId, i.recipientUid, i.rail, i.units, i.destination, i.network],
+    );
+    return rows[0]?.s ?? 'FAILED';
+  }
+
+  async payrollPayoutStates(runId: string): Promise<PayrollPayoutState[]> {
+    const { rows } = await this.live.query('select * from bridge.payroll_payout_states($1)', [runId]);
+    return rows.map((r) => ({
+      payoutId: r.payout_id, employeeId: r.employee_id, rail: r.rail, status: r.status, waitReason: r.wait_reason,
+      failure: r.failure, txHash: r.tx_hash, withdrawalState: r.withdrawal_state,
+    }));
+  }
+
+  async cancelPayrollPayout(payoutId: string): Promise<string> {
+    const { rows } = await this.live.query<{ s: string }>('select bridge.cancel_payroll_payout($1) as s', [payoutId]);
+    return rows[0]?.s ?? 'FAILED';
   }
 
   async pendingTreasuryFundings(limit: number, minAgeSeconds: number): Promise<PendingTreasuryFunding[]> {

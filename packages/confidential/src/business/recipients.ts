@@ -51,10 +51,13 @@ ALTER TABLE payroll_items DROP CONSTRAINT IF EXISTS payroll_items_supported_rout
 ALTER TABLE payroll_items ADD CONSTRAINT payroll_items_supported_route CHECK (
   (privacy = 'confidential' AND route = 'stellar_confidential' AND recipient_kind = 'obiba_account' AND uid IS NOT NULL AND asset = 'USDC' AND network = 'stellar-testnet')
   OR (privacy = 'public' AND route = 'stellar_public' AND recipient_kind = 'external_wallet' AND uid IS NULL AND asset = 'USDC' AND network = 'stellar-testnet' AND account ~ '^G[A-Z2-7]{55}$')
+  OR (privacy = 'confidential' AND route = 'shield_desk' AND recipient_kind = 'obiba_account' AND uid IS NOT NULL AND asset = 'USDC' AND network = 'stellar-testnet' AND account = 'personal:confidential')
+  OR (privacy = 'public' AND route = 'treasury_public' AND recipient_kind = 'obiba_account' AND uid IS NOT NULL AND asset = 'USDC' AND network = 'stellar-testnet' AND account = 'personal:public')
+  OR (privacy = 'public' AND route = 'stellar_withdrawal' AND recipient_kind = 'external_wallet' AND uid IS NULL AND asset = 'USDC' AND network = 'stellar-testnet' AND account ~ '^G[A-Z2-7]{55}$')
 );
 CREATE OR REPLACE FUNCTION payroll_item_run_privacy() RETURNS trigger AS $$
 BEGIN
-  IF NEW.recipient_kind = 'obiba_account' AND NEW.privacy = 'confidential' AND NEW.route = 'stellar_confidential' AND NEW.privacy IS DISTINCT FROM (SELECT privacy FROM payroll_runs WHERE id = NEW.run_id) THEN
+  IF NEW.recipient_kind = 'obiba_account' AND NEW.privacy IS DISTINCT FROM (SELECT privacy FROM payroll_runs WHERE id = NEW.run_id) THEN
     RAISE EXCEPTION 'payroll_items_run_privacy';
   END IF;
   RETURN NEW;

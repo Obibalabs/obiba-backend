@@ -1,4 +1,5 @@
 import { CONTACTS_SCHEMA } from './contacts';
+import { PAYROLL_SCHEMA } from './payroll';
 import { RECIPIENT_SCHEMA } from './recipients';
 import { TREASURY_SCHEMA } from './treasury';
 export const BUSINESS_SCHEMA = `
@@ -211,4 +212,5 @@ CREATE TABLE IF NOT EXISTS payroll_schedules (
 ${RECIPIENT_SCHEMA}
 ${TREASURY_SCHEMA}
 ${CONTACTS_SCHEMA}
+${PAYROLL_SCHEMA}
 `;

@@ -40,6 +40,9 @@ class FlakyDirectory implements LiveDirectory {
   failTreasuryFunding(id: string, reason: string) { return this.inner.failTreasuryFunding(id, reason); }
   pendingTreasuryFundings(limit: number, age: number) { return this.inner.pendingTreasuryFundings(limit, age); }
   treasuryPayout(transferId: string, businessId: string, recipientUid: string, units: string) { return this.inner.treasuryPayout(transferId, businessId, recipientUid, units); }
+  openPayrollPayout(i: Parameters<LiveDirectory['openPayrollPayout']>[0]) { return this.inner.openPayrollPayout(i); }
+  payrollPayoutStates(runId: string) { return this.inner.payrollPayoutStates(runId); }
+  cancelPayrollPayout(payoutId: string) { return this.inner.cancelPayrollPayout(payoutId); }
   async enqueueEmail(job: Parameters<LiveDirectory['enqueueEmail']>[0]) {
     this.calls++;
     if (this.down) throw Object.assign(new Error('connection refused'), { code: 'ECONNREFUSED' });

@@ -65,12 +65,8 @@ CREATE INDEX IF NOT EXISTS shield_credits_unfunded ON shield_credits (queued_at)
 CREATE INDEX IF NOT EXISTS shield_credits_batch ON shield_credits (batch_id) WHERE batch_id IS NOT NULL;
 ALTER TABLE shield_credits ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'deposit';
 ALTER TABLE shield_credits ALTER COLUMN settlement_tx DROP NOT NULL;
-DO $$
-BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'shield_credits_kind_check' AND conrelid = 'shield_credits'::regclass) THEN
-    ALTER TABLE shield_credits ADD CONSTRAINT shield_credits_kind_check CHECK (kind IN ('deposit', 'move') AND (kind = 'deposit') = (settlement_tx IS NOT NULL));
-  END IF;
-END $$;
+ALTER TABLE shield_credits DROP CONSTRAINT IF EXISTS shield_credits_kind_check;
+ALTER TABLE shield_credits ADD CONSTRAINT shield_credits_kind_check CHECK (kind IN ('deposit', 'move', 'payroll') AND (kind = 'deposit') = (settlement_tx IS NOT NULL));
 `;
 
 const K = 8;
@@ -81,6 +77,11 @@ const MAX_UNITS = 10n ** 15n;
 const LOCK = 7_301_455_118;
 const LEDGER_ASSET = 'USDC';
 const STELLAR_DECIMALS = 7;
+const COMPLETE: Record<string, string> = {
+  deposit: 'select bridge.complete_shield_deposit($1, $2, $3) as s',
+  move: 'select bridge.complete_private_move($1, $2, $3) as s',
+  payroll: 'select bridge.complete_payroll_shield($1, $2, $3) as s',
+};
 
 export interface ShieldCustody {
   generate(purpose: 'business_prover', subject: string): Promise<KeyHandle>;
@@ -113,6 +114,7 @@ export interface ShieldOptions {
   mergeTimeoutMs: number;
   pollMs: number;
   moveExpirySeconds: number;
+  payrollExpirySeconds: number;
   fundConfirmMs: number;
   settleWaitMs: number;
   now: () => number;
@@ -131,6 +133,7 @@ export const SHIELD_DEFAULTS: Omit<ShieldOptions, 'groupId' | 'allowanceLedgers'
   mergeTimeoutMs: 180_000,
   pollMs: 1_000,
   moveExpirySeconds: 86_400,
+  payrollExpirySeconds: 1_209_600,
   fundConfirmMs: 20_000,
   settleWaitMs: 30_000,
 };
@@ -192,8 +195,9 @@ export class DepositShielding {
         tick.confirmed = await this.settle();
         tick.queued = await this.intake();
         const moves = await this.intakeMoves();
-        tick.moved = moves.moved;
-        tick.covered = moves.covered;
+        const payroll = await this.intakePayroll();
+        tick.moved = moves.moved + payroll.moved;
+        tick.covered = moves.covered && payroll.covered;
         if (!handle) return tick;
         tick.funded = await this.fund(handle);
         if (await this.inFlight()) return tick;
@@ -345,6 +349,39 @@ export class DepositShielding {
     return { moved, covered };
   }
 
+  async intakePayroll(limit = 20): Promise<{ moved: number; covered: boolean }> {
+    const { rows } = await this.live.query<{ payout_id: string; uid: string; units: string; created: string }>('select * from bridge.due_payroll_shields($1)', [limit]);
+    if (rows.length === 0) return { moved: 0, covered: true };
+    const covered = await this.custodyCovers();
+    let moved = 0;
+    for (const row of rows) {
+      if (!/^\d{1,16}$/.test(row.units) || BigInt(row.units) <= 0n || BigInt(row.units) > MAX_UNITS) {
+        await this.live.query('select bridge.fail_payroll_shield($1, $2)', [row.payout_id, 'amount_invalid']);
+        continue;
+      }
+      const view = await this.accounts.view({ uid: row.uid, email: null, emailVerified: true, authTime: this.opts.now() }).catch(() => null);
+      const ready = view && view.state === 'active' && ACCOUNT.test(view.account) ? await this.chain.confidentialAccount(view.account).catch(() => null) : null;
+      if (!view || !ready) {
+        const reason = view ? 'account_setup' : 'account_missing';
+        if (this.opts.now() - Number(row.created) > this.opts.payrollExpirySeconds) await this.live.query('select bridge.fail_payroll_shield($1, $2)', [row.payout_id, 'account_not_ready']);
+        else await this.live.query('select bridge.defer_payroll_shield($1, $2, $3)', [row.payout_id, reason, this.opts.notReadyRetrySeconds]);
+        continue;
+      }
+      if (!covered) {
+        await this.live.query('select bridge.defer_payroll_shield($1, $2, $3)', [row.payout_id, this.source && this.opts.custodyBalance ? 'custody_short' : 'custody_unavailable', this.opts.notReadyRetrySeconds]);
+        continue;
+      }
+      await this.db.query(
+        "INSERT INTO shield_credits (deposit_id, uid, account, units, asset, settlement_tx, kind, state, queued_at) VALUES ($1, $2, $3, $4, $5, NULL, 'payroll', 'queued', to_timestamp($6)) ON CONFLICT (deposit_id) DO NOTHING",
+        [row.payout_id, row.uid, view.account, row.units, this.opts.asset, this.opts.now()],
+      );
+      const { rows: claim } = await this.live.query<{ s: string }>('select bridge.claim_payroll_shield($1) as s', [row.payout_id]);
+      if (claim[0]?.s === 'OK') moved++;
+      else await this.db.query("DELETE FROM shield_credits WHERE deposit_id = $1 AND kind = 'payroll' AND state = 'queued' AND funding IS NULL", [row.payout_id]);
+    }
+    return { moved, covered };
+  }
+
   async custodyCovers(): Promise<boolean> {
     if (!this.source || !this.opts.custodyBalance) return false;
     const held = await this.opts.custodyBalance(this.source.publicKey()).catch(() => null);
@@ -382,7 +419,7 @@ export class DepositShielding {
     );
     let done = 0;
     for (const r of rows) {
-      const complete = r.kind === 'move' ? 'select bridge.complete_private_move($1, $2, $3) as s' : 'select bridge.complete_shield_deposit($1, $2, $3) as s';
+      const complete = COMPLETE[r.kind as string] ?? COMPLETE.deposit!;
       const { rows: out } = await this.live.query<{ s: string }>(complete, [r.deposit_id, r.batch_id, r.tx_hash]);
       if (out[0]?.s !== 'OK') continue;
       await this.db.query("UPDATE shield_credits SET state = 'confirmed', done_at = to_timestamp($2) WHERE deposit_id = $1", [r.deposit_id, this.opts.now()]);

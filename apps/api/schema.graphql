@@ -1165,6 +1165,7 @@ type Mutation {
   requestPersonalWithdrawal(approvalJson: String, input: PersonalWithdrawalInput!): PersonalWithdrawalResult!
   retryBusinessPrivacyTransition(businessId: ID!, transitionId: ID!): BusinessPrivacyTransitionView!
   cancelPaymentLink(checkoutId: String!): String!
+  cancelPayroll(businessId: ID!, runId: ID!): Int!
   cancelRecovery(signedDelegate: String!): RecoveryView!
   cancelRecoveryDelegate(accountId: String!, publicKey: String!): UnsignedDelegateView!
   cancelRecoveryWithDevice(accountId: String!, signedDelegate: String!): Boolean!
@@ -1194,7 +1195,7 @@ type Mutation {
   payCheckoutWithWallet(checkoutId: String!, wallet: String!): CheckoutPayResult!
   prepareInternalTestPayment(input: SandboxRequestInput!): InternalTestPayment!
   prepareInvoicePayment(invoiceId: String!): PreparedOp!
-  preparePayroll(businessId: ID!, draft: PayrollDraftRevision, externalApproved: Boolean! = false, lines: [PayrollLineInput!], period: String!): PreparedPayroll!
+  preparePayroll(businessId: ID!, draft: PayrollDraftRevision, externalApproved: Boolean! = false, lines: [PayrollLineInput!], period: String!, privacy: PrivacyMode): PreparedPayroll!
   prepareRemoveDevice(approvalJson: String, publicKey: String!): AccountCall!
   prepareTokenEnable(token: String!): AccountCall!
   prepareTransfer(input: PrepareTransferInput!): PreparedOp!
@@ -1353,12 +1354,14 @@ type PayrollItem {
   account: String!
   asset: String!
   employeeId: ID!
+  failure: String
   handle: String
   name: String!
   network: String!
   privacy: String!
   recipientKind: String!
   route: String!
+  stage: String
   state: String!
   txHash: String
   units: String!
@@ -1375,17 +1378,20 @@ type PayrollRun {
   decidedAt: Float
   decidedBy: ID
   finishedAt: Float
+  funding: String!
   id: ID!
   instructionHash: String!
   items: [PayrollItem!]
   payDate: String
   payees: Int!
+  paymentPrivacy: String!
   period: String!
   preparedAt: Float!
   preparedBy: ID!
   privacy: String!
   scheduled: Boolean!
   state: String!
+  summary: PayrollSummary
   total: String
 }
 
@@ -1416,8 +1422,16 @@ input PayrollScheduleInput {
   prepareDays: Int!
 }
 
+type PayrollSummary {
+  confidentialPayees: Int!
+  confidentialUnits: String!
+  publicPayees: Int!
+  publicUnits: String!
+}
+
 type PayrollTerms {
   asset: String!
+  choosePrivacy: Boolean!
   decimals: Int!
   maxUnits: String!
   privacy: String!
@@ -1477,6 +1491,7 @@ type PreparedPayroll {
   privacy: String!
   runId: ID!
   scheduled: Boolean!
+  summary: PayrollSummary
 }
 
 type PreparedWithdrawal {
