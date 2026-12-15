@@ -116,7 +116,7 @@ export class NativeProver {
     writeFileSync(join(shim, 'curl'), '#!/bin/sh\necho blocked >&2\nexit 97\n', { mode: 0o700 });
     const env: NodeJS.ProcessEnv = { PATH: `${shim}:/usr/bin:/bin`, HOME: shim };
     try {
-      await exec(this.t.bb, [...args, '-c', this.t.srs], { env, maxBuffer: 1 << 26 });
+      await exec(this.t.bb, [...args, '-c', this.t.srs], { env, cwd: shim, maxBuffer: 1 << 26 });
     } catch {
       throw new ToolchainError(`bb ${args[0]} failed`);
     } finally {
