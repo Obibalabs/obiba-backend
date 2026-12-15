@@ -8,7 +8,8 @@ import { PgLiveDirectory, type VerifiedCaller } from '../src/business/identity';
 import { PgRequestLedger } from '../src/personal/requests';
 import { commitmentHex, proveRequestAmount, randomScalar } from './request-prover';
 import { verifyRequestAmount } from '../src/personal/request-proof';
-import { PERSONAL_DEFAULTS, PersonalAccounts, importAuditorKeys } from '../src/personal/service';
+import { DEPOSIT_COUNTERPARTY, PERSONAL_DEFAULTS, PersonalAccounts, importAuditorKeys } from '../src/personal/service';
+import { SHIELD_SUBJECT, TESTNET_CUSTODY_SCHEMA, TESTNET_PASSPHRASE } from '../src/custody/testnet-keystore';
 import { PROOF_BYTES } from '../src/personal/validate';
 import { BOUND_FUNCTIONS, DEFAULT_OPTIONS, Relayer } from '../src/relayer';
 import { RpcPool } from '../src/rpc';
@@ -306,6 +307,33 @@ describe('private payments', () => {
     expect(ama!.events.map((e) => [e.id, e.counterparty])).toEqual([['ev-20', null]]);
     const kofi = await personal.wallet(caller(KOFI), '13:ev-13');
     expect(kofi!.events.map((e) => e.id)).toEqual([]);
+  });
+
+  test('money from the deposit desk reads as a deposit, while other custody accounts stay unnamed', async () => {
+    await dbs.confidential.query(TESTNET_CUSTODY_SCHEMA);
+    const desk = Keypair.random();
+    const retired = Keypair.random();
+    const treasury = Keypair.random();
+    const key = (subject: string, k: Keypair, revoked: boolean) => dbs.confidential.query(
+      `insert into testnet_custody_keys (key_ref, purpose, subject, network, account, spending_key, viewing_key, sealed, state, created_at, revoked_at)
+       values ($1, 'business_prover', $2, $3, $4, $5, $6, 'x', 'x', now(), ${revoked ? 'now()' : 'null'})`,
+      [`tk-${subject}`, subject, TESTNET_PASSPHRASE, k.publicKey(), point(), point()],
+    );
+    await key(SHIELD_SUBJECT, desk, false);
+    await key('shield:retired-old', retired, true);
+    await key('biz-1', treasury, false);
+    const t = (s: string) => xdr.ScVal.scvSymbol(s).toXDR('base64');
+    const a = (k: Keypair) => addr(k.publicKey()).toXDR('base64');
+    const event = (id: string, from: Keypair) => dbs.confidential.query(
+      "insert into chain_events (id, stream, ledger, contract, topics, value, tx_hash, closed_at, source) values ($1, 's', $2, $3, $4, 'AAAAAQ==', $5, $6, 'primary')",
+      [id, Number(id.slice(-2)), TOKEN, JSON.stringify([t('transfer'), a(from), a(AMA_KEY)]), 'f'.repeat(64), clock],
+    );
+    await event('dv-91', desk);
+    await event('dv-92', retired);
+    await event('dv-93', treasury);
+    const wallet = await personal.wallet(caller(AMA));
+    const mine = wallet!.events.filter((e) => e.id.startsWith('dv-')).map((e) => [e.id, e.counterparty]);
+    expect(mine).toEqual([['dv-91', DEPOSIT_COUNTERPARTY], ['dv-92', null], ['dv-93', null]]);
   });
 });
 

@@ -4,6 +4,7 @@ import type { Pool, PoolClient } from 'pg';
 import type { Relayer } from '../relayer';
 import type { InvocationRequest } from '../soroban';
 import { BusinessError, suspicious } from '../business/errors';
+import { SHIELD_SUBJECT } from '../custody/testnet-keystore';
 import type { LiveDirectory, VerifiedCaller } from '../business/identity';
 import type { PersonalChain } from './chain';
 import { TEST_MONEY_UNITS, TESTNET_PASSPHRASE } from './faucet';
@@ -11,6 +12,8 @@ import { verifyRequestAmount } from './request-proof';
 import type { PendingLedger, PendingListItem, PendingState } from './pending';
 import type { RequestLedger } from './requests';
 import { InvalidPayment, checkMerge, checkRegister, checkTransfer } from './validate';
+
+export const DEPOSIT_COUNTERPARTY = ':deposit';
 
 export type PersonalState = 'awaiting_registration' | 'provisioning' | 'registering' | 'active' | 'failed';
 
@@ -353,14 +356,28 @@ export class PersonalAccounts {
       if (a && a !== base.account) others.add(a);
     }
     const handles = await this.handles([...others]);
+    const deposits = await this.depositSources([...others]);
     return {
       ...base, latestLedger, auditorKey, spendingKey: chain.spendingKey, viewingKey: chain.viewingKey, spendable: chain.spendable, receiving: chain.receiving,
       hasMore,
       events: rows.map((r) => {
         const other = (r.topics as string[]).map(topicAddress).find((a) => a && a !== base.account) ?? null;
-        return { id: r.id, ledger: Number(r.ledger), topics: r.topics, value: r.value, txHash: r.tx_hash, closedAt: Number(r.closed_at), counterparty: other ? handles.get(other) ?? null : null };
+        const counterparty = other ? (deposits.has(other) ? DEPOSIT_COUNTERPARTY : handles.get(other) ?? null) : null;
+        return { id: r.id, ledger: Number(r.ledger), topics: r.topics, value: r.value, txHash: r.tx_hash, closedAt: Number(r.closed_at), counterparty };
       }),
     };
+  }
+
+  private async depositSources(accounts: string[]): Promise<Set<string>> {
+    if (accounts.length === 0) return new Set();
+    const { rows } = await this.db.query<{ account: string }>(
+      "SELECT account FROM testnet_custody_keys WHERE to_regclass('testnet_custody_keys') IS NOT NULL AND subject = $1 AND account = ANY($2)",
+      [SHIELD_SUBJECT, accounts],
+    ).catch((error: { code?: string }) => {
+      if (error.code === '42P01') return { rows: [] as Array<{ account: string }> };
+      throw error;
+    });
+    return new Set(rows.map((r) => r.account));
   }
 
   private async handles(accounts: string[]): Promise<Map<string, string>> {

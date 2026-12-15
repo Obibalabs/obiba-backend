@@ -225,14 +225,23 @@ function setup() {
   };
 }
 
+export function failureSite(error: unknown): string {
+  if (!(error instanceof Error)) return typeof error;
+  const raw = (error as unknown as { code?: unknown }).code;
+  const code = typeof raw === 'string' ? `:${raw}` : '';
+  const frame = (error.stack ?? '').split('\n').map((l) => /[\/](src|dist)[\/](.+?\.[jt]s:\d+)/.exec(l)?.[2]).find(Boolean) ?? 'unknown';
+  return `${error.name}${code} at ${frame}`;
+}
+
 async function loop(component: Component, interval: number, signal: AbortSignal, alerts: AlertSink, step: () => Promise<unknown>): Promise<void> {
   let failing = false;
   while (!signal.aborted) {
     try {
       await step();
       failing = false;
-    } catch {
+    } catch (error) {
       if (!failing) {
+        console.error(JSON.stringify({ rule: `${component}_loop_error`, error: failureSite(error) }));
         await alerts.fire({ rule: `${component}_loop_error`, severity: 'page', summary: 'A worker could not complete its iteration', metrics: {}, at: now() });
         failing = true;
       }
