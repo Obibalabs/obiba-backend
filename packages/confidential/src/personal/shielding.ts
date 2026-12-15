@@ -8,6 +8,19 @@ import type { InvocationRequest } from '../soroban';
 import type { PersonalChain } from './chain';
 
 export const SHIELD_SCHEMA = `
+DO $$
+BEGIN
+  IF to_regclass('shield_topups') IS NOT NULL THEN
+    IF EXISTS (SELECT 1 FROM shield_topups) THEN RAISE EXCEPTION 'shield_topups still holds float top-ups'; END IF;
+    DROP TABLE shield_topups;
+  END IF;
+  IF to_regclass('shield_credits') IS NOT NULL
+     AND NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'shield_credits' AND column_name = 'funding') THEN
+    IF EXISTS (SELECT 1 FROM shield_credits) OR EXISTS (SELECT 1 FROM shield_batches) THEN RAISE EXCEPTION 'shield tables still hold float-funded credits'; END IF;
+    DROP TABLE shield_credits;
+    DROP TABLE shield_batches;
+  END IF;
+END $$;
 CREATE TABLE IF NOT EXISTS shield_batches (
   id TEXT PRIMARY KEY CHECK (id ~ '^[0-9a-f]{24}$'),
   state TEXT NOT NULL CHECK (state IN ('proving', 'submitted', 'confirmed', 'failed')),
@@ -19,32 +32,45 @@ CREATE TABLE IF NOT EXISTS shield_batches (
   created_at TIMESTAMPTZ NOT NULL,
   done_at TIMESTAMPTZ
 );
+CREATE TABLE IF NOT EXISTS shield_fundings (
+  hash TEXT PRIMARY KEY CHECK (hash ~ '^[0-9a-f]{64}$'),
+  envelope TEXT NOT NULL,
+  source TEXT NOT NULL CHECK (source ~ '^G[A-Z2-7]{55}$'),
+  omnibus TEXT NOT NULL CHECK (omnibus ~ '^G[A-Z2-7]{55}$'),
+  units NUMERIC(39, 0) NOT NULL CHECK (units > 0),
+  credits INTEGER NOT NULL CHECK (credits > 0),
+  state TEXT NOT NULL CHECK (state IN ('sending', 'sent', 'failed')),
+  created_at TIMESTAMPTZ NOT NULL,
+  done_at TIMESTAMPTZ
+);
+CREATE UNIQUE INDEX IF NOT EXISTS shield_fundings_one_sending ON shield_fundings ((true)) WHERE state = 'sending';
 CREATE TABLE IF NOT EXISTS shield_credits (
   deposit_id UUID PRIMARY KEY,
   uid TEXT NOT NULL,
   account TEXT NOT NULL,
   units NUMERIC(39, 0) NOT NULL CHECK (units > 0),
+  asset TEXT NOT NULL,
+  settlement_tx TEXT NOT NULL CHECK (settlement_tx ~ '^[0-9a-f]{64}$'),
   state TEXT NOT NULL CHECK (state IN ('queued', 'batched', 'confirmed')),
+  funding TEXT REFERENCES shield_fundings (hash),
   batch_id TEXT REFERENCES shield_batches (id),
   queued_at TIMESTAMPTZ NOT NULL,
   done_at TIMESTAMPTZ,
-  CHECK ((state = 'queued') = (batch_id IS NULL))
+  CHECK ((state = 'queued') = (batch_id IS NULL)),
+  CHECK (state = 'queued' OR funding IS NOT NULL)
 );
+CREATE UNIQUE INDEX IF NOT EXISTS shield_credits_settlement ON shield_credits (settlement_tx, deposit_id);
 CREATE INDEX IF NOT EXISTS shield_credits_queued ON shield_credits (queued_at) WHERE state = 'queued';
+CREATE INDEX IF NOT EXISTS shield_credits_unfunded ON shield_credits (queued_at) WHERE funding IS NULL;
 CREATE INDEX IF NOT EXISTS shield_credits_batch ON shield_credits (batch_id) WHERE batch_id IS NOT NULL;
-CREATE TABLE IF NOT EXISTS shield_topups (
-  hash TEXT PRIMARY KEY CHECK (hash ~ '^[0-9a-f]{64}$'),
-  envelope TEXT NOT NULL,
-  units NUMERIC(39, 0) NOT NULL CHECK (units > 0),
-  state TEXT NOT NULL CHECK (state IN ('sending', 'sent', 'failed')),
-  created_at TIMESTAMPTZ NOT NULL,
-  done_at TIMESTAMPTZ
-);
 `;
 
 const K = 8;
 const ACCOUNT = /^G[A-Z2-7]{55}$/;
+const ASSET = /^USDC:G[A-Z2-7]{55}$/;
+const TX = /^[0-9a-f]{64}$/;
 const MAX_UNITS = 10n ** 15n;
+const LOCK = 7_301_455_118;
 
 export interface ShieldCustody {
   generate(purpose: 'business_prover', subject: string): Promise<KeyHandle>;
@@ -66,12 +92,12 @@ export interface ShieldAccounts {
 export interface ShieldOptions {
   groupId: number;
   allowanceLedgers: number;
+  asset: string;
+  unlabeledAsset: string | null;
   windowSeconds: number;
   jitterSeconds: number;
   minBatch: number;
-  topUpUnits: bigint;
-  lowWaterUnits: bigint;
-  topUpCooldownSeconds: number;
+  fundRetrySeconds: number;
   notReadyRetrySeconds: number;
   submitGraceSeconds: number;
   mergeTimeoutMs: number;
@@ -80,13 +106,11 @@ export interface ShieldOptions {
   sleep?: (ms: number) => Promise<void>;
 }
 
-export const SHIELD_DEFAULTS: Omit<ShieldOptions, 'groupId' | 'allowanceLedgers' | 'now'> = {
+export const SHIELD_DEFAULTS: Omit<ShieldOptions, 'groupId' | 'allowanceLedgers' | 'asset' | 'unlabeledAsset' | 'now'> = {
   windowSeconds: 120,
   jitterSeconds: 120,
   minBatch: 4,
-  topUpUnits: 2_000_000_000n,
-  lowWaterUnits: 500_000_000n,
-  topUpCooldownSeconds: 600,
+  fundRetrySeconds: 120,
   notReadyRetrySeconds: 60,
   submitGraceSeconds: 180,
   mergeTimeoutMs: 180_000,
@@ -109,8 +133,19 @@ interface Line {
 
 export interface ShieldTick {
   queued: number;
+  funded: bigint;
   submitted: boolean;
   confirmed: number;
+  backed: boolean;
+}
+
+export interface ShieldReconciliation {
+  omnibus: bigint;
+  funded: bigint;
+  paid: bigint;
+  owed: bigint;
+  unfunded: bigint;
+  backed: boolean;
 }
 
 export class DepositShielding {
@@ -121,20 +156,51 @@ export class DepositShielding {
     private readonly chain: ShieldChain,
     private readonly custody: ShieldCustody,
     private readonly relayer: RelaySubmitter,
-    private readonly funder: Keypair | null,
+    private readonly source: Keypair | null,
     private readonly opts: ShieldOptions,
   ) {}
 
   async run(): Promise<ShieldTick> {
-    const tick: ShieldTick = { queued: 0, submitted: false, confirmed: 0 };
-    const handle = await this.ensureAccount();
-    tick.confirmed = await this.settle();
-    tick.queued = await this.intake();
-    if (!handle) return tick;
-    await this.topUp(handle);
-    if (await this.inFlight()) return tick;
-    tick.submitted = await this.flush(handle);
-    return tick;
+    const tick: ShieldTick = { queued: 0, funded: 0n, submitted: false, confirmed: 0, backed: true };
+    const lock = await this.db.connect();
+    try {
+      const { rows } = await lock.query<{ ok: boolean }>('SELECT pg_try_advisory_lock($1) AS ok', [LOCK]);
+      if (!rows[0]?.ok) return tick;
+      try {
+        const handle = await this.ensureAccount();
+        tick.confirmed = await this.settle();
+        tick.queued = await this.intake();
+        if (!handle) return tick;
+        tick.funded = await this.fund(handle);
+        if (await this.inFlight()) return tick;
+        const books = await this.reconcile(handle);
+        tick.backed = books.backed;
+        if (!books.backed) return tick;
+        tick.submitted = await this.flush(handle);
+        return tick;
+      } finally {
+        await lock.query('SELECT pg_advisory_unlock($1)', [LOCK]);
+      }
+    } finally {
+      lock.release();
+    }
+  }
+
+  async reconcile(handle: KeyHandle): Promise<ShieldReconciliation> {
+    const balance = await this.custody.balance(handle.keyRef);
+    const { rows } = await this.db.query<{ funded: string; paid: string; owed: string; unfunded: string }>(
+      `SELECT
+         (SELECT coalesce(sum(units), 0) FROM shield_fundings WHERE state = 'sent' AND omnibus = $1)::text AS funded,
+         (SELECT coalesce(sum(c.units), 0) FROM shield_credits c JOIN shield_fundings f ON f.hash = c.funding WHERE c.state = 'confirmed' AND f.omnibus = $1)::text AS paid,
+         (SELECT coalesce(sum(c.units), 0) FROM shield_credits c JOIN shield_fundings f ON f.hash = c.funding WHERE c.state <> 'confirmed' AND f.state = 'sent' AND f.omnibus = $1)::text AS owed,
+         (SELECT coalesce(sum(units), 0) FROM shield_credits WHERE funding IS NULL)::text AS unfunded`,
+      [handle.account],
+    );
+    const omnibus = balance.spendable + balance.receiving;
+    const funded = BigInt(rows[0]!.funded);
+    const paid = BigInt(rows[0]!.paid);
+    const owed = BigInt(rows[0]!.owed);
+    return { omnibus, funded, paid, owed, unfunded: BigInt(rows[0]!.unfunded), backed: omnibus >= owed && funded - paid === owed };
   }
 
   async ensureAccount(): Promise<KeyHandle | null> {
@@ -153,7 +219,10 @@ export class DepositShielding {
     if (!(await this.chain.accountExists(handle.account))) await this.chain.createAccount(handle.account);
     const bound = await this.chain.auditorAccount(auditorId);
     if (bound === null) await this.chain.bindAuditorKey(auditorId, pool.rows[0].point, handle.account);
-    else if (bound !== handle.account) return null;
+    else if (bound !== handle.account) {
+      await this.db.query('UPDATE auditor_key_pool SET uid = $3 WHERE auditor_id = $1 AND uid = $2', [auditorId, subject, `retired:${auditorId}`]);
+      return null;
+    }
     if (!(await this.chain.membershipPending(handle.account))) {
       await this.chain.allowRegistration(handle.account, auditorId, this.opts.groupId, (await this.chain.latestLedger()) + this.opts.allowanceLedgers, randomBytes(32));
     }
@@ -170,11 +239,31 @@ export class DepositShielding {
   }
 
   async intake(limit = 20): Promise<number> {
-    const { rows } = await this.live.query<{ deposit_id: string; uid: string; settled_units: string }>('select * from bridge.due_shield_deposits($1)', [limit]);
+    const { rows } = await this.live.query<{ deposit_id: string; uid: string; settled_units: string; settled_to: string | null; settled_asset: string | null; settlement_tx: string | null }>(
+      'select * from bridge.due_shield_deposits($1)',
+      [limit],
+    );
     let queued = 0;
     for (const row of rows) {
       if (!/^\d{1,16}$/.test(row.settled_units) || BigInt(row.settled_units) <= 0n || BigInt(row.settled_units) > MAX_UNITS) {
         await this.live.query('select bridge.fail_shield_deposit($1, $2)', [row.deposit_id, 'amount_invalid']);
+        continue;
+      }
+      const asset = row.settled_asset && ASSET.test(row.settled_asset) ? row.settled_asset : this.opts.unlabeledAsset;
+      if (asset !== this.opts.asset) {
+        await this.live.query('select bridge.fail_shield_deposit($1, $2)', [row.deposit_id, 'asset_unsupported']);
+        continue;
+      }
+      if (!this.source) {
+        await this.live.query('select bridge.defer_shield_deposit($1, $2, $3)', [row.deposit_id, 'custody_unavailable', this.opts.notReadyRetrySeconds]);
+        continue;
+      }
+      if (row.settled_to !== this.source.publicKey()) {
+        await this.live.query('select bridge.fail_shield_deposit($1, $2)', [row.deposit_id, 'custody_mismatch']);
+        continue;
+      }
+      if (!row.settlement_tx || !TX.test(row.settlement_tx)) {
+        await this.live.query('select bridge.fail_shield_deposit($1, $2)', [row.deposit_id, 'settlement_unknown']);
         continue;
       }
       const view = await this.accounts.view({ uid: row.uid, email: null, emailVerified: true, authTime: this.opts.now() }).catch(() => null);
@@ -184,12 +273,12 @@ export class DepositShielding {
         continue;
       }
       await this.db.query(
-        "INSERT INTO shield_credits (deposit_id, uid, account, units, state, queued_at) VALUES ($1, $2, $3, $4, 'queued', to_timestamp($5)) ON CONFLICT (deposit_id) DO NOTHING",
-        [row.deposit_id, row.uid, view.account, row.settled_units, this.opts.now()],
+        "INSERT INTO shield_credits (deposit_id, uid, account, units, asset, settlement_tx, state, queued_at) VALUES ($1, $2, $3, $4, $5, $6, 'queued', to_timestamp($7)) ON CONFLICT (deposit_id) DO NOTHING",
+        [row.deposit_id, row.uid, view.account, row.settled_units, asset, row.settlement_tx, this.opts.now()],
       );
       const { rows: claim } = await this.live.query<{ s: string }>('select bridge.claim_shield_deposit($1) as s', [row.deposit_id]);
       if (claim[0]?.s === 'OK') queued++;
-      else await this.db.query("DELETE FROM shield_credits WHERE deposit_id = $1 AND state = 'queued'", [row.deposit_id]);
+      else await this.db.query("DELETE FROM shield_credits WHERE deposit_id = $1 AND state = 'queued' AND funding IS NULL", [row.deposit_id]);
     }
     return queued;
   }
@@ -246,34 +335,82 @@ export class DepositShielding {
     return rows.length > 0;
   }
 
-  async topUp(handle: KeyHandle): Promise<void> {
-    if (!this.funder) return;
-    const { rows: sending } = await this.db.query("SELECT hash, envelope FROM shield_topups WHERE state = 'sending'");
+  async fund(handle: KeyHandle): Promise<bigint> {
+    const { rows: sending } = await this.db.query("SELECT hash, envelope FROM shield_fundings WHERE state = 'sending'");
+    let unresolved = 0;
     for (const t of sending) {
       const state = await this.chain.settleDeposit(t.envelope).catch(() => 'sending' as const);
-      if (state !== 'sending') await this.db.query('UPDATE shield_topups SET state = $2, done_at = to_timestamp($3) WHERE hash = $1', [t.hash, state, this.opts.now()]);
+      if (state === 'sent') await this.db.query("UPDATE shield_fundings SET state = 'sent', done_at = to_timestamp($2) WHERE hash = $1 AND state = 'sending'", [t.hash, this.opts.now()]);
+      if (state === 'failed') await this.releaseFunding(t.hash);
+      if (state === 'sending') unresolved++;
     }
-    if (sending.length > 0) return;
-    const recent = await this.db.query("SELECT 1 FROM shield_topups WHERE state = 'sent' AND done_at > to_timestamp($1) LIMIT 1", [this.opts.now() - this.opts.topUpCooldownSeconds]);
-    if (recent.rows.length > 0) return;
-    const balance = await this.custody.balance(handle.keyRef);
-    const waiting = BigInt((await this.db.query("SELECT coalesce(sum(units), 0)::text AS s FROM shield_credits WHERE state IN ('queued', 'batched')")).rows[0].s);
-    const have = balance.spendable + balance.receiving;
-    if (have >= this.opts.lowWaterUnits + waiting) return;
-    const shortfall = this.opts.lowWaterUnits + waiting - have;
-    const units = ((shortfall + this.opts.topUpUnits - 1n) / this.opts.topUpUnits) * this.opts.topUpUnits;
-    const prepared = await this.chain.prepareDeposit(this.funder, handle.account, units);
-    await this.db.query("INSERT INTO shield_topups (hash, envelope, units, state, created_at) VALUES ($1, $2, $3, 'sending', to_timestamp($4)) ON CONFLICT DO NOTHING", [
-      prepared.hash,
-      prepared.envelope,
-      units.toString(),
-      this.opts.now(),
-    ]);
+    if (unresolved > 0 || !this.source) return 0n;
+    const recent = await this.db.query("SELECT 1 FROM shield_fundings WHERE state = 'failed' AND done_at > to_timestamp($1) LIMIT 1", [this.opts.now() - this.opts.fundRetrySeconds]);
+    if (recent.rows.length > 0) return 0n;
+    const { rows } = await this.db.query<{ deposit_id: string; units: string }>(
+      "SELECT deposit_id, units::text AS units FROM shield_credits WHERE funding IS NULL AND state = 'queued' AND asset = $1 ORDER BY queued_at, deposit_id",
+      [this.opts.asset],
+    );
+    if (rows.length === 0) return 0n;
+    const units = rows.reduce((sum, r) => sum + BigInt(r.units), 0n);
+    let prepared: { envelope: string; hash: string };
+    try {
+      prepared = await this.chain.prepareDeposit(this.source, handle.account, units);
+    } catch {
+      await this.db.query(
+        "INSERT INTO shield_fundings (hash, envelope, source, omnibus, units, credits, state, created_at, done_at) VALUES ($1, '', $2, $3, $4, $5, 'failed', to_timestamp($6), to_timestamp($6))",
+        [randomBytes(32).toString('hex'), this.source.publicKey(), handle.account, units.toString(), rows.length, this.opts.now()],
+      );
+      return 0n;
+    }
+    const c = await this.db.connect();
+    try {
+      await c.query('BEGIN');
+      await c.query(
+        "INSERT INTO shield_fundings (hash, envelope, source, omnibus, units, credits, state, created_at) VALUES ($1, $2, $3, $4, $5, $6, 'sending', to_timestamp($7))",
+        [prepared.hash, prepared.envelope, this.source.publicKey(), handle.account, units.toString(), rows.length, this.opts.now()],
+      );
+      const marked = await c.query("UPDATE shield_credits SET funding = $1 WHERE deposit_id = ANY($2::uuid[]) AND funding IS NULL AND state = 'queued'", [
+        prepared.hash,
+        rows.map((r) => r.deposit_id),
+      ]);
+      if (marked.rowCount !== rows.length) throw new Error('shield credits changed while funding');
+      await c.query('COMMIT');
+    } catch (error) {
+      await c.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      c.release();
+    }
     await this.chain.settleDeposit(prepared.envelope).catch(() => 'sending' as const);
+    return units;
+  }
+
+  private async releaseFunding(hash: string): Promise<void> {
+    const c = await this.db.connect();
+    try {
+      await c.query('BEGIN');
+      const updated = await c.query("UPDATE shield_fundings SET state = 'failed', done_at = to_timestamp($2) WHERE hash = $1 AND state = 'sending'", [hash, this.opts.now()]);
+      if (updated.rowCount) {
+        const stuck = await c.query("SELECT 1 FROM shield_credits WHERE funding = $1 AND state <> 'queued' LIMIT 1", [hash]);
+        if (stuck.rows.length > 0) throw new Error('a batched credit references a failed funding');
+        await c.query("UPDATE shield_credits SET funding = NULL WHERE funding = $1 AND state = 'queued'", [hash]);
+      }
+      await c.query('COMMIT');
+    } catch (error) {
+      await c.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      c.release();
+    }
   }
 
   async flush(handle: KeyHandle): Promise<boolean> {
-    const { rows: queued } = await this.db.query<Queued>("SELECT deposit_id, account, units::text AS units, queued_at FROM shield_credits WHERE state = 'queued' ORDER BY queued_at, deposit_id LIMIT $1", [K]);
+    const { rows: queued } = await this.db.query<Queued>(
+      `SELECT c.deposit_id, c.account, c.units::text AS units, c.queued_at FROM shield_credits c JOIN shield_fundings f ON f.hash = c.funding
+        WHERE c.state = 'queued' AND f.state = 'sent' AND f.omnibus = $2 ORDER BY c.queued_at, c.deposit_id LIMIT $1`,
+      [K, handle.account],
+    );
     if (queued.length === 0) return false;
     const oldest = queued[0]!;
     const age = this.opts.now() - Math.floor(new Date(oldest.queued_at).getTime() / 1000);

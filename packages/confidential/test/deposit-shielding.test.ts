@@ -8,19 +8,26 @@ import { FakePersonalChain } from './personal-fixtures';
 import { startTwoDatabases, type TwoDatabases } from './live-db';
 
 const point = () => randomBytes(64).toString('hex');
+const TIDEPOOL = 'USDC:GDXABUSRHP4YA5CELHLNJQ4M3TX2BSJ6PEMDFCG2RA4PQLAQLRMFFQAN';
+const CIRCLE = 'USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5';
+const vault = Keypair.random();
 let dbs: TwoDatabases;
 let clock = 1_970_000_000;
 let seq = 0;
 
 class ShieldFakeChain extends FakePersonalChain implements ShieldChain {
-  deposits: Array<{ to: string; units: bigint; hash: string }> = [];
+  deposits: Array<{ from: string; to: string; units: bigint; hash: string }> = [];
   settled = new Map<string, 'sent' | 'failed' | 'sending'>();
-  async prepareDeposit(_source: Keypair, account: string, units: bigint) {
+  sends = 0;
+  refuse = false;
+  async prepareDeposit(source: Keypair, account: string, units: bigint) {
+    if (this.refuse) throw new Error('simulation failed');
     const hash = randomBytes(32).toString('hex');
-    this.deposits.push({ to: account, units, hash });
+    this.deposits.push({ from: source.publicKey(), to: account, units, hash });
     return { envelope: `env-${hash}`, hash };
   }
   async settleDeposit(envelope: string) {
+    this.sends += 1;
     return this.settled.get(envelope.slice(4)) ?? 'sending';
   }
 }
@@ -28,7 +35,7 @@ class ShieldFakeChain extends FakePersonalChain implements ShieldChain {
 class FakeCustody {
   handles = new Map<string, KeyHandle>();
   signed: CustodyOperation[] = [];
-  spendable = 100_000_000_000n;
+  spendable = 0n;
   receiving = 0n;
   constructor(private readonly chain: ShieldFakeChain) {}
   async generate(_purpose: 'business_prover', subject: string): Promise<KeyHandle> {
@@ -100,24 +107,36 @@ async function user(chain: ShieldFakeChain, opts: { registered?: boolean } = {})
   return { uid, account };
 }
 
-async function settledDeposit(uid: string, units: number): Promise<string> {
+async function settledDeposit(uid: string, units: number, opts: { asset?: string | null; to?: string } = {}): Promise<string> {
   const { rows } = await dbs.liveAdmin.query(
     `insert into ops.deposits(uid, origin_asset, deposit_address, amount_in, min_amount_out, quote, status, destination_chain, destination_network, destination_address,
-                              destination_tx_hash, requires_shielding, privacy_mode, actual_settled_amount, shielding_status, shielding_next_at)
-     values ($1, 'nep141:x', $2, '1', 1, '{}'::jsonb, 'SHIELDING_PENDING', 'stellar', 'stellar-testnet', 'GCUSTODY', $3, true, 'confidential', $4, 'PENDING', now())
+                              destination_usdc_contract, destination_tx_hash, requires_shielding, privacy_mode, actual_settled_amount, shielding_status, shielding_next_at)
+     values ($1, 'nep141:x', $2, '1', 1, '{}'::jsonb, 'SHIELDING_PENDING', 'stellar', 'stellar-testnet', $3, $4, $5, true, 'confidential', $6, 'PENDING', now())
      returning id`,
-    [uid, `0x${randomBytes(20).toString('hex')}`, randomBytes(32).toString('hex'), units],
+    [uid, `0x${randomBytes(20).toString('hex')}`, opts.to ?? vault.publicKey(), opts.asset === undefined ? null : opts.asset, randomBytes(32).toString('hex'), units],
   );
   return rows[0].id;
 }
 
 const deposit = (id: string) => dbs.liveAdmin.query('select * from ops.deposits where id = $1', [id]).then((r) => r.rows[0]);
 
-function desk(chain: ShieldFakeChain, custody: FakeCustody, relayer: FakeRelayer, funder: Keypair | null = null) {
-  return new DepositShielding(dbs.confidential, dbs.bridge, accounts, chain, custody as never, relayer as never, funder, {
-    ...SHIELD_DEFAULTS, groupId: 1, allowanceLedgers: 100, now: () => clock, sleep: async () => undefined,
+function desk(chain: ShieldFakeChain, custody: FakeCustody, relayer: FakeRelayer, source: Keypair | null = vault) {
+  return new DepositShielding(dbs.confidential, dbs.bridge, accounts, chain, custody as never, relayer as never, source, {
+    ...SHIELD_DEFAULTS, groupId: 1, allowanceLedgers: 100, asset: TIDEPOOL, unlabeledAsset: TIDEPOOL, now: () => clock, sleep: async () => undefined,
   });
 }
+
+function land(chain: ShieldFakeChain, custody: FakeCustody, shield: KeyHandle, state: 'sent' | 'failed' = 'sent') {
+  for (const d of chain.deposits) {
+    if (chain.settled.has(d.hash)) continue;
+    chain.settled.set(d.hash, state);
+    if (state !== 'sent') continue;
+    custody.receiving += d.units;
+    chain.registered.set(shield.account, { ...chain.registered.get(shield.account)!, receiving: point() });
+  }
+}
+
+const count = async (sql: string, params: unknown[] = []) => (await dbs.confidential.query(sql, params)).rows[0].n as number;
 
 async function shieldAccountReady(chain: ShieldFakeChain, custody: FakeCustody) {
   const handle = await custody.generate('business_prover', SHIELD_SUBJECT);
@@ -137,7 +156,7 @@ afterAll(async () => {
 });
 
 beforeEach(async () => {
-  await dbs.confidential.query('TRUNCATE shield_credits, shield_batches, shield_topups');
+  await dbs.confidential.query('TRUNCATE shield_credits, shield_batches, shield_fundings');
   await dbs.liveAdmin.query("update ops.deposits set status = 'CREDITED' where status = 'SHIELDING_PENDING'");
 });
 
@@ -184,7 +203,7 @@ test('a deposit waits, without failing, until its owner has a private account, t
   expect((await dbs.bridge.query('select * from bridge.due_shield_deposits(10) where deposit_id = $1', [id])).rows).toHaveLength(1);
 }, 120_000);
 
-test('deposits are credited in a padded, shuffled batch with hidden amounts and decoy recipients, once', async () => {
+test('deposits fund the omnibus with exactly their own value, then are credited in a padded, shuffled batch, once', async () => {
   const chain = new ShieldFakeChain();
   const custody = new FakeCustody(chain);
   const relayer = new FakeRelayer();
@@ -192,19 +211,25 @@ test('deposits are credited in a padded, shuffled batch with hidden amounts and 
   const ama = await user(chain);
   const kofi = await user(chain);
   const others = [await user(chain), await user(chain), await user(chain)];
-  const a = await settledDeposit(ama.uid, 2_883_237);
+  const a = await settledDeposit(ama.uid, 2_883_237, { asset: TIDEPOOL });
   const k = await settledDeposit(kofi.uid, 14_423_477);
   const d = desk(chain, custody, relayer);
 
   const first = await d.run();
-  expect(first).toMatchObject({ queued: 2, submitted: false });
-  expect((await deposit(a)).shielding_claimed_at).not.toBeNull();
+  expect(first).toMatchObject({ queued: 2, funded: 17_306_714n, submitted: false });
+  expect(chain.deposits).toEqual([{ from: vault.publicKey(), to: shield.account, units: 17_306_714n, hash: expect.any(String) }]);
   expect((await deposit(a)).status).toBe('SHIELDING_PENDING');
 
   clock += 300;
+  expect((await d.run()).submitted).toBe(false);
+  expect(chain.deposits).toHaveLength(1);
+  expect(await count('SELECT count(*)::int AS n FROM shield_batches')).toBe(0);
+
+  land(chain, custody, shield);
   const second = await d.run();
   expect(second.submitted).toBe(true);
-  const batches = (await dbs.confidential.query("SELECT id, lines, real_lines, state FROM shield_batches")).rows;
+  expect([...relayer.jobs.keys()].some((id) => id.startsWith('shield-merge-'))).toBe(true);
+  const batches = (await dbs.confidential.query('SELECT id, lines, real_lines, state FROM shield_batches')).rows;
   expect(batches).toHaveLength(1);
   const lines = batches[0].lines as Array<{ account: string; units: string }>;
   expect(lines).toHaveLength(8);
@@ -212,17 +237,18 @@ test('deposits are credited in a padded, shuffled batch with hidden amounts and 
   const byAccount = new Map(lines.map((l) => [l.account, l.units]));
   expect(byAccount.get(ama.account)).toBe('2883237');
   expect(byAccount.get(kofi.account)).toBe('14423477');
+  expect(lines.reduce((sum, l) => sum + BigInt(l.units), 0n)).toBe(17_306_714n);
   const decoys = lines.filter((l) => others.some((o) => o.account === l.account));
   expect(decoys.length).toBeGreaterThanOrEqual(1);
   expect(decoys.every((l) => l.units === '0')).toBe(true);
   expect(new Set(lines.filter((l) => l.account !== shield.account).map((l) => l.account)).size).toBe(lines.filter((l) => l.account !== shield.account).length);
-  expect(lines.filter((l) => l.units !== '0')).toHaveLength(2);
   const signed = custody.signed.find((o) => o.kind === 'shield_batch')!;
   expect(signed.kind === 'shield_batch' && signed.lines.map((l) => l.account)).toEqual(lines.map((l) => l.account));
   expect([...relayer.jobs.values()].find((j) => j.request.fn === 'confidential_transfer_batch')!.caller).toEqual({ kind: 'business', id: SHIELD_SUBJECT, account: shield.account });
 
   await d.run();
-  expect((await dbs.confidential.query("SELECT count(*)::int AS n FROM shield_batches")).rows[0].n).toBe(1);
+  expect(await count('SELECT count(*)::int AS n FROM shield_batches')).toBe(1);
+  expect(chain.deposits).toHaveLength(1);
 
   relayer.finish('shield-', 'confirmed');
   const third = await d.run();
@@ -238,55 +264,239 @@ test('deposits are credited in a padded, shuffled batch with hidden amounts and 
   expect((await d.run()).confirmed).toBe(0);
   const events = await dbs.liveAdmin.query("select count(*)::int as n from ops.deposit_events where deposit_id = any($1::uuid[]) and to_status = 'CREDITED'", [[a, k]]);
   expect(events.rows[0].n).toBe(2);
+  const books = await d.reconcile(shield);
+  expect(books).toMatchObject({ funded: 17_306_714n, paid: 17_306_714n, owed: 0n, unfunded: 0n, backed: true });
 }, 120_000);
 
-test('a failed relay puts the credit back and a new batch pays it once', async () => {
+test('nothing is credited without a confirmed funding from custody, and no float is ever used', async () => {
   const chain = new ShieldFakeChain();
   const custody = new FakeCustody(chain);
   const relayer = new FakeRelayer();
-  await shieldAccountReady(chain, custody);
+  const shield = await shieldAccountReady(chain, custody);
+  custody.spendable = 1_000_000_000_000n;
+  const esi = await user(chain);
+  await settledDeposit(esi.uid, 9_000_000);
+  const d = desk(chain, custody, relayer);
+  await d.run();
+  clock += 600;
+  await d.run();
+  expect(await count('SELECT count(*)::int AS n FROM shield_batches')).toBe(0);
+  expect(chain.deposits.map((x) => x.units)).toEqual([9_000_000n]);
+  land(chain, custody, shield);
+  expect((await d.run()).submitted).toBe(true);
+}, 120_000);
+
+test('a failed relay puts the credit back and a new batch pays it once, without funding it twice', async () => {
+  const chain = new ShieldFakeChain();
+  const custody = new FakeCustody(chain);
+  const relayer = new FakeRelayer();
+  const shield = await shieldAccountReady(chain, custody);
   const efua = await user(chain);
   const id = await settledDeposit(efua.uid, 5_000_000);
   const d = desk(chain, custody, relayer);
   await d.run();
+  land(chain, custody, shield);
   clock += 300;
   expect((await d.run()).submitted).toBe(true);
   relayer.finish('shield-', 'failed');
   await d.run();
-  const after = (await dbs.confidential.query('SELECT state, batch_id FROM shield_credits WHERE deposit_id = $1', [id])).rows[0];
+  const after = (await dbs.confidential.query('SELECT state, batch_id, funding FROM shield_credits WHERE deposit_id = $1', [id])).rows[0];
   expect(after.state).toBe('batched');
-  const states = (await dbs.confidential.query('SELECT state FROM shield_batches ORDER BY created_at')).rows.map((r) => r.state);
-  expect(states).toEqual(['failed', 'submitted']);
+  expect(after.funding).toBe(chain.deposits[0]!.hash);
+  expect((await dbs.confidential.query('SELECT state FROM shield_batches ORDER BY created_at')).rows.map((r) => r.state)).toEqual(['failed', 'submitted']);
   relayer.finish('shield-', 'confirmed');
   await d.run();
   expect((await deposit(id)).status).toBe('CREDITED');
-  expect((await dbs.confidential.query("SELECT count(*)::int AS n FROM shield_credits WHERE state = 'confirmed'")).rows[0].n).toBe(1);
+  expect(await count("SELECT count(*)::int AS n FROM shield_credits WHERE state = 'confirmed'")).toBe(1);
+  expect(chain.deposits).toHaveLength(1);
 }, 120_000);
 
-test('the omnibus float is topped up in round amounts, not per deposit, and never twice at once', async () => {
+test('a funding that fails on chain releases its deposits, which are funded again once after a pause', async () => {
   const chain = new ShieldFakeChain();
   const custody = new FakeCustody(chain);
-  custody.spendable = 0n;
   const relayer = new FakeRelayer();
   const shield = await shieldAccountReady(chain, custody);
-  const funder = Keypair.random();
   const yaw = await user(chain);
-  await settledDeposit(yaw.uid, 14_423_477);
-  const d = desk(chain, custody, relayer, funder);
+  const id = await settledDeposit(yaw.uid, 14_423_477);
+  const d = desk(chain, custody, relayer);
+  await d.run();
+  land(chain, custody, shield, 'failed');
+  clock += 10;
+  await d.run();
+  expect((await dbs.confidential.query('SELECT funding FROM shield_credits WHERE deposit_id = $1', [id])).rows[0].funding).toBeNull();
+  expect(chain.deposits).toHaveLength(1);
+  clock += 30;
   await d.run();
   expect(chain.deposits).toHaveLength(1);
-  expect(chain.deposits[0]!.to).toBe(shield.account);
-  expect(chain.deposits[0]!.units % SHIELD_DEFAULTS.topUpUnits).toBe(0n);
-  expect(chain.deposits[0]!.units).toBeGreaterThanOrEqual(SHIELD_DEFAULTS.lowWaterUnits + 14_423_477n);
-  clock += 300;
+  clock += SHIELD_DEFAULTS.fundRetrySeconds;
   await d.run();
-  expect(chain.deposits).toHaveLength(1);
-  expect((await dbs.confidential.query('SELECT count(*)::int AS n FROM shield_batches')).rows[0].n).toBe(0);
-  chain.settled.set(chain.deposits[0]!.hash, 'sent');
-  custody.receiving = chain.deposits[0]!.units;
-  chain.registered.set(shield.account, { ...chain.registered.get(shield.account)!, receiving: point() });
-  await d.run();
-  expect(chain.deposits).toHaveLength(1);
-  expect((await dbs.confidential.query("SELECT state FROM shield_topups")).rows).toEqual([{ state: 'sent' }]);
-  expect([...relayer.jobs.keys()].some((k) => k.startsWith('shield-merge-'))).toBe(true);
+  expect(chain.deposits).toHaveLength(2);
+  expect(chain.deposits[1]!.units).toBe(14_423_477n);
+  expect(await count("SELECT count(*)::int AS n FROM shield_fundings WHERE state = 'failed'")).toBe(1);
+  expect(await count("SELECT count(*)::int AS n FROM shield_fundings WHERE state = 'sending'")).toBe(1);
+  expect(custody.signed.some((o) => o.kind === 'shield_batch')).toBe(false);
 }, 120_000);
+
+test('a lost funding response is resent as the same transaction, across restarts, and never doubled', async () => {
+  const chain = new ShieldFakeChain();
+  const custody = new FakeCustody(chain);
+  const relayer = new FakeRelayer();
+  const shield = await shieldAccountReady(chain, custody);
+  const abena = await user(chain);
+  await settledDeposit(abena.uid, 3_000_000);
+  await desk(chain, custody, relayer).run();
+  const late = await user(chain);
+  await settledDeposit(late.uid, 4_000_000);
+  for (let i = 0; i < 3; i++) {
+    clock += 400;
+    await desk(chain, custody, relayer).run();
+  }
+  expect(chain.deposits.map((x) => x.units)).toEqual([3_000_000n]);
+  expect(chain.sends).toBeGreaterThanOrEqual(4);
+  land(chain, custody, shield);
+  await desk(chain, custody, relayer).run();
+  expect(chain.deposits.map((x) => x.units)).toEqual([3_000_000n, 4_000_000n]);
+  const funded = (await dbs.confidential.query('SELECT units::text AS u, credits FROM shield_fundings ORDER BY created_at')).rows;
+  expect(funded).toEqual([{ u: '3000000', credits: 1 }, { u: '4000000', credits: 1 }]);
+}, 120_000);
+
+test('a deposit in another asset, or held by another account, is never funded from someone else’s money', async () => {
+  const chain = new ShieldFakeChain();
+  const custody = new FakeCustody(chain);
+  const relayer = new FakeRelayer();
+  await shieldAccountReady(chain, custody);
+  const kwame = await user(chain);
+  const circle = await settledDeposit(kwame.uid, 1_000_000, { asset: CIRCLE });
+  const elsewhere = await settledDeposit(kwame.uid, 2_000_000, { to: Keypair.random().publicKey() });
+  await desk(chain, custody, relayer).run();
+  expect(await deposit(circle)).toMatchObject({ status: 'SHIELDING_FAILED', shielding_error: 'asset_unsupported' });
+  expect(await deposit(elsewhere)).toMatchObject({ status: 'SHIELDING_FAILED', shielding_error: 'custody_mismatch' });
+  expect(chain.deposits).toHaveLength(0);
+  expect(await count('SELECT count(*)::int AS n FROM shield_credits')).toBe(0);
+}, 120_000);
+
+test('without the custody key a deposit waits instead of failing', async () => {
+  const chain = new ShieldFakeChain();
+  const custody = new FakeCustody(chain);
+  await shieldAccountReady(chain, custody);
+  const adjoa = await user(chain);
+  const id = await settledDeposit(adjoa.uid, 1_500_000);
+  await desk(chain, custody, new FakeRelayer(), null).run();
+  expect(await deposit(id)).toMatchObject({ status: 'SHIELDING_PENDING', shielding_error: 'custody_unavailable' });
+  expect(chain.deposits).toHaveLength(0);
+}, 120_000);
+
+test('two desks running at once fund and batch each deposit once', async () => {
+  const chain = new ShieldFakeChain();
+  const custody = new FakeCustody(chain);
+  const relayer = new FakeRelayer();
+  const shield = await shieldAccountReady(chain, custody);
+  const people = [await user(chain), await user(chain), await user(chain), await user(chain), await user(chain)];
+  for (const [i, p] of people.entries()) await settledDeposit(p.uid, 1_000_000 * (i + 1));
+  await Promise.all([desk(chain, custody, relayer).run(), desk(chain, custody, relayer).run(), desk(chain, custody, relayer).run()]);
+  await desk(chain, custody, relayer).run();
+  expect(chain.deposits.map((x) => x.units)).toEqual([15_000_000n]);
+  land(chain, custody, shield);
+  clock += 300;
+  await Promise.all([desk(chain, custody, relayer).run(), desk(chain, custody, relayer).run()]);
+  await desk(chain, custody, relayer).run();
+  expect(await count('SELECT count(*)::int AS n FROM shield_batches')).toBe(1);
+  expect(await count("SELECT count(*)::int AS n FROM shield_credits WHERE state = 'batched'")).toBe(5);
+}, 120_000);
+
+test('the desk stops paying when the omnibus holds less than it owes', async () => {
+  const chain = new ShieldFakeChain();
+  const custody = new FakeCustody(chain);
+  const relayer = new FakeRelayer();
+  const shield = await shieldAccountReady(chain, custody);
+  const fiifi = await user(chain);
+  await settledDeposit(fiifi.uid, 8_000_000);
+  const d = desk(chain, custody, relayer);
+  await d.run();
+  land(chain, custody, shield);
+  custody.receiving -= 1n;
+  clock += 300;
+  const tick = await d.run();
+  expect(tick).toMatchObject({ backed: false, submitted: false });
+  expect(await count('SELECT count(*)::int AS n FROM shield_batches')).toBe(0);
+  expect(await d.reconcile(shield)).toMatchObject({ omnibus: 7_999_999n, owed: 8_000_000n, backed: false });
+}, 120_000);
+
+test('a custody that cannot pay is not retried every tick', async () => {
+  const chain = new ShieldFakeChain();
+  const custody = new FakeCustody(chain);
+  await shieldAccountReady(chain, custody);
+  const kojo = await user(chain);
+  await settledDeposit(kojo.uid, 6_000_000);
+  chain.refuse = true;
+  const d = desk(chain, custody, new FakeRelayer());
+  await d.run();
+  await d.run();
+  expect(await count("SELECT count(*)::int AS n FROM shield_fundings WHERE state = 'failed'")).toBe(1);
+  chain.refuse = false;
+  clock += SHIELD_DEFAULTS.fundRetrySeconds + 1;
+  await d.run();
+  expect(chain.deposits.map((x) => x.units)).toEqual([6_000_000n]);
+}, 120_000);
+
+const FLOAT_SCHEMA = `
+CREATE TABLE shield_batches (id TEXT PRIMARY KEY, state TEXT NOT NULL, lines JSONB NOT NULL, real_lines INTEGER NOT NULL, operation_id TEXT UNIQUE, tx_hash TEXT, failure TEXT, created_at TIMESTAMPTZ NOT NULL, done_at TIMESTAMPTZ);
+CREATE TABLE shield_credits (deposit_id UUID PRIMARY KEY, uid TEXT NOT NULL, account TEXT NOT NULL, units NUMERIC(39, 0) NOT NULL, state TEXT NOT NULL, batch_id TEXT REFERENCES shield_batches (id), queued_at TIMESTAMPTZ NOT NULL, done_at TIMESTAMPTZ);
+CREATE TABLE shield_topups (hash TEXT PRIMARY KEY, envelope TEXT NOT NULL, units NUMERIC(39, 0) NOT NULL, state TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL, done_at TIMESTAMPTZ);
+`;
+
+test('a desk from the float design upgrades its empty tables, and refuses to drop any credit it still holds', async () => {
+  const c = await dbs.confidential.connect();
+  const columns = async () => (await c.query("SELECT column_name FROM information_schema.columns WHERE table_schema = 'shield_upgrade' AND table_name = 'shield_credits' ORDER BY column_name")).rows.map((r) => r.column_name);
+  const tables = async () => (await c.query("SELECT table_name FROM information_schema.tables WHERE table_schema = 'shield_upgrade' ORDER BY table_name")).rows.map((r) => r.table_name);
+  try {
+    await c.query('CREATE SCHEMA shield_upgrade');
+    await c.query('SET search_path TO shield_upgrade');
+    await c.query(FLOAT_SCHEMA);
+    await c.query(SHIELD_SCHEMA);
+    expect(await tables()).toEqual(['shield_batches', 'shield_credits', 'shield_fundings']);
+    expect(await columns()).toEqual(expect.arrayContaining(['asset', 'funding', 'settlement_tx']));
+    await c.query(SHIELD_SCHEMA);
+    expect(await tables()).toEqual(['shield_batches', 'shield_credits', 'shield_fundings']);
+
+    await c.query('DROP TABLE shield_credits, shield_batches, shield_fundings');
+    await c.query(FLOAT_SCHEMA);
+    await c.query("INSERT INTO shield_credits (deposit_id, uid, account, units, state, queued_at) VALUES ($1, 'u', $2, 5, 'queued', now())", [randomUUID(), Keypair.random().publicKey()]);
+    await c.query('DROP TABLE shield_topups');
+    await expect(c.query(SHIELD_SCHEMA)).rejects.toThrow('shield tables still hold float-funded credits');
+    expect((await c.query('SELECT count(*)::int AS n FROM shield_credits')).rows[0].n).toBe(1);
+
+    await c.query('DELETE FROM shield_credits');
+    await c.query("CREATE TABLE shield_topups (hash TEXT PRIMARY KEY, units NUMERIC NOT NULL)");
+    await c.query("INSERT INTO shield_topups VALUES ($1, 10)", [randomBytes(32).toString('hex')]);
+    await expect(c.query(SHIELD_SCHEMA)).rejects.toThrow('shield_topups still holds float top-ups');
+    expect(await tables()).toContain('shield_topups');
+  } finally {
+    await c.query('DROP SCHEMA IF EXISTS shield_upgrade CASCADE');
+    await c.query('RESET search_path');
+    c.release();
+  }
+});
+
+test('an auditor key already bound to another account is retired, and the omnibus registers with a fresh one', async () => {
+  await dbs.confidential.query("UPDATE auditor_key_pool SET uid = NULL, assigned_at = NULL WHERE uid = 'shield:omnibus'");
+  const chain = new ShieldFakeChain();
+  const custody = new FakeCustody(chain);
+  const relayer = new FakeRelayer();
+  const d = desk(chain, custody, relayer);
+  const taken = Number((await dbs.confidential.query('SELECT auditor_id FROM auditor_key_pool WHERE uid IS NULL ORDER BY auditor_id LIMIT 1')).rows[0].auditor_id);
+  const stranger = Keypair.random().publicKey();
+  chain.auditors.set(taken, { point: point(), account: stranger });
+
+  expect(await d.ensureAccount()).toBeNull();
+  expect(relayer.jobs.size).toBe(0);
+  expect(chain.auditors.get(taken)!.account).toBe(stranger);
+  expect((await dbs.confidential.query('SELECT uid FROM auditor_key_pool WHERE auditor_id = $1', [taken])).rows[0].uid).toBe(`retired:${taken}`);
+
+  expect(await d.ensureAccount()).toBeNull();
+  const handle = custody.handles.get(SHIELD_SUBJECT)!;
+  const used = Number((await dbs.confidential.query("SELECT auditor_id FROM auditor_key_pool WHERE uid = 'shield:omnibus'")).rows[0].auditor_id);
+  expect(used).not.toBe(taken);
+  expect(chain.auditors.get(used)!.account).toBe(handle.account);
+  expect([...relayer.jobs.keys()]).toEqual(['shield-register-0']);
+});

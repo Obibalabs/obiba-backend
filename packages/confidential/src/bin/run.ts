@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
-import { Keypair, Networks, StrKey, rpc as stellarRpc } from '@stellar/stellar-sdk';
+import { Asset, Keypair, Networks, StrKey, rpc as stellarRpc } from '@stellar/stellar-sdk';
 import { Pool, type PoolClient } from 'pg';
 import { FanoutSink, NtfySink, WebhookSink, type AlertSink } from '../alerts';
 import { Archive, FileMirror, GcsMirror, metadataToken, type ArchiveMirror } from '../archive';
@@ -354,20 +354,28 @@ async function main(): Promise<void> {
           const treasuries = new TreasurySetup(db, keystore, chain, submitter, { groupId: p.groupId, allowanceLedgers: PERSONAL_DEFAULTS.allowanceLedgers, maxAttempts: 5, now });
           launch('business', cfg.pollMs * 5, () => treasuries.provision());
           launch('business', cfg.pollMs * 5, () => treasuries.recordDeposits());
-          const shieldSecret = process.env.CONFIDENTIAL_SHIELD_FUNDER_SECRET;
-          let shieldFunder: Keypair | null = null;
-          if (shieldSecret) {
-            if (!/^S[A-Z2-7]{55}$/.test(shieldSecret)) throw new ConfigurationError('CONFIDENTIAL_SHIELD_FUNDER_SECRET is invalid');
-            shieldFunder = Keypair.fromSecret(shieldSecret);
-            if ([p.funder, p.registrar, p.owner].some((k) => k.publicKey() === shieldFunder!.publicKey())) throw new ConfigurationError('The shield funder must be its own account');
+          const shieldAsset = process.env.CONFIDENTIAL_SHIELD_ASSET;
+          if (shieldAsset) {
+            const custodySecret = process.env.CONFIDENTIAL_SHIELD_CUSTODY_SECRET;
+            let shieldCustody: Keypair | null = null;
+            if (custodySecret) {
+              if (!/^S[A-Z2-7]{55}$/.test(custodySecret)) throw new ConfigurationError('CONFIDENTIAL_SHIELD_CUSTODY_SECRET is invalid');
+              shieldCustody = Keypair.fromSecret(custodySecret);
+              if ([p.funder, p.owner].some((k) => k.publicKey() === shieldCustody!.publicKey())) throw new ConfigurationError('The shield custody must be its own account');
+            }
+            const [assetCode, assetIssuer] = shieldAsset.split(':');
+            if (assetCode !== 'USDC' || !assetIssuer || !/^G[A-Z2-7]{55}$/.test(assetIssuer)) throw new ConfigurationError('CONFIDENTIAL_SHIELD_ASSET is invalid');
+            if (new Asset(assetCode, assetIssuer).contractId(cfg.passphrase) !== cfg.underlyingAsset) throw new ConfigurationError('CONFIDENTIAL_SHIELD_ASSET does not match the token');
+            const unlabeled = process.env.CONFIDENTIAL_SHIELD_UNLABELED_ASSET ?? null;
+            if (unlabeled !== null && !/^USDC:G[A-Z2-7]{55}$/.test(unlabeled)) throw new ConfigurationError('CONFIDENTIAL_SHIELD_UNLABELED_ASSET is invalid');
+            const windowSeconds = Number(process.env.CONFIDENTIAL_SHIELD_WINDOW_SECONDS ?? SHIELD_DEFAULTS.windowSeconds);
+            if (!Number.isInteger(windowSeconds) || windowSeconds < 0 || windowSeconds > 3_600) throw new ConfigurationError('CONFIDENTIAL_SHIELD_WINDOW_SECONDS is invalid');
+            await db.query(SHIELD_SCHEMA);
+            const shielding = new DepositShielding(db, live, accounts, chain, keystore, submitter, shieldCustody, {
+              ...SHIELD_DEFAULTS, groupId: p.groupId, allowanceLedgers: PERSONAL_DEFAULTS.allowanceLedgers, now, windowSeconds, asset: shieldAsset, unlabeledAsset: unlabeled,
+            });
+            launch('business', cfg.pollMs * 2, () => shielding.run());
           }
-          const windowSeconds = Number(process.env.CONFIDENTIAL_SHIELD_WINDOW_SECONDS ?? SHIELD_DEFAULTS.windowSeconds);
-          if (!Number.isInteger(windowSeconds) || windowSeconds < 0 || windowSeconds > 3_600) throw new ConfigurationError('CONFIDENTIAL_SHIELD_WINDOW_SECONDS is invalid');
-          await db.query(SHIELD_SCHEMA);
-          const shielding = new DepositShielding(db, live, accounts, chain, keystore, submitter, shieldFunder, {
-            ...SHIELD_DEFAULTS, groupId: p.groupId, allowanceLedgers: PERSONAL_DEFAULTS.allowanceLedgers, now, windowSeconds,
-          });
-          launch('business', cfg.pollMs * 2, () => shielding.run());
         }
       }
       const payroll = new Payroll(team, submitter, prover, cfg.alerts, { now, token: cfg.token, batchSize: 8, maxUnits: 10n ** 12n });

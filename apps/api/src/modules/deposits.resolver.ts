@@ -4,7 +4,7 @@ import type { Pool } from 'pg';
 import { withUserTx } from '@obiba/db';
 import { emailJob, enqueueEmail, isHexId } from '@obiba/domain';
 import { createHash } from 'node:crypto';
-import { BusinessError, type StellarShieldClient, type StellarShieldOptions, type StellarWallets, type VerifiedCaller } from '@obiba/confidential';
+import { BusinessError, type StellarWallets, type VerifiedCaller } from '@obiba/confidential';
 import { GraphQLError } from 'graphql';
 import { StellarDeposit, StellarTrustlineDraft } from '../graphql/types';
 import {
@@ -402,7 +402,6 @@ export class DepositsResolver {
   private readonly catalog: TidepoolCatalog | null;
   private readonly registry: SettlementAdapterRegistry;
   private readonly orchestrator: DepositOrchestrator;
-  private readonly shieldClient: StellarShieldClient | null;
 
   constructor(
     @Inject(PG_POOL) private readonly pool: Pool,
@@ -424,31 +423,6 @@ export class DepositsResolver {
           })
         : null;
 
-    this.shieldClient = (() => {
-      if (
-        !config.STELLAR_SHIELD_FUNDER_SECRET ||
-        !config.PRIVATE_BALANCE_RPC_URL ||
-        !config.PRIVATE_BALANCE_NETWORK ||
-        !config.PRIVATE_BALANCE_TOKEN ||
-        !config.PRIVATE_BALANCE_AUDITOR
-      ) {
-        return null;
-      }
-      // Lazy-load @obiba/confidential so environments without Soroban shielding do not pull ESM-only Stellar deps at module load.
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      const mod = require('@obiba/confidential') as {
-        PASSPHRASES: Record<'testnet' | 'local', string>;
-        openStellarShieldClient: (opts: StellarShieldOptions) => StellarShieldClient;
-      };
-      return mod.openStellarShieldClient({
-        rpcUrl: config.PRIVATE_BALANCE_RPC_URL,
-        passphrase: mod.PASSPHRASES[config.PRIVATE_BALANCE_NETWORK],
-        token: config.PRIVATE_BALANCE_TOKEN,
-        auditor: config.PRIVATE_BALANCE_AUDITOR,
-        funderSecret: config.STELLAR_SHIELD_FUNDER_SECRET,
-      });
-    })();
-
     const stellarNetwork = config.PRIVATE_BALANCE_NETWORK ?? (isTestnet ? 'testnet' : 'mainnet');
     const stellarHorizon = config.STELLAR_HORIZON_URL ?? (isTestnet ? 'https://horizon-testnet.stellar.org' : 'https://horizon.stellar.org');
     const stellarUsdcIssuer = config.STELLAR_USDC_ISSUER ?? (config.DEPOSIT_NETWORKS === 'tidepool' ? 'GDXABUSRHP4YA5CELHLNJQ4M3TX2BSJ6PEMDFCG2RA4PQLAQLRMFFQAN' : null);
@@ -456,9 +430,6 @@ export class DepositsResolver {
       config.STELLAR_ROUTING_USDC_ASSET ??
       (config.DEPOSIT_NETWORKS === 'tidepool' ? 'nep141:stellar-0da9087074a12ebeb5dcdc8bcf33cf163ab498fc.tp-omft.testnet' : null);
     const stellarCustody = config.STELLAR_SETTLEMENT_CUSTODY_ADDRESS ?? config.PRIVATE_BALANCE_VIEW_ACCOUNT ?? null;
-
-    const activeShield = this.shieldClient;
-    const shieldTimeoutMs = (config.STELLAR_SHIELD_TIMEOUT_SECONDS ?? 60) * 1000;
 
     this.registry = new SettlementAdapterRegistry([
       new StellarPublicSettlementAdapter({
@@ -477,83 +448,6 @@ export class DepositsResolver {
         confidentialPoolContract: config.PRIVATE_BALANCE_TOKEN ?? null,
         routingUsdcAssetId: stellarRoutingUsdc,
         settlementCustodyAddress: stellarCustody,
-        shieldExecutor: activeShield
-          ? async (input) => {
-              const target = await this.resolveConfidentialStellarAccount(input.uid);
-              if (!target) {
-                return {
-                  ok: false,
-                  retryable: true,
-                  reason: 'Confidential Stellar account is not registered yet.',
-                  preservedSettlementTx: input.settlementTxHash,
-                  preservedDestination: input.destination.settlementRecipient ?? input.destination.network,
-                };
-              }
-              const active = await activeShield.isConfidentialAccountActive(target).catch(() => false);
-              if (!active) {
-                return {
-                  ok: false,
-                  retryable: true,
-                  reason: 'Confidential Stellar account is not active on the confidential contract.',
-                  preservedSettlementTx: input.settlementTxHash,
-                  preservedDestination: input.destination.settlementRecipient ?? input.destination.network,
-                };
-              }
-              try {
-                const sub = await activeShield.prepareDeposit(target, BigInt(input.settledAmount));
-                const deadline = Date.now() + shieldTimeoutMs;
-                let state: 'sent' | 'failed' | 'sending' = 'sending';
-                while (Date.now() <= deadline) {
-                  state = await activeShield.settleDeposit(sub.envelope).catch(() => 'sending' as const);
-                  if (state === 'sent' || state === 'failed') break;
-                  await new Promise((r) => setTimeout(r, 1_500));
-                }
-                if (state !== 'sent') {
-                  return {
-                    ok: false,
-                    retryable: true,
-                    reason: state === 'failed' ? 'Soroban shielding transaction failed.' : 'Soroban shielding confirmation timed out.',
-                    preservedSettlementTx: input.settlementTxHash,
-                    preservedDestination: target,
-                  };
-                }
-                return {
-                  ok: true,
-                  shieldingTxHash: sub.hash,
-                  confidentialRef: `stellar-shield:${input.depositId}:${sub.hash}`,
-                  shieldedAmount: input.settledAmount,
-                };
-              } catch (err) {
-                return {
-                  ok: false,
-                  retryable: true,
-                  reason: err instanceof Error ? err.message.slice(0, 180) : 'Soroban shielding failed.',
-                  preservedSettlementTx: input.settlementTxHash,
-                  preservedDestination: target,
-                };
-              }
-            }
-          : undefined,
-        confidentialVerifier: activeShield
-          ? async (input) => {
-              if (!input.shieldingTxHash || !input.confidentialRef) {
-                return { verified: false, retryable: false, reason: 'missing_shielding_reference' };
-              }
-              const txState = await activeShield.checkDepositHash(input.shieldingTxHash).catch(() => 'pending' as const);
-              if (txState === 'failed') {
-                return { verified: false, retryable: false, reason: 'soroban_shield_tx_failed' };
-              }
-              if (txState !== 'sent') {
-                return { verified: false, retryable: true, reason: 'soroban_shield_tx_pending' };
-              }
-              return {
-                verified: true,
-                confidentialRef: input.confidentialRef,
-                creditedAmount: input.expectedAmount,
-                poolContract: input.destination.poolContract ?? '',
-              };
-            }
-          : undefined,
       }),
       new NearPublicSettlementAdapter({
         network: config.NEAR_NETWORK,
