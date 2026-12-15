@@ -382,6 +382,7 @@ async function main(): Promise<void> {
             await db.query(SHIELD_SCHEMA);
             const shielding = new DepositShielding(db, live, accounts, chain, keystore, submitter, shieldCustody, {
               ...SHIELD_DEFAULTS, groupId: p.groupId, allowanceLedgers: PERSONAL_DEFAULTS.allowanceLedgers, now, windowSeconds, asset: shieldAsset, unlabeledAsset: unlabeled,
+              custodyBalance: (holder) => chain.assetBalance(cfg.underlyingAsset, holder),
             });
             launch('business', cfg.pollMs * 2, () => shielding.run());
           }

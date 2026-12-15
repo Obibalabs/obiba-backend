@@ -1,4 +1,4 @@
-import { Account, Address, BASE_FEE, Keypair, Operation, Transaction, TransactionBuilder, authorizeEntry, nativeToScVal, rpc, xdr } from '@stellar/stellar-sdk';
+import { Account, Address, BASE_FEE, Keypair, Operation, Transaction, TransactionBuilder, authorizeEntry, nativeToScVal, rpc, scValToNative, xdr } from '@stellar/stellar-sdk';
 
 export class ChainFailed extends Error {}
 
@@ -158,6 +158,10 @@ export class SorobanPersonalChain implements PersonalChain {
       new Address(this.signers.registrar.publicKey()).toScVal(),
       new Address(this.signers.owner.publicKey()).toScVal(),
     ], [this.signers.owner]);
+  }
+
+  async assetBalance(asset: string, holder: string): Promise<bigint> {
+    return BigInt(scValToNative(await this.view(asset, 'balance', [new Address(holder).toScVal()])) as bigint);
   }
 
   async confidentialAccount(account: string): Promise<ChainAccount | null> {

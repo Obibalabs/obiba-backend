@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
+import type { PoolClient } from 'pg';
 import { Keypair } from '@stellar/stellar-sdk';
 import type { CustodyOperation, KeyHandle } from '../src/custody/custody';
 import { IDENTITY, SHIELD_SUBJECT } from '../src/custody/testnet-keystore';
@@ -120,11 +121,73 @@ async function settledDeposit(uid: string, units: number, opts: { asset?: string
 
 const deposit = (id: string) => dbs.liveAdmin.query('select * from ops.deposits where id = $1', [id]).then((r) => r.rows[0]);
 
-function desk(chain: ShieldFakeChain, custody: FakeCustody, relayer: FakeRelayer, source: Keypair | null = vault) {
+function desk(chain: ShieldFakeChain, custody: FakeCustody, relayer: FakeRelayer, source: Keypair | null = vault, custodyBalance?: (holder: string) => Promise<bigint>) {
   return new DepositShielding(dbs.confidential, dbs.bridge, accounts, chain, custody as never, relayer as never, source, {
-    ...SHIELD_DEFAULTS, groupId: 1, allowanceLedgers: 100, asset: TIDEPOOL, unlabeledAsset: TIDEPOOL, now: () => clock, sleep: async () => undefined,
+    ...SHIELD_DEFAULTS, groupId: 1, allowanceLedgers: 100, asset: TIDEPOOL, unlabeledAsset: TIDEPOOL, now: () => clock, sleep: async () => undefined, custodyBalance,
   });
 }
+
+async function asUser<T>(uid: string, fn: (c: PoolClient) => Promise<T>): Promise<T> {
+  const c = await dbs.liveAdmin.connect();
+  try {
+    await c.query('begin');
+    await c.query("select set_config('obiba.uid', $1, true)", [uid]);
+    const out = await fn(c);
+    await c.query('commit');
+    return out;
+  } catch (error) {
+    await c.query('rollback').catch(() => undefined);
+    throw error;
+  } finally {
+    c.release();
+  }
+}
+
+async function publicAccount(uid: string, units: number): Promise<{ id: string; ref: string }> {
+  const ref = `pa-${uid}`;
+  const { rows } = await dbs.liveAdmin.query(
+    `insert into identity.personal_accounts(uid, account_type, slot, label, status, network, network_name, asset, asset_decimals, wallet_address, ledger_ref)
+     values ($1, 'PUBLIC', 1, 'Public Personal 1', 'ACTIVE', 'stellar-testnet', 'Stellar Testnet', 'USDC', 6, $2, $2) returning id`,
+    [uid, ref],
+  );
+  await dbs.liveAdmin.query(
+    `select ledger.post_journal_internal('REAL', $1, 'DEPOSIT', jsonb_build_array(
+       jsonb_build_object('account_id', ledger.ensure_account('REAL', 'CLEARING', 'stellar_settlement', 'USDC'), 'amount', (-$2::numeric)::text, 'currency', 'USDC'),
+       jsonb_build_object('account_id', ledger.ensure_account('REAL', 'WALLET', $3, 'USDC'), 'amount', $2::text, 'currency', 'USDC')), '{}'::jsonb)`,
+    [`test_dep:${randomUUID()}`, String(units), ref],
+  );
+  return { id: rows[0].id, ref };
+}
+
+async function privateAccount(uid: string): Promise<string> {
+  const { rows } = await dbs.liveAdmin.query(
+    `insert into identity.personal_accounts(uid, account_type, slot, label, status, network, network_name, asset, asset_decimals, wallet_address, ledger_ref)
+     values ($1, 'CONFIDENTIAL', 1, 'Savings', 'ACTIVE', 'stellar-testnet', 'Stellar Testnet', 'USDC', 7, $2, null) returning id`,
+    [uid, vault.publicKey()],
+  );
+  return rows[0].id;
+}
+
+async function requestMove(uid: string, source: string, destination: string, units: number): Promise<string> {
+  const id = randomUUID();
+  await asUser(uid, async (c) => {
+    await c.query(
+      `insert into ops.personal_account_transfers(id, uid, source_account_id, destination_account_id, asset, amount, source_decimals, destination_decimals, fee_amount,
+                                                  source_network, destination_network, direction, execution_method, status, disclosure_accepted)
+       values ($1, $2, $3, $4, 'USDC', $5, 6, 7, 0, 'stellar-testnet', 'stellar-testnet', 'PUBLIC_TO_CONFIDENTIAL', 'CUSTODY_SHIELD_BATCH', 'PENDING', false)`,
+      [id, uid, source, destination, units],
+    );
+    await c.query('select ledger.hold_personal_private_move($1, $2, $3)', [id, source, units]);
+  });
+  await dbs.liveAdmin.query('update ops.personal_account_transfers set created_at = to_timestamp($2) where id = $1', [id, clock - 10]);
+  return id;
+}
+
+const transfer = (id: string) => dbs.liveAdmin.query('select * from ops.personal_account_transfers where id = $1', [id]).then((r) => r.rows[0]);
+const wallet = (ref: string) =>
+  dbs.liveAdmin.query("select b.posted::text as posted, b.held::text as held from ledger.balances b where b.account_id = ledger.ensure_account('REAL', 'WALLET', $1, 'USDC')", [ref]).then((r) => r.rows[0]);
+const owedByCustody = async () => BigInt((await dbs.bridge.query("select bridge.custody_backing('USDC', 7) as owed")).rows[0].owed);
+const makeDue = (id: string) => dbs.liveAdmin.query('update ops.personal_account_transfers set shield_next_at = null where id = $1', [id]);
 
 function land(chain: ShieldFakeChain, custody: FakeCustody, shield: KeyHandle, state: 'sent' | 'failed' = 'sent') {
   for (const d of chain.deposits) {
@@ -158,6 +221,7 @@ afterAll(async () => {
 beforeEach(async () => {
   await dbs.confidential.query('TRUNCATE shield_credits, shield_batches, shield_fundings');
   await dbs.liveAdmin.query("update ops.deposits set status = 'CREDITED' where status = 'SHIELDING_PENDING'");
+  await dbs.liveAdmin.query("update ops.personal_account_transfers set status = 'CANCELLED' where execution_method = 'CUSTODY_SHIELD_BATCH' and status = 'PENDING'");
 });
 
 test('the omnibus shield account registers itself without anyone connecting it', async () => {
@@ -513,3 +577,112 @@ test('an omnibus that replaces one whose registration gave up gets attempts of i
   const handle = custody.handles.get(SHIELD_SUBJECT)!;
   expect(relayer.jobs.get(`shield-register-${handle.account}-0`)?.state).toBe('submitted');
 });
+
+test('moving Public to Private debits Public once, funds the omnibus from custody and credits only after the batch confirms', async () => {
+  const chain = new ShieldFakeChain();
+  const custody = new FakeCustody(chain);
+  const relayer = new FakeRelayer();
+  const shield = await shieldAccountReady(chain, custody);
+  const ama = await user(chain);
+  const kofi = await user(chain);
+  for (let i = 0; i < 3; i++) await user(chain);
+  const pub = await publicAccount(ama.uid, 5_000_000);
+  const id = await requestMove(ama.uid, pub.id, await privateAccount(ama.uid), 2_000_000);
+  const dep = await settledDeposit(kofi.uid, 14_423_477);
+  expect(await wallet(pub.ref)).toEqual({ posted: '5000000', held: '2000000' });
+
+  const owed = await owedByCustody();
+  const d = desk(chain, custody, relayer, vault, async () => owed);
+  const first = await d.run();
+  expect(first).toMatchObject({ queued: 1, moved: 1, covered: true, funded: 34_423_477n });
+  expect(chain.deposits).toEqual([{ from: vault.publicKey(), to: shield.account, units: 34_423_477n, hash: expect.any(String) }]);
+  expect(await wallet(pub.ref)).toEqual({ posted: '3000000', held: '0' });
+  expect((await transfer(id)).status).toBe('PROCESSING');
+  expect(await owedByCustody()).toBe(owed - 20_000_000n - 14_423_477n);
+
+  expect((await dbs.bridge.query('select bridge.claim_private_move($1) as s', [id])).rows[0].s).toBe('OK');
+  expect((await dbs.liveAdmin.query("select count(*)::int as n from ledger.journals where op_ref = 'pat_shield:' || $1", [id])).rows[0].n).toBe(1);
+  expect(await wallet(pub.ref)).toEqual({ posted: '3000000', held: '0' });
+  expect((await dbs.bridge.query('select bridge.fail_private_move($1, $2) as s', [id, 'late'])).rows[0].s).toBe('PROCESSING');
+
+  clock += 300;
+  await d.run();
+  expect(await count('SELECT count(*)::int AS n FROM shield_batches')).toBe(0);
+  land(chain, custody, shield);
+  expect((await d.run()).submitted).toBe(true);
+  const batch = (await dbs.confidential.query('SELECT id, lines, real_lines FROM shield_batches')).rows[0];
+  expect(batch.real_lines).toBe(2);
+  const lines = batch.lines as Array<{ account: string; units: string }>;
+  expect(lines).toHaveLength(8);
+  expect(lines.find((l) => l.account === ama.account)!.units).toBe('20000000');
+  expect((await transfer(id)).status).toBe('PROCESSING');
+
+  relayer.finish('shield-', 'confirmed');
+  expect((await d.run()).confirmed).toBe(2);
+  const tx = [...relayer.jobs.values()].find((j) => j.request.fn === 'confidential_transfer_batch')!.txHash;
+  const done = await transfer(id);
+  expect(done).toMatchObject({ status: 'COMPLETED', shielding_tx_hash: tx, shield_batch: batch.id, destination_amount: '20000000' });
+  expect((await deposit(dep)).status).toBe('CREDITED');
+  expect((await dbs.bridge.query('select bridge.complete_private_move($1, $2, $3) as s', [id, batch.id, tx])).rows[0].s).toBe('OK');
+  expect((await dbs.bridge.query('select bridge.complete_private_move($1, $2, $3) as s', [id, 'f'.repeat(24), tx])).rows[0].s).toBe('CONFLICT');
+  expect((await d.run()).confirmed).toBe(0);
+  expect(await d.reconcile(shield)).toMatchObject({ owed: 0n, unfunded: 0n, backed: true });
+}, 120_000);
+
+test('a move waits, with Public still held, while custody does not cover everything it owes', async () => {
+  const chain = new ShieldFakeChain();
+  const custody = new FakeCustody(chain);
+  await shieldAccountReady(chain, custody);
+  const ama = await user(chain);
+  const pub = await publicAccount(ama.uid, 1_000_000);
+  const priv = await privateAccount(ama.uid);
+  await expect(requestMove(ama.uid, pub.id, priv, 1_000_001)).rejects.toThrow('insufficient_funds');
+  const id = await requestMove(ama.uid, pub.id, priv, 1_000_000);
+
+  const blind = await desk(chain, custody, new FakeRelayer()).run();
+  expect(blind).toMatchObject({ moved: 0, covered: false });
+  expect((await transfer(id)).error_code).toBe('custody_unavailable');
+
+  await makeDue(id);
+  const owed = await owedByCustody();
+  const short = await desk(chain, custody, new FakeRelayer(), vault, async () => owed - 1n).run();
+  expect(short).toMatchObject({ moved: 0, covered: false, funded: 0n });
+  expect(await transfer(id)).toMatchObject({ status: 'PENDING', error_code: 'custody_short' });
+  expect(await wallet(pub.ref)).toEqual({ posted: '1000000', held: '1000000' });
+  expect(chain.deposits).toHaveLength(0);
+
+  await makeDue(id);
+  const unreadable = await desk(chain, custody, new FakeRelayer(), vault, async () => { throw new Error('rpc down'); }).run();
+  expect(unreadable).toMatchObject({ moved: 0, covered: false });
+
+  await makeDue(id);
+  const covered = await desk(chain, custody, new FakeRelayer(), vault, async () => owed).run();
+  expect(covered).toMatchObject({ moved: 1, covered: true, funded: 10_000_000n });
+  expect(await wallet(pub.ref)).toEqual({ posted: '0', held: '0' });
+}, 120_000);
+
+test('a move whose private account never becomes ready is refunded once, after a day', async () => {
+  const chain = new ShieldFakeChain();
+  const custody = new FakeCustody(chain);
+  await shieldAccountReady(chain, custody);
+  const newcomer = await user(chain, { registered: false });
+  const pub = await publicAccount(newcomer.uid, 3_000_000);
+  const id = await requestMove(newcomer.uid, pub.id, await privateAccount(newcomer.uid), 3_000_000);
+  const owed = await owedByCustody();
+  const d = desk(chain, custody, new FakeRelayer(), vault, async () => owed);
+
+  expect((await d.run()).moved).toBe(0);
+  expect(await transfer(id)).toMatchObject({ status: 'PENDING', error_code: 'account_not_ready' });
+  expect(await wallet(pub.ref)).toEqual({ posted: '3000000', held: '3000000' });
+
+  clock += 86_401;
+  await makeDue(id);
+  await d.run();
+  expect(await transfer(id)).toMatchObject({ status: 'FAILED', error_code: 'account_not_ready' });
+  expect(await wallet(pub.ref)).toEqual({ posted: '3000000', held: '0' });
+  expect((await dbs.bridge.query('select bridge.fail_private_move($1, $2) as s', [id, 'account_not_ready'])).rows[0].s).toBe('FAILED');
+  expect((await dbs.bridge.query('select bridge.claim_private_move($1) as s', [id])).rows[0].s).toBe('FAILED');
+  expect(await wallet(pub.ref)).toEqual({ posted: '3000000', held: '0' });
+  expect(chain.deposits).toHaveLength(0);
+  expect(await count("SELECT count(*)::int AS n FROM shield_credits WHERE kind = 'move'")).toBe(0);
+}, 120_000);

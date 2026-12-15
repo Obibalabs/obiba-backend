@@ -56,9 +56,8 @@ import { PRIVATE_BALANCES } from './infra/tokens';
 import { PrivateBalanceResolver, PrivateBalances } from './modules/private-balance.resolver';
 import { PayrollResolver } from './modules/payroll.resolver';
 import { PersonalAccountsResolver } from './modules/personal-accounts.resolver';
-import { BOUNDARY_TRANSFER_EXECUTORS, PersonalAccountsService } from './modules/personal-accounts.service';
+import { PersonalAccountsService } from './modules/personal-accounts.service';
 import { DEPOSIT_ROUTES, ReceiveResolver, buildDepositRoutes } from './modules/receive.resolver';
-import { createBoundaryTransferExecutors } from './modules/personal-boundary-executors';
 import { BusinessPrivacyResolver } from './modules/business-privacy.resolver';
 import { BusinessPrivacyService } from './modules/business-privacy.service';
 import { OffRampSimulationResolver } from './modules/offramp-simulation.resolver';
@@ -103,12 +102,6 @@ export class AppModule {
       { provide: APP_GUARD, useClass: RateLimitGuard },
       { provide: APP_GUARD, useClass: KillSwitchGuard },
       AccountResolver,
-      {
-        provide: BOUNDARY_TRANSFER_EXECUTORS,
-        useFactory: (pool: ReturnType<typeof createPool>, privateBalances: PrivateBalances) =>
-          createBoundaryTransferExecutors({ pool, config, privateBalances }),
-        inject: [PG_POOL, PRIVATE_BALANCES],
-      },
       { provide: DEPOSIT_ROUTES, useFactory: () => buildDepositRoutes(config) },
       ReceiveResolver,
       PersonalAccountsService,
