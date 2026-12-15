@@ -3,7 +3,7 @@ import { Keypair, StrKey, rpc as stellarRpc } from '@stellar/stellar-sdk';
 import { Pool } from 'pg';
 import { PayrollDesk } from './business/desk';
 import { PgLiveDirectory } from './business/identity';
-import { NO_PROVER, Payroll } from './business/payroll';
+import { NO_PROVER, Payroll, payrollFunding } from './business/payroll';
 import { PayrollSchedules } from './business/schedules';
 import { TEAM_DEFAULTS, Team } from './business/team';
 import { SorobanPersonalChain } from './personal/chain';
@@ -133,8 +133,8 @@ export function openPersonalService(o: PersonalServiceOptions): PersonalService 
   const directory = new PgLiveDirectory(bridge);
   const personal = new PersonalAccounts(db, directory, chain, relayer,
     { ...PERSONAL_DEFAULTS, token: o.token, passphrase: o.passphrase, groupId: o.groupId, now }, new PgRequestLedger(bridge), new PgPendingLedger(bridge));
-  const team = new Team(db, directory, { ...TEAM_DEFAULTS, now, appOrigin: o.appOrigin });
-  const payroll = new Payroll(team, relayer, NO_PROVER, { fire: async () => undefined }, { now, token: o.token, batchSize: 8, maxUnits: 10n ** 12n });
+  const team = new Team(db, directory, { ...TEAM_DEFAULTS, now, appOrigin: o.appOrigin, anyAccount: payrollFunding() === 'treasury' });
+  const payroll = new Payroll(team, relayer, NO_PROVER, { fire: async () => undefined }, { now, token: o.token, batchSize: 8, maxUnits: 10n ** 12n, funding: payrollFunding() });
   const desk = new PayrollDesk(team, payroll, new PayrollSchedules(team, now), relayer);
   let wallets: Promise<StellarWallets> | null = null;
   const openWallets = () => {

@@ -14,6 +14,7 @@ export interface TeamOptions {
   invitationsPerDay: number;
   maxMismatches: number;
   token?: () => string;
+  anyAccount?: boolean;
 }
 
 export const TEAM_DEFAULTS = { invitationSeconds: 7 * 86_400, invitationsPerDay: 5, maxMismatches: 5 };
@@ -378,7 +379,7 @@ export class Team {
       await c.query("UPDATE employee_invitations SET state = 'accepted', closed_at = to_timestamp($2) WHERE id = $1", [inv.id, now]);
       await this.audit(c, inv.business_id, caller.uid, 'employee.linked', inv.employee_id);
       const payout = await c.query('SELECT 1 FROM payout_accounts WHERE uid = $1', [caller.uid]);
-      const payoutReady = (payout.rowCount ?? 0) > 0;
+      const payoutReady = this.opts.anyAccount === true || (payout.rowCount ?? 0) > 0;
       await queueEmail(c, emailJob('EMPLOYEE_LINKED', { uid: caller.uid }, `confidential:linked:${inv.id}`, { businessName: inv.business_name, handle: profile.handle }), now);
       for (const uid of await this.recipients(c, inv.business_id, ['admin', 'payroll_maker'], [caller.uid])) {
         await queueEmail(c, emailJob('EMPLOYEE_ONBOARDED', { uid }, `confidential:linked:${inv.id}:${uid}`, { businessName: inv.business_name, employeeName: inv.name, handle: profile.handle }), now);

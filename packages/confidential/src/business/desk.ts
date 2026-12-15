@@ -112,11 +112,11 @@ export class PayrollDesk {
   }
 
   async recipientPreview(caller: VerifiedCaller, businessId: string, rows: RecipientInput[]) {
-    return new Recipients(this.team).preview(caller, businessId, rows);
+    return new Recipients(this.team, this.payroll.terms().choosePrivacy).preview(caller, businessId, rows);
   }
 
   async saveRecipients(caller: VerifiedCaller, businessId: string, rows: RecipientInput[], publicConfirmed: boolean) {
-    return new Recipients(this.team).save(caller, businessId, rows, publicConfirmed);
+    return new Recipients(this.team, this.payroll.terms().choosePrivacy).save(caller, businessId, rows, publicConfirmed);
   }
 
   async businessTreasury(caller: VerifiedCaller, businessId: string) {

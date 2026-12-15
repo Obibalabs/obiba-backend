@@ -93,7 +93,7 @@ function identityKey(uid: string | null, network: string | null, wallet: string 
 }
 
 export class Recipients {
-  constructor(private readonly team: Team) {}
+  constructor(private readonly team: Team, private readonly anyAccount = false) {}
 
   async preview(caller: VerifiedCaller, businessId: string, input: RecipientInput[]): Promise<RecipientPreview[]> {
     const business = await this.team.provision(caller, businessId);
@@ -184,7 +184,7 @@ export class Recipients {
             row.tag = profile.handle;
             row.name = profile.displayName;
             row.accountStatus = profile.active ? 'active' : 'inactive';
-            row.payoutReady = profile.active && (await c.query('SELECT 1 FROM payout_accounts WHERE uid = $1', [profile.uid])).rowCount === 1;
+            row.payoutReady = profile.active && (this.anyAccount || (await c.query('SELECT 1 FROM payout_accounts WHERE uid = $1', [profile.uid])).rowCount === 1);
             if (!profile.active) row.error = 'Obiba account is inactive';
           }
         }

@@ -17,7 +17,7 @@ import { SCHEMA } from '../schema';
 import { buildYoga } from '../business/api';
 import { EmailHandoff, HANDOFF_DEFAULTS } from '../business/handoff';
 import { FirebaseVerifier, PgLiveDirectory, type FirebaseAuthLike } from '../business/identity';
-import { NO_PROVER, Payroll, RelayBindings, type BatchProver } from '../business/payroll';
+import { NO_PROVER, Payroll, payrollFunding, RelayBindings, type BatchProver } from '../business/payroll';
 import { CustodyBatchProver } from '../custody/batch-prover';
 import { TestnetKeyStore, testnetCustodyConfig } from '../custody/testnet-keystore';
 import { TreasurySetup } from '../custody/treasury';
@@ -309,7 +309,7 @@ async function main(): Promise<void> {
       live = new Pool({ connectionString: b.liveDatabaseUrl, connectionTimeoutMillis: 5_000, statement_timeout: 10_000, max: 5 });
       live.on('error', () => undefined);
       const directory = new PgLiveDirectory(live);
-      const team = new Team(db, directory, { ...TEAM_DEFAULTS, now, appOrigin: b.appOrigin });
+      const team = new Team(db, directory, { ...TEAM_DEFAULTS, now, appOrigin: b.appOrigin, anyAccount: payrollFunding() === 'treasury' });
       const refusing: TxFactory = {
         build: () => { throw new Error('submit only'); },
         sign: () => { throw new Error('submit only'); },
@@ -390,7 +390,7 @@ async function main(): Promise<void> {
           }
         }
       }
-      const payroll = new Payroll(team, submitter, prover, cfg.alerts, { now, token: cfg.token, batchSize: 8, maxUnits: 10n ** 12n, funding: process.env.CONFIDENTIAL_PAYROLL_FUNDING === 'account' ? 'account' : 'treasury' });
+      const payroll = new Payroll(team, submitter, prover, cfg.alerts, { now, token: cfg.token, batchSize: 8, maxUnits: 10n ** 12n, funding: payrollFunding() });
       if (b.port !== null) {
         const port = b.port;
         const yoga = buildYoga({ verifier, team, payroll, relayer: submitter, operations: b.operations, allowArbitraryOperations: b.allowArbitrary, appOrigin: b.appOrigin, deviceReports: process.env.CONFIDENTIAL_DEVICE_REPORTS === '1' && process.env.NODE_ENV !== 'production' });

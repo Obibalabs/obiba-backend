@@ -87,6 +87,7 @@ const FIRST_STAGE: Record<PayrollRail, string> = { CONFIDENTIAL: 'shielding', PU
 const treasuryRef = (businessId: string) => `treasury:${businessId}`;
 const toTreasuryUnits = (units: string | bigint) => BigInt(units) / 10n;
 
+export const payrollFunding = (value = process.env.CONFIDENTIAL_PAYROLL_FUNDING): PayrollFunding => (value === 'account' ? 'account' : 'treasury');
 export const routeFor = (privacy: string): string | null => (privacy === 'confidential' || privacy === 'public' ? ROUTES[privacy] : null);
 
 export const PAYROLL_ASSET = 'USDC';

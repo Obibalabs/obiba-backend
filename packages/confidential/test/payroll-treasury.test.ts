@@ -3,7 +3,9 @@ import { Keypair, StrKey } from '@stellar/stellar-sdk';
 import { MemorySink } from '../src/alerts';
 import { PgLiveDirectory, type VerifiedCaller } from '../src/business/identity';
 import { NO_PROVER, Payroll, type RelaySubmitter } from '../src/business/payroll';
+import { PayrollDesk } from '../src/business/desk';
 import { Recipients } from '../src/business/recipients';
+import { PayrollSchedules } from '../src/business/schedules';
 import { Team, TEAM_DEFAULTS } from '../src/business/team';
 import { BusinessTreasuryService } from '../src/business/treasury';
 import { DepositShielding, SHIELD_DEFAULTS, SHIELD_SCHEMA } from '../src/personal/shielding';
@@ -175,6 +177,18 @@ describe('confidential payroll from the Business Treasury', () => {
     expect(await payoutOf(run.runId, 'ama')).toBeUndefined();
     await payroll.cancel(caller('checker'), business, run.runId);
     expect((await conf('SELECT state FROM payroll_runs WHERE id = $1', [run.runId]))[0].state).toBe('cancelled');
+  });
+
+  test('treats every linked Obiba member as payable and offers both choices', async () => {
+    const payrollDesk = new PayrollDesk(team, payroll, new PayrollSchedules(team, now), {} as never);
+    const members = await payrollDesk.members(caller('owner'), canonical);
+    expect(members.filter((m) => m.recipientKind === 'obiba_account').map((m) => m.payoutReady)).toEqual([true, true, true]);
+    expect(await payrollDesk.terms(caller('owner'), canonical)).toMatchObject({ choosePrivacy: true, treasuryReady: true, route: expect.any(String) });
+    expect([payroll.routeFor('public'), payroll.routeFor('confidential')]).toEqual(['treasury_public', 'shield_desk']);
+    const preview = await new Recipients(team, true).preview(caller('owner'), canonical, [{ name: 'Kofi', tag: 'kofi_pt' }]);
+    expect(preview[0]?.payoutReady).toBe(true);
+    const legacy = await new Recipients(team).preview(caller('owner'), canonical, [{ name: 'Kofi', tag: 'kofi_pt' }]);
+    expect(legacy[0]?.payoutReady).toBe(false);
   });
 
   test('never stores an Obiba employee as public inside a confidential run', async () => {
