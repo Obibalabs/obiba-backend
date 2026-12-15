@@ -629,6 +629,40 @@ test('moving Public to Private debits Public once, funds the omnibus from custod
   expect(await d.reconcile(shield)).toMatchObject({ owed: 0n, unfunded: 0n, backed: true });
 }, 120_000);
 
+test('a move completes in one pass without waiting for a batch window, and a fresh deposit is not sent early with it', async () => {
+  const chain = new ShieldFakeChain();
+  const custody = new FakeCustody(chain);
+  const relayer = new FakeRelayer();
+  const shield = await shieldAccountReady(chain, custody);
+  const ama = await user(chain);
+  const kofi = await user(chain);
+  for (let i = 0; i < 3; i++) await user(chain);
+  const pub = await publicAccount(ama.uid, 5_000_000);
+  const id = await requestMove(ama.uid, pub.id, await privateAccount(ama.uid), 1_000_000);
+  const dep = await settledDeposit(kofi.uid, 3_000_000);
+  const owed = await owedByCustody();
+  let polls = 0;
+  const d = new DepositShielding(dbs.confidential, dbs.bridge, accounts, chain, custody as never, relayer as never, vault, {
+    ...SHIELD_DEFAULTS, groupId: 1, allowanceLedgers: 100, asset: TIDEPOOL, unlabeledAsset: TIDEPOOL, now: () => clock, custodyBalance: async () => owed,
+    sleep: async () => {
+      polls += 1;
+      land(chain, custody, shield);
+      relayer.finish('shield-', 'confirmed');
+    },
+  });
+
+  const tick = await d.run();
+  expect(tick).toMatchObject({ queued: 1, moved: 1, submitted: true, confirmed: 1 });
+  expect(polls).toBeLessThanOrEqual(4);
+  const batch = (await dbs.confidential.query('SELECT lines, real_lines FROM shield_batches')).rows[0];
+  expect(batch.real_lines).toBe(1);
+  expect((batch.lines as Array<{ account: string; units: string }>).find((l) => l.account === ama.account)!.units).toBe('10000000');
+  expect((batch.lines as Array<{ account: string; units: string }>).find((l) => l.account === kofi.account && l.units !== '0')).toBeUndefined();
+  expect((await transfer(id)).status).toBe('COMPLETED');
+  expect((await deposit(dep)).status).toBe('SHIELDING_PENDING');
+  expect(await count("SELECT count(*)::int AS n FROM shield_credits WHERE kind = 'deposit' AND state = 'queued'")).toBe(1);
+}, 120_000);
+
 test('a move waits, with Public still held, while custody does not cover everything it owes', async () => {
   const chain = new ShieldFakeChain();
   const custody = new FakeCustody(chain);

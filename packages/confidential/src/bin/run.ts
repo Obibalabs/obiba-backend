@@ -206,7 +206,7 @@ function setup() {
     mirror, startLedger, firstDay, alerts, databaseUrl: required('DATABASE_URL'),
     feeFloor: BigInt(integer('CONFIDENTIAL_FEE_FLOOR', 10_000_000)),
     pollMs: integer('CONFIDENTIAL_POLL_MS', 1_000),
-    confirmPollSeconds: integer('CONFIDENTIAL_CONFIRM_POLL_SECONDS', 2),
+    confirmPollSeconds: integer('CONFIDENTIAL_CONFIRM_POLL_SECONDS', 1),
     archivePollMs: integer('CONFIDENTIAL_ARCHIVE_POLL_MS', 60_000),
     stallSeconds: integer('CONFIDENTIAL_STALL_SECONDS', 30),
     maxIndexerLag: integer('CONFIDENTIAL_MAX_INDEXER_LAG', 5),
@@ -381,7 +381,7 @@ async function main(): Promise<void> {
             if (!Number.isInteger(windowSeconds) || windowSeconds < 0 || windowSeconds > 3_600) throw new ConfigurationError('CONFIDENTIAL_SHIELD_WINDOW_SECONDS is invalid');
             await db.query(SHIELD_SCHEMA);
             const shielding = new DepositShielding(db, live, accounts, chain, keystore, submitter, shieldCustody, {
-              ...SHIELD_DEFAULTS, groupId: p.groupId, allowanceLedgers: PERSONAL_DEFAULTS.allowanceLedgers, now, windowSeconds, asset: shieldAsset, unlabeledAsset: unlabeled,
+              ...SHIELD_DEFAULTS, groupId: p.groupId, allowanceLedgers: PERSONAL_DEFAULTS.allowanceLedgers, now, windowSeconds, asset: shieldAsset, unlabeledAsset: unlabeled, record: () => treasuries.recordDeposits(),
               custodyBalance: (holder) => chain.assetBalance(cfg.underlyingAsset, holder),
             });
             launch('business', cfg.pollMs * 2, () => shielding.run());

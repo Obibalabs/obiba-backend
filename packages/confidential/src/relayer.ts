@@ -255,11 +255,14 @@ export class Relayer {
     let maxTime: number;
     let base = 0n;
     try {
-      const fetched = BigInt(await this.rpc.call((r) => r.sequence(this.opts.source)));
+      const [current, ledger, previous] = await Promise.all([
+        this.rpc.call((r) => r.sequence(this.opts.source)),
+        this.rpc.call((r) => r.latestLedger()),
+        this.db.query('SELECT max(max_time) AS m FROM relay_attempts WHERE operation_id = $1', [job.operationId]),
+      ]);
+      const fetched = BigInt(current);
       base = this.submittedSequence !== null && this.submittedSequence > fetched ? this.submittedSequence : fetched;
       const sequence = base.toString();
-      const ledger = await this.rpc.call((r) => r.latestLedger());
-      const previous = await this.db.query('SELECT max(max_time) AS m FROM relay_attempts WHERE operation_id = $1', [job.operationId]);
       maxTime = Math.max(Math.max(ledger.closeTime, this.opts.now()) + this.opts.txTimeoutSeconds, Number(previous.rows[0]?.m ?? 0) + 1);
       const built = this.factory.build(job.request, this.opts.source, sequence, maxTime);
       const sim = await this.rpc.call((r) => r.simulate(built.xdr));

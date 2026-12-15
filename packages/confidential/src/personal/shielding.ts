@@ -113,9 +113,12 @@ export interface ShieldOptions {
   mergeTimeoutMs: number;
   pollMs: number;
   moveExpirySeconds: number;
+  fundConfirmMs: number;
+  settleWaitMs: number;
   now: () => number;
   sleep?: (ms: number) => Promise<void>;
   custodyBalance?: (holder: string) => Promise<bigint>;
+  record?: () => Promise<unknown>;
 }
 
 export const SHIELD_DEFAULTS: Omit<ShieldOptions, 'groupId' | 'allowanceLedgers' | 'asset' | 'unlabeledAsset' | 'now'> = {
@@ -126,12 +129,15 @@ export const SHIELD_DEFAULTS: Omit<ShieldOptions, 'groupId' | 'allowanceLedgers'
   notReadyRetrySeconds: 60,
   submitGraceSeconds: 180,
   mergeTimeoutMs: 180_000,
-  pollMs: 2_000,
+  pollMs: 1_000,
   moveExpirySeconds: 86_400,
+  fundConfirmMs: 20_000,
+  settleWaitMs: 30_000,
 };
 
 interface Queued {
   deposit_id: string;
+  kind: string;
   account: string;
   units: string;
   queued_at: Date;
@@ -191,10 +197,16 @@ export class DepositShielding {
         if (!handle) return tick;
         tick.funded = await this.fund(handle);
         if (await this.inFlight()) return tick;
-        const books = await this.reconcile(handle);
+        let books = await this.reconcile(handle);
+        for (let tries = Math.ceil(this.opts.fundConfirmMs / this.opts.pollMs); this.opts.record && !books.backed && books.omnibus < books.owed && books.funded - books.paid === books.owed && tries > 0; tries--) {
+          await this.opts.record();
+          books = await this.reconcile(handle);
+          if (!books.backed) await this.pause();
+        }
         tick.backed = books.backed;
         if (!books.backed) return tick;
         tick.submitted = await this.flush(handle);
+        if (tick.submitted) tick.confirmed += await this.awaitBatch();
         return tick;
       } finally {
         await lock.query('SELECT pg_advisory_unlock($1)', [LOCK]);
@@ -446,8 +458,36 @@ export class DepositShielding {
     } finally {
       c.release();
     }
-    await this.chain.settleDeposit(prepared.envelope).catch(() => 'sending' as const);
-    return units;
+    for (let tries = Math.ceil(this.opts.fundConfirmMs / this.opts.pollMs); ; tries--) {
+      const state = await this.chain.settleDeposit(prepared.envelope).catch(() => 'sending' as const);
+      if (state === 'sent') {
+        await this.db.query("UPDATE shield_fundings SET state = 'sent', done_at = to_timestamp($2) WHERE hash = $1 AND state = 'sending'", [prepared.hash, this.opts.now()]);
+        return units;
+      }
+      if (state === 'failed') {
+        await this.releaseFunding(prepared.hash);
+        return 0n;
+      }
+      if (tries <= 0) return units;
+      await this.pause();
+    }
+  }
+
+  private pause(): Promise<void> {
+    const sleep = this.opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+    return sleep(this.opts.pollMs);
+  }
+
+  private async awaitBatch(): Promise<number> {
+    for (let tries = Math.ceil(this.opts.settleWaitMs / this.opts.pollMs); tries > 0; tries--) {
+      const { rows } = await this.db.query<{ operation_id: string }>("SELECT operation_id FROM shield_batches WHERE state = 'submitted' LIMIT 1");
+      const op = rows[0]?.operation_id;
+      if (!op) return 0;
+      const job = await this.relayer.job(op);
+      if (job?.state === 'confirmed' || job?.state === 'failed') return this.settle();
+      await this.pause();
+    }
+    return 0;
   }
 
   private async releaseFunding(hash: string): Promise<void> {
@@ -471,14 +511,16 @@ export class DepositShielding {
 
   async flush(handle: KeyHandle): Promise<boolean> {
     const { rows: queued } = await this.db.query<Queued>(
-      `SELECT c.deposit_id, c.account, c.units::text AS units, c.queued_at FROM shield_credits c JOIN shield_fundings f ON f.hash = c.funding
-        WHERE c.state = 'queued' AND f.state = 'sent' AND f.omnibus = $2 ORDER BY c.queued_at, c.deposit_id LIMIT $1`,
+      `SELECT c.deposit_id, c.kind, c.account, c.units::text AS units, c.queued_at FROM shield_credits c JOIN shield_fundings f ON f.hash = c.funding
+        WHERE c.state = 'queued' AND f.state = 'sent' AND f.omnibus = $2 ORDER BY c.kind = 'deposit', c.queued_at, c.deposit_id LIMIT $1`,
       [K, handle.account],
     );
     if (queued.length === 0) return false;
-    const oldest = queued[0]!;
-    const age = this.opts.now() - Math.floor(new Date(oldest.queued_at).getTime() / 1000);
-    if (queued.length < this.opts.minBatch && age < this.opts.windowSeconds + jitter(oldest.deposit_id, this.opts.jitterSeconds)) return false;
+    const ripe = (q: Queued) => this.opts.now() - Math.floor(new Date(q.queued_at).getTime() / 1000) >= this.opts.windowSeconds + jitter(q.deposit_id, this.opts.jitterSeconds);
+    const deposits = queued.filter((q) => q.kind === 'deposit');
+    const urgent = deposits.length < queued.length;
+    if (!urgent && queued.length < this.opts.minBatch && !ripe(deposits.reduce((a, b) => (a.queued_at <= b.queued_at ? a : b)))) return false;
+    if (urgent && deposits.length < this.opts.minBatch) queued.splice(0, queued.length, ...queued.filter((q) => q.kind !== 'deposit' || ripe(q)));
 
     const own = await this.chain.confidentialAccount(handle.account);
     const ownAuditor = own ? await this.chain.auditorKey(own.auditorId) : null;
@@ -569,13 +611,12 @@ export class DepositShielding {
     const request = await this.custody.authorize(handle.keyRef, { kind: 'merge', latestLedger: await this.chain.latestLedger() });
     const operationId = `shield-merge-${randomBytes(12).toString('hex')}`;
     await this.relayer.submit(operationId, request, { kind: 'business', id: SHIELD_SUBJECT, account: handle.account });
-    const sleep = this.opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
     const deadline = Date.now() + this.opts.mergeTimeoutMs;
     for (;;) {
       const job = await this.relayer.job(operationId);
       if (job?.state === 'confirmed') break;
       if (job?.state === 'failed' || Date.now() > deadline) return false;
-      await sleep(this.opts.pollMs);
+      await this.pause();
     }
     await this.custody.afterMerge(handle.keyRef);
     return true;
