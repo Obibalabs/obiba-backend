@@ -3,7 +3,8 @@ import { Args, Context, Field, ID, Int, ObjectType, Query, Resolver } from '@nes
 import type { Pool } from 'pg';
 import { withUserTx } from '@obiba/db';
 import { isHexId } from '@obiba/domain';
-import { APP_CONFIG, explorerTxUrl, type AppConfig } from '../config';
+import { networkForAssetKey } from '@obiba/intents';
+import { APP_CONFIG, chainTxUrl, explorerTxUrl, type AppConfig } from '../config';
 import { appError } from '../errors';
 import { ActivityItem, OpView, PendingItem } from '../graphql/types';
 import { QUOTE_SOURCE } from './quotes';
@@ -134,8 +135,8 @@ export class ActivityResolver {
   @Query(() => TransactionView, { nullable: true })
   async transaction(@Context('req') req: ObibaRequest, @Args('id') id: string): Promise<TransactionView | null> {
     const { uid } = identityOf(req);
-    const explorer = (hashes: Array<string | null | undefined>) =>
-      hashes.map((h) => explorerTxUrl(this.config, h ?? null)).filter((u): u is string => u !== null);
+    const explorer = (hashes: Array<string | null | undefined>, network?: string | null) =>
+      hashes.map((h) => chainTxUrl(this.config, network, h ?? null)).filter((u): u is string => u !== null);
     return withUserTx(this.pool, uid, async (c) => {
       if (isHexId(id)) {
         const r = await c.query<{ kind: string; status: string; receiver: string; amount: string; relay_tx_hashes: string[]; created_at: Date }>(
@@ -164,8 +165,8 @@ export class ActivityResolver {
         };
       }
       if (UUID.test(id)) {
-        const d = await c.query<{ origin_asset: string; status: string; min_amount_out: string; account_id: string; created_at: Date; tx_hashes: { origin?: string[]; near?: string[] } }>(
-          'select origin_asset, status, min_amount_out::text, account_id, created_at, tx_hashes from ops.deposits where id = $1',
+        const d = await c.query<{ origin_asset: string; status: string; min_amount_out: string; account_id: string; created_at: Date; tx_hashes: { origin?: string[]; near?: string[] }; source_network: string | null; destination_network: string | null }>(
+          'select origin_asset, status, min_amount_out::text, account_id, created_at, tx_hashes, source_network, destination_network from ops.deposits where id = $1',
           [id],
         );
         if (d.rows[0]) {
@@ -185,7 +186,7 @@ export class ActivityResolver {
             createdAt: new Date(x.created_at).toISOString(),
             quoteSource: QUOTE_SOURCE,
             references: [...(x.tx_hashes?.origin ?? []), ...near],
-            explorerUrls: explorer(near),
+            explorerUrls: [...explorer(x.tx_hashes?.origin ?? [], x.source_network ?? networkForAssetKey(x.origin_asset, this.config.NEAR_NETWORK !== 'mainnet')), ...explorer(near, x.destination_network)],
             notice: null,
           };
         }
@@ -209,7 +210,7 @@ export class ActivityResolver {
             createdAt: new Date(x.created_at).toISOString(),
             quoteSource: QUOTE_SOURCE,
             references: [x.tx_hashes?.near, ...(x.tx_hashes?.destination ?? [])].filter((h): h is string => typeof h === 'string'),
-            explorerUrls: explorer([x.tx_hashes?.near]),
+            explorerUrls: [...explorer([x.tx_hashes?.near]), ...explorer(x.tx_hashes?.destination ?? [], networkForAssetKey(x.destination, this.config.NEAR_NETWORK !== 'mainnet'))],
             notice: null,
           };
         }

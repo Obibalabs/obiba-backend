@@ -716,6 +716,11 @@ const MAINNET_CHAINS: Record<string, ChainMeta> = {
   near: { chain: 'near', network: 'near', networkName: 'NEAR', suffix: 'NEAR', confirmations: 1, withdrawable: true },
 };
 
+export function networkForAssetKey(key: string, isTestnet: boolean): string | null {
+  const metas = Object.values(isTestnet ? TESTNET_CHAINS : MAINNET_CHAINS).sort((a, b) => b.suffix.length - a.suffix.length);
+  return metas.find((m) => key.toUpperCase().endsWith(`_${m.suffix}`))?.network ?? null;
+}
+
 function tokenKey(symbol: string, suffix: string): string {
   const clean = symbol.toUpperCase().replace(/[^A-Z0-9]/g, '');
   const key = `${clean}_${suffix}`;

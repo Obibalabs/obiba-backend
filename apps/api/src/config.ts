@@ -166,6 +166,34 @@ export function explorerTxUrl(config: AppConfig, txHash: string | null): string 
   return base ? `${base.replace(/\/$/, '')}/txns/${txHash}` : null;
 }
 
+const CHAIN_TX_EXPLORERS: Record<string, string> = {
+  ethereum: 'https://etherscan.io/tx/',
+  'ethereum-sepolia': 'https://sepolia.etherscan.io/tx/',
+  base: 'https://basescan.org/tx/',
+  'base-sepolia': 'https://sepolia.basescan.org/tx/',
+  arbitrum: 'https://arbiscan.io/tx/',
+  'arbitrum-sepolia': 'https://sepolia.arbiscan.io/tx/',
+  bsc: 'https://bscscan.com/tx/',
+  'bsc-testnet': 'https://testnet.bscscan.com/tx/',
+  'aurora-testnet': 'https://explorer.testnet.aurora.dev/tx/',
+  stellar: 'https://stellar.expert/explorer/public/tx/',
+  'stellar-testnet': 'https://stellar.expert/explorer/testnet/tx/',
+  solana: 'https://explorer.solana.com/tx/',
+  tron: 'https://tronscan.org/#/transaction/',
+  'bitcoin-testnet': 'https://mempool.space/testnet/tx/',
+  'sui-testnet': 'https://suiscan.xyz/testnet/tx/',
+  'xrp-testnet': 'https://testnet.xrpl.org/transactions/',
+};
+
+export function chainTxUrl(config: AppConfig, network: string | null | undefined, txHash: string | null | undefined): string | null {
+  if (!txHash || !/^[0-9A-Za-z]{16,128}$/.test(txHash)) return null;
+  const n = (network ?? '').toLowerCase();
+  if (!n || n === 'near' || n === 'near-testnet' || n === 'near-mainnet') return explorerTxUrl(config, txHash);
+  if (n === 'solana-devnet') return `https://explorer.solana.com/tx/${txHash}?cluster=devnet`;
+  const base = CHAIN_TX_EXPLORERS[n];
+  return base ? `${base}${txHash}` : null;
+}
+
 export class ConfigError extends Error {}
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
