@@ -6,7 +6,7 @@ import { queueEmail } from './handoff';
 import type { LiveDirectory, VerifiedCaller } from './identity';
 import { defaultTreasuryAccount, type Team } from './team';
 
-export type TreasuryTransferKind = 'personal_to_business' | 'business_to_personal' | 'business_to_recipient' | 'commerce_to_business' | 'deposit_to_business';
+export type TreasuryTransferKind = 'personal_to_business' | 'business_to_personal' | 'business_to_recipient' | 'commerce_to_business' | 'deposit_to_business' | 'checkout_refund';
 export type TreasuryTransferDirection = 'in' | 'out';
 export type TreasuryTransferState = 'pending_approval' | 'processing' | 'completed' | 'rejected' | 'failed';
 
@@ -87,7 +87,7 @@ CREATE INDEX IF NOT EXISTS business_treasury_transfers_recent ON business_treasu
 CREATE INDEX IF NOT EXISTS business_treasury_transfers_state ON business_treasury_transfers (business_id, state);
 ALTER TABLE business_treasury_transfers DROP CONSTRAINT IF EXISTS business_treasury_transfers_kind_check;
 ALTER TABLE business_treasury_transfers ADD CONSTRAINT business_treasury_transfers_kind_check
-  CHECK (kind IN ('personal_to_business', 'business_to_personal', 'business_to_recipient', 'commerce_to_business', 'deposit_to_business'));
+  CHECK (kind IN ('personal_to_business', 'business_to_personal', 'business_to_recipient', 'commerce_to_business', 'deposit_to_business', 'checkout_refund'));
 ALTER TABLE business_treasury_transfers ADD COLUMN IF NOT EXISTS funding_id UUID UNIQUE;
 `;
 
@@ -822,6 +822,177 @@ export class CommerceTreasuryInbound {
       kind: 'commerce_to_business',
       sourceLabel: 'Payment Link sales',
     });
+  }
+}
+
+interface PendingRefund {
+  refund_id: string;
+  business_id: string;
+  business_name: string;
+  net_units: string;
+  created_by: string;
+}
+
+const REFUND_FAILURES: Record<string, string> = {
+  INSUFFICIENT_BACKING: 'treasury_low',
+  METHOD_UNSUPPORTED: 'method_unsupported',
+  NOT_FOUND: 'refund_missing',
+  CONFLICT: 'refund_conflict',
+  INVALID: 'refund_invalid',
+  FAILED: 'refund_failed',
+};
+
+export class CommerceProceeds {
+  constructor(
+    private readonly db: Pool,
+    private readonly live: Pool,
+    private readonly now: () => number,
+  ) {}
+
+  async release(limit = 50): Promise<number> {
+    const { rows } = await this.live.query<{ n: number }>('select bridge.release_due_commerce_proceeds($1) as n', [limit]);
+    return Number(rows[0]?.n ?? 0);
+  }
+
+  async refunds(limit = 20): Promise<number> {
+    let done = await this.settle(limit);
+    const { rows } = await this.live.query<PendingRefund>('select * from bridge.pending_treasury_refunds($1)', [limit]);
+    for (const row of rows) {
+      if (!/^[0-9a-f]{24}$/.test(row.business_id) || !/^\d{1,39}$/.test(row.net_units)) {
+        await this.fail(row.refund_id, 'refund_invalid');
+        continue;
+      }
+      if (BigInt(row.net_units) === 0n) {
+        if ((await this.complete(row.refund_id, randomUUID())) === 'OK') done++;
+        continue;
+      }
+      const held = await this.hold(row);
+      if (!held) {
+        await this.fail(row.refund_id, 'treasury_low');
+        continue;
+      }
+      if (held.state === 'failed') {
+        await this.fail(row.refund_id, 'treasury_low');
+        continue;
+      }
+      const status = await this.complete(row.refund_id, held.id);
+      if (status === 'OK') {
+        await this.close(held.id, null);
+        done++;
+      } else if (REFUND_FAILURES[status]) {
+        await this.close(held.id, 'Refund could not be paid');
+        await this.fail(row.refund_id, REFUND_FAILURES[status]!);
+      }
+    }
+    return done;
+  }
+
+  async settle(limit = 20, minAgeSeconds = 60): Promise<number> {
+    const { rows } = await this.db.query(
+      `SELECT id, client_id FROM business_treasury_transfers
+        WHERE kind = 'checkout_refund' AND state = 'processing' AND created_at <= to_timestamp($2)
+        ORDER BY created_at LIMIT $1`,
+      [Math.min(Math.max(limit, 1), 100), this.now() - Math.max(minAgeSeconds, 0)],
+    );
+    let done = 0;
+    for (const row of rows) {
+      const refundId = String(row.client_id).replace(/^refund:/, '');
+      const status = await this.complete(refundId, String(row.id));
+      if (status === 'OK') {
+        await this.close(String(row.id), null);
+        done++;
+      } else if (REFUND_FAILURES[status]) {
+        await this.close(String(row.id), 'Refund could not be paid');
+        await this.fail(refundId, REFUND_FAILURES[status]!);
+      }
+    }
+    return done;
+  }
+
+  private async complete(refundId: string, transferId: string): Promise<string> {
+    const { rows } = await this.live.query<{ s: string }>('select bridge.complete_treasury_refund($1, $2) as s', [refundId, transferId]);
+    return rows[0]?.s ?? 'NOT_FOUND';
+  }
+
+  private async fail(refundId: string, reason: string): Promise<void> {
+    await this.live.query('select bridge.fail_treasury_refund($1, $2)', [refundId, reason]);
+  }
+
+  private async hold(row: PendingRefund): Promise<{ id: string; state: string } | null> {
+    const c = await this.db.connect();
+    try {
+      await c.query('BEGIN');
+      const { rows: biz } = await c.query('SELECT id, name FROM businesses WHERE canonical_id = $1', [row.business_id]);
+      if (!biz[0]) {
+        await c.query('ROLLBACK');
+        return null;
+      }
+      const businessId = biz[0].id as string;
+      const clientId = `refund:${row.refund_id}`;
+      const existing = await c.query('SELECT id, state FROM business_treasury_transfers WHERE business_id = $1 AND client_id = $2', [businessId, clientId]);
+      if (existing.rows[0]) {
+        await c.query('COMMIT');
+        return { id: String(existing.rows[0].id), state: String(existing.rows[0].state) };
+      }
+      const { rows: acct } = await c.query('SELECT available_units::text AS available FROM business_treasury_accounts WHERE business_id = $1 FOR UPDATE', [businessId]);
+      if (!acct[0] || BigInt(acct[0].available) < BigInt(row.net_units)) {
+        await c.query('ROLLBACK');
+        return null;
+      }
+      const id = randomUUID();
+      const now = this.now();
+      const destinationLabel = 'Customer refund';
+      const hash = transferInstructionHash({ businessId, kind: 'checkout_refund', asset: TREASURY_ASSET, units: row.net_units, recipientUid: null, destinationLabel });
+      await c.query(
+        `INSERT INTO business_treasury_transfers (
+          id, business_id, client_id, kind, direction, asset, units, state, instruction_hash,
+          source_label, destination_label, recipient_uid, recipient_handle, recipient_name, note,
+          created_by, created_at
+        ) VALUES ($1,$2,$3,'checkout_refund','out',$4,$5,'processing',$6,$7,$8,NULL,NULL,NULL,NULL,$9,to_timestamp($10))`,
+        [id, businessId, clientId, TREASURY_ASSET, row.net_units, hash, `${String(biz[0].name).slice(0, 80)} Treasury`, destinationLabel, row.created_by, now],
+      );
+      await c.query(
+        'UPDATE business_treasury_accounts SET available_units = available_units - $2, reserved_units = reserved_units + $2, updated_at = to_timestamp($3) WHERE business_id = $1',
+        [businessId, row.net_units, now],
+      );
+      await c.query('COMMIT');
+      return { id, state: 'processing' };
+    } catch (error) {
+      await c.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      c.release();
+    }
+  }
+
+  private async close(transferId: string, failure: string | null): Promise<void> {
+    const c = await this.db.connect();
+    try {
+      await c.query('BEGIN');
+      const { rows } = await c.query('SELECT business_id, units::text AS units, state FROM business_treasury_transfers WHERE id = $1 FOR UPDATE', [transferId]);
+      const row = rows[0];
+      if (!row || row.state !== 'processing') {
+        await c.query('COMMIT');
+        return;
+      }
+      const now = this.now();
+      if (failure) {
+        await c.query(
+          'UPDATE business_treasury_accounts SET reserved_units = reserved_units - $2, available_units = available_units + $2, updated_at = to_timestamp($3) WHERE business_id = $1',
+          [row.business_id, row.units, now],
+        );
+        await c.query("UPDATE business_treasury_transfers SET state = 'failed', failure_reason = $2 WHERE id = $1", [transferId, failure]);
+      } else {
+        await c.query('UPDATE business_treasury_accounts SET reserved_units = reserved_units - $2, updated_at = to_timestamp($3) WHERE business_id = $1', [row.business_id, row.units, now]);
+        await c.query("UPDATE business_treasury_transfers SET state = 'completed', completed_at = to_timestamp($2) WHERE id = $1", [transferId, now]);
+      }
+      await c.query('COMMIT');
+    } catch (error) {
+      await c.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      c.release();
+    }
   }
 }
 

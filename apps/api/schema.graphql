@@ -273,8 +273,12 @@ type CheckoutWalletPayment {
 
 type CommerceBalance {
   available: String!
+  held: String!
   inTransit: String!
+  nextReleaseAt: String
   payouts: [CommercePayoutView!]!
+  refunding: String!
+  released: String!
   transferred: String!
 }
 
@@ -284,6 +288,7 @@ type CommercePayoutResult {
 }
 
 type CommercePayoutView {
+  automatic: Boolean!
   completedAt: String
   createdAt: String!
   failure: String

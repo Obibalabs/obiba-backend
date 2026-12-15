@@ -459,6 +459,7 @@ export class CommercePayoutView {
   @Field(() => String, { nullable: true }) failure!: string | null;
   @Field() createdAt!: string;
   @Field(() => String, { nullable: true }) completedAt!: string | null;
+  @Field() automatic!: boolean;
 }
 
 @ObjectType()
@@ -466,6 +467,10 @@ export class CommerceBalance {
   @Field() available!: string;
   @Field() inTransit!: string;
   @Field() transferred!: string;
+  @Field() held!: string;
+  @Field(() => String, { nullable: true }) nextReleaseAt!: string | null;
+  @Field() released!: string;
+  @Field() refunding!: string;
   @Field(() => [CommercePayoutView]) payouts!: CommercePayoutView[];
 }
 

@@ -568,11 +568,16 @@ export class CommerceResolver {
     if (!BUSINESS_ID.test(businessId)) throw appError('BAD_INPUT', 'businessId');
     return withUserTx(this.pool, uid, async (c) => {
       try {
-        const r = (await c.query<{ available: string; in_transit: string; transferred: string; payouts: Json[] }>('select available, in_transit, transferred, payouts from ops.commerce_balance($1)', [businessId])).rows[0]!;
+        type Row = { available: string; in_transit: string; transferred: string; payouts: Json[]; held: string; next_release_at: Date | null; released: string; refunding: string };
+        const r = (await c.query<Row>('select available, in_transit, transferred, payouts, held, next_release_at, released, refunding from ops.commerce_balance($1)', [businessId])).rows[0]!;
         return {
           available: r.available,
           inTransit: r.in_transit,
           transferred: r.transferred,
+          held: r.held,
+          nextReleaseAt: r.next_release_at ? new Date(r.next_release_at).toISOString() : null,
+          released: r.released,
+          refunding: r.refunding,
           payouts: (r.payouts as Array<Record<string, string | null>>).map((x) => ({
             payoutId: x.payoutId!,
             units: x.units!,
@@ -580,6 +585,7 @@ export class CommerceResolver {
             failure: x.failure ?? null,
             createdAt: new Date(x.createdAt!).toISOString(),
             completedAt: x.completedAt ? new Date(x.completedAt).toISOString() : null,
+            automatic: (x as Record<string, unknown>).automatic === true,
           })),
         };
       } catch (err) {
@@ -679,7 +685,8 @@ export class CommerceResolver {
     const value = pesewas(amount, 'amount');
     return withUserTx(this.pool, uid, async (c) => {
       const status = (await c.query<{ s: string }>('select ops.refund_checkout_payment($1, $2, $3, $4, $5) as s', [hex24(), paymentId, cedis(value), reason, REFUND_SECONDS])).rows[0]!.s;
-      await this.audit.record({ actor: uid, action: 'checkout.refund', target: paymentId, outcome: status === 'OK' ? 'ALLOWED' : 'DENIED', requestId: req.requestId, details: { status, amount: cedis(value) } }, c);
+      await this.audit.record({ actor: uid, action: 'checkout.refund', target: paymentId, outcome: status === 'OK' || status === 'PENDING' ? 'ALLOWED' : 'DENIED', requestId: req.requestId, details: { status, amount: cedis(value) } }, c);
+      if (status === 'PENDING') return { status: 'REFUND_PENDING', payment: await this.paymentById(c, paymentId) };
       if (status !== 'OK') return { status, payment: null };
       return { status: 'REFUNDED', payment: await this.paymentById(c, paymentId) };
     });

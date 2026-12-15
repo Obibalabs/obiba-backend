@@ -31,7 +31,7 @@ import { submitServer } from '../submit';
 import { SorobanPersonalChain } from '../personal/chain';
 import { HorizonFeed, StellarWallets, WALLET_DEFAULTS } from '../personal/wallet';
 import { SorobanWalletChain, resolveWalletAsset } from '../personal/wallet-chain';
-import { BusinessTreasuryService, CommerceTreasuryInbound, DepositTreasuryInbound } from '../business/treasury';
+import { BusinessTreasuryService, CommerceProceeds, CommerceTreasuryInbound, DepositTreasuryInbound } from '../business/treasury';
 import { PgPendingLedger } from '../personal/pending';
 import { PERSONAL_SCHEMA } from '../personal/schema';
 import { PERSONAL_DEFAULTS, PersonalAccounts, importAuditorKeys } from '../personal/service';
@@ -372,8 +372,13 @@ async function main(): Promise<void> {
       launch('business', cfg.pollMs * 5, () => handoff.drain());
       launch('business', cfg.pollMs * 5, () => bindings.sweep());
       const inbound = new CommerceTreasuryInbound(db, live, now);
+      const proceeds = new CommerceProceeds(db, live, now);
       const fundings = new BusinessTreasuryService(team);
-      launch('business', cfg.pollMs * 5, () => inbound.run());
+      launch('business', cfg.pollMs * 5, async () => {
+        await proceeds.release();
+        await inbound.run();
+        await proceeds.refunds();
+      });
       const deposits = new DepositTreasuryInbound(db, live, now);
       launch('business', cfg.pollMs * 5, () => deposits.run());
       launch('business', cfg.pollMs * 5, () => fundings.settlePendingFundings());
