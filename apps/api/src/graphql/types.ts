@@ -702,6 +702,8 @@ export class PayrollTerms {
   @Field() timezone!: string;
   @Field() today!: string;
   @Field() choosePrivacy!: boolean;
+  @Field(() => Int) approvalsRequired!: number;
+  @Field() selfApprove!: boolean;
 }
 
 @ObjectType()
@@ -760,6 +762,8 @@ export class PayrollSchedule {
   @Field(() => Int) approveDays!: number;
   @Field(() => String, { nullable: true }) endsOn!: string | null;
   @Field(() => Int, { nullable: true }) maxPayments!: number | null;
+  @Field(() => Int, { nullable: true }) intervalCount!: number | null;
+  @Field(() => String, { nullable: true }) intervalUnit!: string | null;
   @Field() timezone!: string;
   @Field() state!: string;
   @Field(() => Int) version!: number;
@@ -785,6 +789,8 @@ export class PayrollScheduleInput {
   @Field(() => Int) approveDays!: number;
   @Field(() => String, { nullable: true }) endsOn?: string | null;
   @Field(() => Int, { nullable: true }) maxPayments?: number | null;
+  @Field(() => Int, { nullable: true }) intervalCount?: number | null;
+  @Field(() => String, { nullable: true }) intervalUnit?: string | null;
 }
 
 @ObjectType()

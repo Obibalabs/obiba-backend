@@ -172,7 +172,9 @@ describe('confidential payroll from the Business Treasury', () => {
       [employees.kofi, 'confidential', 'shield_desk', 'preparing'],
       [employees.wally, 'public', 'stellar_withdrawal', 'preparing'],
     ]));
+    await payroll.setApprovals(caller('owner'), business, 2);
     await expect(payroll.decide(caller('owner'), business, run.runId, 'APPROVED', run.instructionHash, true)).rejects.toThrow('Someone else must approve');
+    await payroll.setApprovals(caller('owner'), business, 1);
     await expect(payroll.decide(caller('checker'), business, run.runId, 'APPROVED', run.instructionHash, false)).rejects.toThrow('Confirm the public payroll payouts');
     expect(await payoutOf(run.runId, 'ama')).toBeUndefined();
     await payroll.cancel(caller('checker'), business, run.runId);

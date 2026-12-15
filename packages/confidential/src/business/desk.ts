@@ -200,7 +200,9 @@ export class PayrollDesk {
     const terms = this.payroll.terms();
     const ready = terms.choosePrivacy ? 'EXISTS (SELECT 1 FROM business_treasury_accounts t WHERE t.business_id = b.id)' : 'b.treasury_account IS NOT NULL';
     const { rows } = await this.db.query(`SELECT b.privacy_mode, b.timezone, ${ready} AS treasury_ready FROM businesses b WHERE b.id = $1`, [business.id]);
+    const policy = await this.payroll.approvalPolicy(this.db, business.id, caller.uid);
     return {
+      approvalsRequired: policy.approvalsRequired, selfApprove: policy.selfApprove,
       privacy: rows[0].privacy_mode, route: this.payroll.routeFor(rows[0].privacy_mode), asset: terms.asset, decimals: terms.decimals, maxUnits: terms.maxUnits.toString(),
       treasuryReady: rows[0].treasury_ready, timezone: rows[0].timezone, today: this.payroll.today(rows[0].timezone), choosePrivacy: terms.choosePrivacy,
     };
@@ -307,7 +309,12 @@ export class PayrollDesk {
   }
 
   async saveSchedule(caller: VerifiedCaller, businessId: string, input: ScheduleInput, version: number | null): Promise<ScheduleView> {
-    return this.schedules.save(caller, await this.inside(businessId, caller), { ...input, endsOn: input.endsOn ?? null, maxPayments: input.maxPayments ?? null }, version);
+    return this.schedules.save(caller, await this.inside(businessId, caller), { ...input, endsOn: input.endsOn ?? null, maxPayments: input.maxPayments ?? null, intervalCount: input.intervalCount ?? null, intervalUnit: input.intervalUnit ?? null }, version);
+  }
+
+  async setPayrollApprovals(caller: VerifiedCaller, businessId: string, approvals: number) {
+    await this.payroll.setApprovals(caller, await this.inside(businessId, caller), approvals);
+    return this.terms(caller, businessId);
   }
 
   async setScheduleState(caller: VerifiedCaller, businessId: string, state: 'ACTIVE' | 'PAUSED', version: number): Promise<ScheduleView> {

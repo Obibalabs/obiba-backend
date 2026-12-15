@@ -113,8 +113,31 @@ afterAll(async () => {
 });
 
 describe('payroll preparation and approval', () => {
-  test('only the maker role sets pay and prepares; the checker is asked to approve', async () => {
+  test('one authorised person can prepare and approve by default, without asking anyone else', async () => {
     const p = payroll(NO_PROVER);
+    const before = (await outbox('PAYROLL_APPROVAL_REQUIRED')).length;
+    expect(await p.approvalPolicy(dbs.confidential, business, MAKER)).toEqual({ approvalsRequired: 1, selfApprove: true });
+    const prepared = await p.prepare(caller(MAKER), business, '2026-04');
+    expect((await outbox('PAYROLL_APPROVAL_REQUIRED')).length).toBe(before);
+    await p.decide(caller(MAKER), business, prepared.runId, 'APPROVED', prepared.instructionHash);
+    expect((await dbs.confidential.query('select state, decided_by from payroll_runs where id = $1', [prepared.runId])).rows[0]).toEqual({ state: 'approved', decided_by: MAKER });
+  });
+
+  test('a second approval applies only when it is switched on and another approver exists', async () => {
+    const p = payroll(NO_PROVER);
+    await expect(p.setApprovals(caller(MAKER), business, 2)).rejects.toThrow('You do not have permission to do this');
+    await expect(p.setApprovals(caller(ADMIN), business, 3)).rejects.toThrow('Choose one or two approvals');
+    await p.setApprovals(caller(ADMIN), business, 2);
+    expect(await p.approvalPolicy(dbs.confidential, business, MAKER)).toEqual({ approvalsRequired: 2, selfApprove: false });
+    await p.setApprovals(caller(ADMIN), business, 1);
+    expect(await p.approvalPolicy(dbs.confidential, business, MAKER)).toEqual({ approvalsRequired: 1, selfApprove: true });
+    const audit = (await dbs.confidential.query("select action from business_audit where business_id = $1 and action like 'payroll.approvals.%' order by id", [business])).rows.map((r) => r.action);
+    expect(audit).toEqual(['payroll.approvals.two', 'payroll.approvals.one']);
+  });
+
+  test('only the maker role sets pay and prepares; with two approvals on, the checker is asked to approve', async () => {
+    const p = payroll(NO_PROVER);
+    await p.setApprovals(caller(ADMIN), business, 2);
     await expect(p.setCompensation(caller(VIEWER), business, employees[AMA]!, '1')).rejects.toThrow('You do not have permission to do this');
     await expect(p.prepare(caller(CHECKER), business, '2026-12')).rejects.toThrow('You do not have permission to do this');
     const prepared = await p.prepare(caller(MAKER), business, '2026-12');
@@ -132,9 +155,10 @@ describe('payroll preparation and approval', () => {
     await dbs.confidential.query('update payroll_items set units = 2500000000 where run_id = $1', [prepared.runId]);
 
     await p.decide(caller(CHECKER), business, prepared.runId, 'REJECTED', prepared.instructionHash);
-    const decided = await outbox('PAYROLL_DECIDED');
+    const decided = (await outbox('PAYROLL_DECIDED')).filter((m) => m.data.runId === prepared.runId);
     expect(decided.map((m) => [m.uid, m.data.decision]).sort()).toEqual([[ADMIN, 'REJECTED'], [MAKER, 'REJECTED']]);
     expect((await dbs.confidential.query('select count(*)::int as n from payroll_entitlements where run_id = $1', [prepared.runId])).rows[0].n).toBe(0);
+    await p.setApprovals(caller(ADMIN), business, 1);
   });
 });
 

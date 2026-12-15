@@ -33,14 +33,14 @@ export const TYPE_DEFS = `
   type PayrollDraft { id: ID! version: Int! payDate: String! lines: [PayrollDraftLine!]! }
   input RecipientInput { name: String! tag: String wallet: String network: String asset: String email: String payrollId: String department: String }
   type RecipientPreview { row: Int! name: String! tag: String wallet: String network: String asset: String email: String payrollId: String department: String recipientKind: String! privacy: String! payoutReady: Boolean! accountStatus: String! duplicate: Boolean! error: String }
-  type PayrollTerms { privacy: String! route: String asset: String! decimals: Int! maxUnits: String! treasuryReady: Boolean! timezone: String! today: String! }
+  type PayrollTerms { privacy: String! route: String asset: String! decimals: Int! maxUnits: String! treasuryReady: Boolean! timezone: String! today: String! approvalsRequired: Int! selfApprove: Boolean! }
   type InvitationIssued { employeeId: ID! invitationId: ID! expiresAt: Float! }
   type AcceptResult { status: String! businessId: ID businessName: String payoutReady: Boolean reason: String }
   type PreparedPayroll { runId: ID! instructionHash: String! privacy: String! payees: Int! notReady: [ID!]! alreadyPaid: [ID!]! payDate: String scheduled: Boolean! }
   type UpcomingPayroll { payDate: String! prepareOn: String! approveBy: String! adjusted: Boolean! runId: ID runState: String }
-  type PayrollSchedule { frequency: String! firstPayDate: String! monthLast: Boolean! prepareDays: Int! approveDays: Int! endsOn: String maxPayments: Int timezone: String! state: String! version: Int! updatedBy: ID! updatedAt: Float! today: String! upcoming: [UpcomingPayroll!]! }
+  type PayrollSchedule { frequency: String! firstPayDate: String! monthLast: Boolean! prepareDays: Int! approveDays: Int! endsOn: String maxPayments: Int intervalCount: Int intervalUnit: String timezone: String! state: String! version: Int! updatedBy: ID! updatedAt: Float! today: String! upcoming: [UpcomingPayroll!]! }
   input PayrollLineInput { employeeId: ID! units: String! expectedAccount: String }
-  input PayrollScheduleInput { frequency: String! firstPayDate: String! monthLast: Boolean! prepareDays: Int! approveDays: Int! endsOn: String maxPayments: Int }
+  input PayrollScheduleInput { frequency: String! firstPayDate: String! monthLast: Boolean! prepareDays: Int! approveDays: Int! endsOn: String maxPayments: Int intervalCount: Int intervalUnit: String }
   enum ScheduleState { ACTIVE PAUSED }
   type PayrollItem { account: String! recipientKind: String! network: String! handle: String employeeId: ID! name: String! units: String! asset: String! state: String! privacy: String! route: String! txHash: String }
   type PayrollRun { id: ID! period: String! state: String! privacy: String! instructionHash: String! payees: Int! preparedBy: ID! preparedAt: Float! decidedBy: ID decidedAt: Float finishedAt: Float blockedReason: String payDate: String scheduled: Boolean! total: String items: [PayrollItem!] }
@@ -85,6 +85,7 @@ export const TYPE_DEFS = `
     preparePayroll(businessId: ID!, period: String!, lines: [PayrollLineInput!], externalApproved: Boolean! = false, draft: PayrollDraftRevision): PreparedPayroll!
     savePayrollSchedule(businessId: ID!, input: PayrollScheduleInput!, version: Int): PayrollSchedule!
     setPayrollScheduleState(businessId: ID!, state: ScheduleState!, version: Int!): PayrollSchedule!
+    setPayrollApprovals(businessId: ID!, approvals: Int!): PayrollTerms!
     removePayrollSchedule(businessId: ID!, version: Int!): Boolean!
     decidePayroll(businessId: ID!, runId: ID!, decision: Decision!, instructionHash: String!, externalApproved: Boolean! = false): Boolean!
     relay(operationId: String!, contract: String!, fn: String!, args: [String!]!, auth: [String!]!): RelayAccepted!
@@ -171,6 +172,7 @@ export function buildYoga(deps: ApiDeps) {
       setCompensation: guard(async (a: { businessId: string; employeeId: string; units: string }, { caller }) => desk.setCompensation(caller, a.businessId, a.employeeId, a.units)),
       preparePayroll: guard(async (a: { businessId: string; period: string; lines?: PayrollLine[] | null; externalApproved?: boolean; draft?: { id: string; version: number } }, { caller }) => desk.prepare(caller, a.businessId, a.period, a.lines ?? null, a.externalApproved, a.draft)),
       savePayrollSchedule: guard(async (a: { businessId: string; input: ScheduleInput; version?: number | null }, { caller }) => desk.saveSchedule(caller, a.businessId, a.input, a.version ?? null)),
+      setPayrollApprovals: guard(async (a: { businessId: string; approvals: number }, { caller }) => desk.setPayrollApprovals(caller, a.businessId, a.approvals)),
       setPayrollScheduleState: guard(async (a: { businessId: string; state: 'ACTIVE' | 'PAUSED'; version: number }, { caller }) => desk.setScheduleState(caller, a.businessId, a.state, a.version)),
       removePayrollSchedule: guard(async (a: { businessId: string; version: number }, { caller }) => desk.removeSchedule(caller, a.businessId, a.version)),
       decidePayroll: guard(async (a: { businessId: string; runId: string; decision: 'APPROVED' | 'REJECTED'; instructionHash: string }, { caller }) =>

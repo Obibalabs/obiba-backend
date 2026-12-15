@@ -1,6 +1,6 @@
 import { addDays, checkRule, isOccurrence, occurrence, todayIn, upcoming, weekday, type ScheduleRule } from '../src/business/schedule';
 
-const base: ScheduleRule = { frequency: 'weekly', firstPayDate: '2026-12-11', monthLast: false, prepareDays: 3, approveDays: 1, endsOn: null, maxPayments: null };
+const base: ScheduleRule = { frequency: 'weekly', firstPayDate: '2026-12-11', monthLast: false, prepareDays: 3, approveDays: 1, endsOn: null, maxPayments: null, intervalCount: null, intervalUnit: null };
 const dates = (r: ScheduleRule, from: string, n: number) => upcoming(r, from, n).map((o) => o.payDate);
 
 test('weekly payroll repeats on the same weekday with its preparation and approval dates', () => {
@@ -34,6 +34,36 @@ test('monthly payroll keeps its day and says when a short month moves it', () =>
   expect(occurrence(last, 1)!.adjusted).toBe(false);
 });
 
+test('daily payroll pays every day, including weekends and the year end', () => {
+  const r: ScheduleRule = { ...base, frequency: 'daily', firstPayDate: '2026-12-30', prepareDays: 0, approveDays: 0 };
+  expect(dates(r, '2026-12-29', 4)).toEqual(['2026-12-30', '2026-12-31', '2027-01-01', '2027-01-02']);
+  expect(dates(r, '2027-03-01', 1)).toEqual(['2027-03-01']);
+  expect(isOccurrence(r, '2027-02-14')).toBe(true);
+});
+
+test('quarterly payroll repeats every three months and keeps month-end pay dates', () => {
+  const r: ScheduleRule = { ...base, frequency: 'quarterly', firstPayDate: '2027-01-31' };
+  expect(upcoming(r, '2027-01-01', 4).map((o) => [o.payDate, o.adjusted])).toEqual([
+    ['2027-01-31', false],
+    ['2027-04-30', true],
+    ['2027-07-31', false],
+    ['2027-10-31', false],
+  ]);
+  expect(dates(r, '2027-05-01', 1)).toEqual(['2027-07-31']);
+  expect(dates({ ...r, monthLast: true, firstPayDate: '2027-02-28' }, '2027-03-01', 2)).toEqual(['2027-05-31', '2027-08-31']);
+  expect(isOccurrence(r, '2027-03-31')).toBe(false);
+});
+
+test('custom payroll repeats every chosen number of days, weeks or months', () => {
+  const days: ScheduleRule = { ...base, frequency: 'custom', intervalCount: 10, intervalUnit: 'day', firstPayDate: '2027-01-01' };
+  expect(dates(days, '2027-01-05', 3)).toEqual(['2027-01-11', '2027-01-21', '2027-01-31']);
+  const weeks: ScheduleRule = { ...base, frequency: 'custom', intervalCount: 3, intervalUnit: 'week', firstPayDate: '2027-01-01' };
+  expect(dates(weeks, '2027-01-02', 2)).toEqual(['2027-01-22', '2027-02-12']);
+  const months: ScheduleRule = { ...base, frequency: 'custom', intervalCount: 6, intervalUnit: 'month', firstPayDate: '2027-01-15' };
+  expect(dates(months, '2027-01-16', 3)).toEqual(['2027-07-15', '2028-01-15', '2028-07-15']);
+  expect(isOccurrence(months, '2027-04-15')).toBe(false);
+});
+
 test('a schedule stops after its end date or its number of payments', () => {
   expect(dates({ ...base, endsOn: '2026-12-25' }, '2026-12-01', 10)).toEqual(['2026-12-11', '2026-12-18', '2026-12-25']);
   expect(dates({ ...base, maxPayments: 2 }, '2026-12-01', 10)).toEqual(['2026-12-11', '2026-12-18']);
@@ -58,6 +88,21 @@ test('rules are checked before a schedule can be saved', () => {
   expect(checkRule({ ...base, endsOn: '2026-12-10' }, '2026-12-01')).toBe('ENDS_BEFORE_START');
   expect(checkRule({ ...base, endsOn: '2027-01-01', maxPayments: 3 }, '2026-12-01')).toBe('INVALID_END');
   expect(checkRule({ ...base, maxPayments: 0 }, '2026-12-01')).toBe('INVALID_END');
+});
+
+test('new cadences are checked before a schedule can be saved', () => {
+  const today = '2027-01-01';
+  const custom: ScheduleRule = { ...base, frequency: 'custom', firstPayDate: '2027-01-29', intervalCount: 2, intervalUnit: 'month' };
+  expect(checkRule(custom, today)).toBeNull();
+  expect(checkRule({ ...custom, intervalCount: null }, today)).toBe('INVALID_INTERVAL');
+  expect(checkRule({ ...custom, intervalCount: 25 }, today)).toBe('INVALID_INTERVAL');
+  expect(checkRule({ ...custom, intervalCount: 1.5 }, today)).toBe('INVALID_INTERVAL');
+  expect(checkRule({ ...custom, intervalUnit: 'year' as never }, today)).toBe('INVALID_INTERVAL');
+  expect(checkRule({ ...base, firstPayDate: '2027-01-29', intervalCount: 2, intervalUnit: 'day' }, today)).toBe('INVALID_INTERVAL');
+  expect(checkRule({ ...base, frequency: 'daily', firstPayDate: '2027-01-31', monthLast: true }, today)).toBe('NOT_LAST_DAY');
+  expect(checkRule({ ...custom, intervalUnit: 'week', intervalCount: 2, firstPayDate: '2027-01-31', monthLast: true }, today)).toBe('NOT_LAST_DAY');
+  expect(checkRule({ ...base, frequency: 'quarterly', firstPayDate: '2027-03-31', monthLast: true }, today)).toBeNull();
+  expect(checkRule({ ...custom, firstPayDate: '2027-02-28', monthLast: true }, today)).toBeNull();
 });
 
 test('today is read in the business time zone, including across a daylight-saving change', () => {

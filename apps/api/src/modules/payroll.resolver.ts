@@ -414,7 +414,7 @@ export class PayrollResolver {
     @Args('input') input: PayrollScheduleInput,
     @Args('version', { type: () => Int, nullable: true }) version: number | null,
   ): Promise<PayrollSchedule> {
-    return this.run(req, 'schedule_save', (d, c) => d.saveSchedule(c, businessId, { ...input, endsOn: input.endsOn ?? null, maxPayments: input.maxPayments ?? null }, version ?? null) as Promise<PayrollSchedule>);
+    return this.run(req, 'schedule_save', (d, c) => d.saveSchedule(c, businessId, { ...input, endsOn: input.endsOn ?? null, maxPayments: input.maxPayments ?? null, intervalCount: input.intervalCount ?? null, intervalUnit: input.intervalUnit ?? null }, version ?? null) as Promise<PayrollSchedule>);
   }
 
   @Mutation(() => PayrollSchedule)
@@ -426,6 +426,16 @@ export class PayrollResolver {
     @Args('version', { type: () => Int }) version: number,
   ): Promise<PayrollSchedule> {
     return this.run(req, 'schedule_state', (d, c) => d.setScheduleState(c, businessId, state, version) as Promise<PayrollSchedule>);
+  }
+
+  @Mutation(() => PayrollTerms)
+  @RateLimit('quote')
+  async setPayrollApprovals(
+    @Context('req') req: ObibaRequest,
+    @Args('businessId', { type: () => ID }) businessId: string,
+    @Args('approvals', { type: () => Int }) approvals: number,
+  ): Promise<PayrollTerms> {
+    return this.run(req, 'approvals', (d, c) => d.setPayrollApprovals(c, businessId, approvals));
   }
 
   @Mutation(() => Boolean)

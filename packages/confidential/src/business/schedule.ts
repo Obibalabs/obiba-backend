@@ -1,4 +1,5 @@
-export type Frequency = 'weekly' | 'biweekly' | 'monthly';
+export type Frequency = 'daily' | 'weekly' | 'biweekly' | 'monthly' | 'quarterly' | 'custom';
+export type IntervalUnit = 'day' | 'week' | 'month';
 
 export interface ScheduleRule {
   frequency: Frequency;
@@ -8,6 +9,8 @@ export interface ScheduleRule {
   approveDays: number;
   endsOn: string | null;
   maxPayments: number | null;
+  intervalCount: number | null;
+  intervalUnit: IntervalUnit | null;
 }
 
 export interface Occurrence {
@@ -18,10 +21,11 @@ export interface Occurrence {
   adjusted: boolean;
 }
 
-export type RuleProblem = 'INVALID_DATE' | 'INVALID_LEAD' | 'TOO_SOON' | 'NOT_LAST_DAY' | 'INVALID_END' | 'ENDS_BEFORE_START';
+export type RuleProblem = 'INVALID_DATE' | 'INVALID_LEAD' | 'TOO_SOON' | 'NOT_LAST_DAY' | 'INVALID_END' | 'ENDS_BEFORE_START' | 'INVALID_INTERVAL';
 
 export const MAX_LEAD_DAYS = 14;
 export const MAX_PAYMENTS = 520;
+export const MAX_INTERVAL: Record<IntervalUnit, number> = { day: 365, week: 52, month: 24 };
 
 const DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
 
@@ -66,9 +70,32 @@ export function todayIn(timeZone: string, now: Date = new Date()): string {
   return new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(now);
 }
 
-function monthly(rule: ScheduleRule, k: number): { date: string; adjusted: boolean } {
+export function cadence(rule: Pick<ScheduleRule, 'frequency' | 'intervalCount' | 'intervalUnit'>): { days: number } | { months: number } {
+  switch (rule.frequency) {
+    case 'daily':
+      return { days: 1 };
+    case 'weekly':
+      return { days: 7 };
+    case 'biweekly':
+      return { days: 14 };
+    case 'monthly':
+      return { months: 1 };
+    case 'quarterly':
+      return { months: 3 };
+    case 'custom': {
+      const n = rule.intervalCount ?? 1;
+      return rule.intervalUnit === 'month' ? { months: n } : { days: rule.intervalUnit === 'week' ? n * 7 : n };
+    }
+  }
+}
+
+function monthBased(rule: ScheduleRule): boolean {
+  return 'months' in cadence(rule);
+}
+
+function monthly(rule: ScheduleRule, k: number, months: number): { date: string; adjusted: boolean } {
   const [y, m, d] = parts(rule.firstPayDate)!;
-  const total = m - 1 + k;
+  const total = m - 1 + k * months;
   const year = y + Math.floor(total / 12);
   const month = (total % 12) + 1;
   const last = daysInMonth(year, month);
@@ -78,8 +105,8 @@ function monthly(rule: ScheduleRule, k: number): { date: string; adjusted: boole
 
 export function occurrence(rule: ScheduleRule, k: number): Occurrence | null {
   if (k < 0 || (rule.maxPayments !== null && k >= rule.maxPayments)) return null;
-  const step = rule.frequency === 'weekly' ? 7 : rule.frequency === 'biweekly' ? 14 : 0;
-  const { date, adjusted } = step ? { date: addDays(rule.firstPayDate, step * k), adjusted: false } : monthly(rule, k);
+  const step = cadence(rule);
+  const { date, adjusted } = 'days' in step ? { date: addDays(rule.firstPayDate, step.days * k), adjusted: false } : monthly(rule, k, step.months);
   if (rule.endsOn !== null && date > rule.endsOn) return null;
   return { index: k, payDate: date, prepareOn: addDays(date, -rule.prepareDays), approveBy: addDays(date, -rule.approveDays), adjusted };
 }
@@ -87,11 +114,12 @@ export function occurrence(rule: ScheduleRule, k: number): Occurrence | null {
 function firstIndexFrom(rule: ScheduleRule, from: string): number {
   const gap = daysBetween(rule.firstPayDate, from);
   if (gap <= 0) return 0;
-  if (rule.frequency !== 'monthly') return Math.ceil(gap / (rule.frequency === 'weekly' ? 7 : 14));
+  const step = cadence(rule);
+  if ('days' in step) return Math.ceil(gap / step.days);
   const [fy, fm] = parts(rule.firstPayDate)!;
   const [ty, tm] = parts(from)!;
-  let k = Math.max(0, (ty - fy) * 12 + (tm - fm) - 1);
-  while (monthly(rule, k).date < from) k += 1;
+  let k = Math.max(0, Math.floor(((ty - fy) * 12 + (tm - fm)) / step.months) - 1);
+  while (monthly(rule, k, step.months).date < from) k += 1;
   return k;
 }
 
@@ -112,13 +140,16 @@ export function isOccurrence(rule: ScheduleRule, date: string): boolean {
 
 export function checkRule(rule: ScheduleRule, today: string): RuleProblem | null {
   if (!isDate(rule.firstPayDate)) return 'INVALID_DATE';
+  if (rule.frequency === 'custom') {
+    if (rule.intervalUnit === null || !(rule.intervalUnit in MAX_INTERVAL) || rule.intervalCount === null || !Number.isInteger(rule.intervalCount) || rule.intervalCount < 1 || rule.intervalCount > MAX_INTERVAL[rule.intervalUnit]) return 'INVALID_INTERVAL';
+  } else if (rule.intervalCount !== null || rule.intervalUnit !== null) return 'INVALID_INTERVAL';
   if (!Number.isInteger(rule.prepareDays) || !Number.isInteger(rule.approveDays) || rule.prepareDays < 0 || rule.prepareDays > MAX_LEAD_DAYS || rule.approveDays < 0 || rule.approveDays > rule.prepareDays) return 'INVALID_LEAD';
   if (addDays(rule.firstPayDate, -rule.prepareDays) < today) return 'TOO_SOON';
-  if (rule.frequency === 'monthly' && rule.monthLast) {
+  if (rule.monthLast) {
+    if (!monthBased(rule)) return 'NOT_LAST_DAY';
     const [y, m, d] = parts(rule.firstPayDate)!;
     if (d !== daysInMonth(y, m)) return 'NOT_LAST_DAY';
   }
-  if (rule.frequency !== 'monthly' && rule.monthLast) return 'NOT_LAST_DAY';
   if (rule.endsOn !== null && rule.maxPayments !== null) return 'INVALID_END';
   if (rule.maxPayments !== null && (!Number.isInteger(rule.maxPayments) || rule.maxPayments < 1 || rule.maxPayments > MAX_PAYMENTS)) return 'INVALID_END';
   if (rule.endsOn !== null && (!isDate(rule.endsOn) || rule.endsOn < rule.firstPayDate)) return 'ENDS_BEFORE_START';

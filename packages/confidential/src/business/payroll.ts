@@ -1,12 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { StrKey } from '@stellar/stellar-sdk';
 import type { Pool, PoolClient } from 'pg';
-import { emailJob } from '@obiba/domain';
+import { emailJob, type BusinessRole } from '@obiba/domain';
 import type { AlertSink } from '../alerts';
 import { authorizers, type RelayCaller, type RelayJob } from '../relayer';
 import type { InvocationRequest } from '../soroban';
 import { BusinessError, suspicious } from './errors';
-import { queueEmail } from './handoff';
+import { queueEmail, type Queryable } from './handoff';
 import type { PayrollPayoutState, PayrollRail, VerifiedCaller } from './identity';
 import { isDate, isOccurrence, todayIn } from './schedule';
 import { activeRule } from './schedules';
@@ -49,6 +49,8 @@ export interface PayrollOptions {
 }
 
 export type PayrollFunding = 'account' | 'treasury';
+
+const PAYROLL_APPROVERS: BusinessRole[] = ['admin', 'payroll_maker', 'payroll_checker'];
 
 export const PAYROLL_SCHEMA = `
 ALTER TABLE payroll_runs ADD COLUMN IF NOT EXISTS funding TEXT NOT NULL DEFAULT 'account' CHECK (funding IN ('account', 'treasury'));
@@ -184,6 +186,22 @@ export class Payroll {
     return this.team.db;
   }
 
+  async approvalPolicy(c: Queryable, businessId: string, uid: string): Promise<{ approvalsRequired: number; selfApprove: boolean }> {
+    const { rows } = await c.query('SELECT payroll_approvals FROM businesses WHERE id = $1', [businessId]);
+    const approvalsRequired = Number(rows[0]?.payroll_approvals ?? 1);
+    if (approvalsRequired < 2) return { approvalsRequired, selfApprove: true };
+    return { approvalsRequired, selfApprove: (await this.team.recipients(c, businessId, PAYROLL_APPROVERS, [uid])).length === 0 };
+  }
+
+  async setApprovals(caller: VerifiedCaller, businessId: string, approvals: number): Promise<void> {
+    if (approvals !== 1 && approvals !== 2) throw new BusinessError('INVALID_INPUT', 'Choose one or two approvals');
+    await this.team.tx(async (c) => {
+      await this.team.require(c, businessId, caller, 'members.manage');
+      const updated = await c.query('UPDATE businesses SET payroll_approvals = $2 WHERE id = $1 AND payroll_approvals <> $2', [businessId, approvals]);
+      if (updated.rowCount) await this.team.audit(c, businessId, caller.uid, approvals === 2 ? 'payroll.approvals.two' : 'payroll.approvals.one');
+    });
+  }
+
   async setTreasury(caller: VerifiedCaller, businessId: string, account: string): Promise<void> {
     if (!StrKey.isValidEd25519PublicKey(account) && !StrKey.isValidContract(account)) throw new BusinessError('INVALID_INPUT', 'Enter a valid account');
     await this.team.tx(async (c) => {
@@ -299,7 +317,8 @@ export class Payroll {
       await this.team.audit(c, businessId, caller.uid, 'payroll.prepared', runId);
       await this.team.audit(c, businessId, caller.uid, `payroll.route.${route}`, runId);
       const facts = { businessName: name, runId, period: periodLabel(period) };
-      for (const checker of await this.team.recipients(c, businessId, ['payroll_checker'], [caller.uid])) {
+      const checkers = (await this.approvalPolicy(c, businessId, caller.uid)).selfApprove ? [] : await this.team.recipients(c, businessId, ['payroll_checker'], [caller.uid]);
+      for (const checker of checkers) {
         await queueEmail(c, emailJob('PAYROLL_APPROVAL_REQUIRED', { uid: checker }, `confidential:payroll:${runId}:approval:${checker}`, { ...facts, payees: ready.length }), this.opts.now());
       }
       return { runId, instructionHash: hash, privacy, payees: ready.length, notReady, alreadyPaid, payDate, scheduled };
@@ -377,7 +396,8 @@ export class Payroll {
       await this.team.audit(c, businessId, caller.uid, 'payroll.prepared', runId);
       await this.team.audit(c, businessId, caller.uid, `payroll.route.treasury_${privacy}`, runId);
       const facts = { businessName: name, runId, period: periodLabel(period) };
-      for (const checker of await this.team.recipients(c, businessId, ['payroll_checker'], [caller.uid])) {
+      const checkers = (await this.approvalPolicy(c, businessId, caller.uid)).selfApprove ? [] : await this.team.recipients(c, businessId, ['payroll_checker'], [caller.uid]);
+      for (const checker of checkers) {
         await queueEmail(c, emailJob('PAYROLL_APPROVAL_REQUIRED', { uid: checker }, `confidential:payroll:${runId}:approval:${checker}`, { ...facts, payees: ready.length }), this.opts.now());
       }
       return { runId, instructionHash: hash, privacy, payees: ready.length, notReady: [], alreadyPaid, payDate, scheduled, summary: summarize(ready) };
@@ -390,7 +410,8 @@ export class Payroll {
       const { rows } = await c.query('SELECT r.*, b.treasury_account, b.privacy_mode FROM payroll_runs r JOIN businesses b ON b.id = r.business_id WHERE r.id = $1 AND r.business_id = $2 FOR UPDATE OF r', [runId, businessId]);
       const run = rows[0];
       if (!run || run.state !== 'pending_approval') throw new BusinessError('NOT_PENDING', 'This payroll is not waiting for approval');
-      if (run.prepared_by === caller.uid) throw new BusinessError('SAME_PERSON', 'Someone else must approve a payroll you prepared');
+      const own = run.prepared_by === caller.uid;
+      if (own && !(await this.approvalPolicy(c, businessId, caller.uid)).selfApprove) throw new BusinessError('SAME_PERSON', 'Someone else must approve a payroll you prepared');
       const items = await this.items(c, runId);
       const funded = run.funding === 'treasury';
       if (funded ? treasuryConflict(run, items) : privacyConflict(run, items)) {
@@ -408,7 +429,7 @@ export class Payroll {
       if (decision === 'APPROVED' && items.some((i) => i.recipient_kind === 'external_wallet') && (!run.public_confirmed || !publicConfirmed)) throw new BusinessError('INVALID_INPUT', 'Confirm the public payroll payouts');
       const state = decision === 'APPROVED' ? 'approved' : 'rejected';
       if (state === 'approved' && funded) await this.reserve(c, businessId, runId, items);
-      await c.query('UPDATE payroll_runs SET state = $2, decided_by = $3, decided_at = to_timestamp($4), public_approved = $5 WHERE id = $1', [runId, state, caller.uid, this.opts.now(), publicConfirmed]);
+      await c.query('UPDATE payroll_runs SET state = $2, decided_by = $3, decided_at = to_timestamp($4), public_approved = $5, self_approved = $6 WHERE id = $1', [runId, state, caller.uid, this.opts.now(), publicConfirmed, own]);
       if (state === 'rejected') await c.query('DELETE FROM payroll_entitlements WHERE run_id = $1', [runId]);
       await this.team.audit(c, businessId, caller.uid, `payroll.${state}`, runId);
       const facts = { businessName: name, runId, period: periodLabel(run.period) };

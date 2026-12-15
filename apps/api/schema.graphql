@@ -1246,6 +1246,7 @@ type Mutation {
   sendVerificationEmail: Boolean!
   setBusinessMemberRole(businessId: String!, handle: String!, role: String): [BusinessMemberView!]!
   setCompensation(businessId: ID!, employeeId: ID!, units: String!): Boolean!
+  setPayrollApprovals(approvals: Int!, businessId: ID!): PayrollTerms!
   setPayrollScheduleState(businessId: ID!, state: ScheduleState!, version: Int!): PayrollSchedule!
   setTreasury(account: String!, businessId: ID!): Boolean!
   setupPrivateBalance(account: String!, spendingKey: String!, viewingKey: String!): PrivateSetup!
@@ -1400,6 +1401,8 @@ type PayrollSchedule {
   endsOn: String
   firstPayDate: String!
   frequency: String!
+  intervalCount: Int
+  intervalUnit: String
   maxPayments: Int
   monthLast: Boolean!
   prepareDays: Int!
@@ -1417,6 +1420,8 @@ input PayrollScheduleInput {
   endsOn: String
   firstPayDate: String!
   frequency: String!
+  intervalCount: Int
+  intervalUnit: String
   maxPayments: Int
   monthLast: Boolean!
   prepareDays: Int!
@@ -1430,12 +1435,14 @@ type PayrollSummary {
 }
 
 type PayrollTerms {
+  approvalsRequired: Int!
   asset: String!
   choosePrivacy: Boolean!
   decimals: Int!
   maxUnits: String!
   privacy: String!
   route: String
+  selfApprove: Boolean!
   timezone: String!
   today: String!
   treasuryReady: Boolean!

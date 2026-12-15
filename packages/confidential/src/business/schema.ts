@@ -208,6 +208,29 @@ CREATE TABLE IF NOT EXISTS payroll_schedules (
   CHECK (ends_on IS NULL OR ends_on >= first_pay_date),
   CHECK (frequency = 'monthly' OR NOT month_last)
 );
+ALTER TABLE payroll_schedules ADD COLUMN IF NOT EXISTS interval_count SMALLINT;
+ALTER TABLE payroll_schedules ADD COLUMN IF NOT EXISTS interval_unit TEXT;
+DO $$
+DECLARE c record;
+BEGIN
+  FOR c IN SELECT conname FROM pg_constraint WHERE conrelid = 'payroll_schedules'::regclass AND contype = 'c' AND pg_get_constraintdef(oid) ~ '(frequency|month_last|interval_)' LOOP
+    EXECUTE format('ALTER TABLE payroll_schedules DROP CONSTRAINT %I', c.conname);
+  END LOOP;
+END $$;
+ALTER TABLE payroll_schedules ADD CONSTRAINT payroll_schedules_frequency_check
+  CHECK (frequency IN ('daily', 'weekly', 'biweekly', 'monthly', 'quarterly', 'custom'));
+ALTER TABLE payroll_schedules ADD CONSTRAINT payroll_schedules_interval_check CHECK (
+  (frequency = 'custom') = (interval_count IS NOT NULL AND interval_unit IS NOT NULL)
+  AND (frequency = 'custom' OR (interval_count IS NULL AND interval_unit IS NULL))
+  AND (interval_unit IS NULL OR (interval_unit = 'day' AND interval_count BETWEEN 1 AND 365) OR (interval_unit = 'week' AND interval_count BETWEEN 1 AND 52) OR (interval_unit = 'month' AND interval_count BETWEEN 1 AND 24))
+);
+ALTER TABLE payroll_schedules ADD CONSTRAINT payroll_schedules_month_last_check
+  CHECK (NOT month_last OR frequency IN ('monthly', 'quarterly') OR (frequency = 'custom' AND interval_unit = 'month'));
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS payroll_approvals SMALLINT NOT NULL DEFAULT 1 CHECK (payroll_approvals IN (1, 2));
+ALTER TABLE payroll_runs ADD COLUMN IF NOT EXISTS self_approved BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE payroll_runs DROP CONSTRAINT IF EXISTS payroll_runs_check;
+ALTER TABLE payroll_runs DROP CONSTRAINT IF EXISTS payroll_runs_decider_check;
+ALTER TABLE payroll_runs ADD CONSTRAINT payroll_runs_decider_check CHECK (decided_by IS NULL OR decided_by <> prepared_by OR self_approved);
 
 ${RECIPIENT_SCHEMA}
 ${TREASURY_SCHEMA}

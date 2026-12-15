@@ -1,7 +1,7 @@
 import type { PoolClient } from 'pg';
 import { BusinessError } from './errors';
 import type { VerifiedCaller } from './identity';
-import { checkRule, todayIn, upcoming, type Frequency, type ScheduleRule } from './schedule';
+import { checkRule, todayIn, upcoming, type Frequency, type IntervalUnit, type ScheduleRule } from './schedule';
 import type { Team } from './team';
 
 export interface ScheduleInput {
@@ -12,6 +12,8 @@ export interface ScheduleInput {
   approveDays: number;
   endsOn: string | null;
   maxPayments: number | null;
+  intervalCount?: number | null;
+  intervalUnit?: string | null;
 }
 
 export interface UpcomingPayroll {
@@ -33,7 +35,7 @@ export interface ScheduleView extends ScheduleRule {
   upcoming: UpcomingPayroll[];
 }
 
-const FREQUENCIES = new Set<Frequency>(['weekly', 'biweekly', 'monthly']);
+const FREQUENCIES = new Set<Frequency>(['daily', 'weekly', 'biweekly', 'monthly', 'quarterly', 'custom']);
 const PROBLEMS: Record<string, string> = {
   INVALID_DATE: 'Choose a real date',
   INVALID_LEAD: 'Choose valid preparation and approval days',
@@ -41,6 +43,7 @@ const PROBLEMS: Record<string, string> = {
   NOT_LAST_DAY: 'Choose the last day of the month',
   INVALID_END: 'Choose either an end date or a number of payments',
   ENDS_BEFORE_START: 'The end date is before the first payment',
+  INVALID_INTERVAL: 'Choose how often payroll repeats',
 };
 
 const COLUMNS = "*, to_char(first_pay_date, 'YYYY-MM-DD') AS first_day, to_char(ends_on, 'YYYY-MM-DD') AS end_day";
@@ -54,6 +57,8 @@ function rule(row: Record<string, any>): ScheduleRule {
     approveDays: row.approve_days,
     endsOn: row.end_day,
     maxPayments: row.max_payments,
+    intervalCount: row.interval_count ?? null,
+    intervalUnit: row.interval_unit ?? null,
   };
 }
 
@@ -109,18 +114,18 @@ export class PayrollSchedules {
 
   async save(caller: VerifiedCaller, businessId: string, input: ScheduleInput, version: number | null): Promise<ScheduleView> {
     if (!FREQUENCIES.has(input.frequency as Frequency)) throw new BusinessError('INVALID_INPUT', 'Choose how often payroll runs');
-    const r: ScheduleRule = { ...input, frequency: input.frequency as Frequency };
+    const r: ScheduleRule = { ...input, frequency: input.frequency as Frequency, intervalCount: input.intervalCount ?? null, intervalUnit: (input.intervalUnit ?? null) as IntervalUnit | null };
     return this.team.tx(async (c) => {
       await this.team.require(c, businessId, caller, 'payroll.prepare');
       await c.query('SELECT 1 FROM businesses WHERE id = $1 FOR UPDATE', [businessId]);
       const timezone = await this.timezone(c, businessId);
       const problem = checkRule(r, this.today(timezone));
       if (problem) throw new BusinessError('INVALID_SCHEDULE', PROBLEMS[problem]!, problem);
-      const values = [businessId, r.frequency, r.firstPayDate, r.monthLast, timezone, r.prepareDays, r.approveDays, r.endsOn, r.maxPayments, caller.uid, this.now()];
+      const values = [businessId, r.frequency, r.firstPayDate, r.monthLast, timezone, r.prepareDays, r.approveDays, r.endsOn, r.maxPayments, caller.uid, this.now(), r.intervalCount, r.intervalUnit];
       if (version === null) {
         const inserted = await c.query(
-          `INSERT INTO payroll_schedules (business_id, frequency, first_pay_date, month_last, timezone, prepare_days, approve_days, ends_on, max_payments, state, version, updated_by, updated_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'active', 1, $10, to_timestamp($11)) ON CONFLICT (business_id) DO NOTHING`,
+          `INSERT INTO payroll_schedules (business_id, frequency, first_pay_date, month_last, timezone, prepare_days, approve_days, ends_on, max_payments, state, version, updated_by, updated_at, interval_count, interval_unit)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'active', 1, $10, to_timestamp($11), $12, $13) ON CONFLICT (business_id) DO NOTHING`,
           values,
         );
         if (!inserted.rowCount) throw new BusinessError('SCHEDULE_EXISTS', 'This business already has a payroll schedule');
@@ -128,8 +133,8 @@ export class PayrollSchedules {
       } else {
         const updated = await c.query(
           `UPDATE payroll_schedules SET frequency = $2, first_pay_date = $3, month_last = $4, timezone = $5, prepare_days = $6, approve_days = $7, ends_on = $8, max_payments = $9,
-                  updated_by = $10, updated_at = to_timestamp($11), version = version + 1
-            WHERE business_id = $1 AND version = $12`,
+                  updated_by = $10, updated_at = to_timestamp($11), interval_count = $12, interval_unit = $13, version = version + 1
+            WHERE business_id = $1 AND version = $14`,
           [...values, version],
         );
         if (!updated.rowCount) throw new BusinessError('STALE_SCHEDULE', 'This schedule changed. Review it again');
