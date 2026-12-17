@@ -1,12 +1,15 @@
 import { Inject, Injectable, Optional } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
+import { GraphQLError } from 'graphql';
 import type { Pool, PoolClient } from 'pg';
+import { BusinessError, RelayRejected, type InvocationRequest, type VerifiedCaller } from '@obiba/confidential';
 import { withUserTx } from '@obiba/db';
 import { emailJob, enqueueEmail } from '@obiba/domain';
 import { APP_CONFIG, explorerTxUrl, type AppConfig } from '../config';
 import { appError } from '../errors';
 import { AuditService } from '../infra/audit';
-import { PG_POOL } from '../infra/tokens';
+import { PG_POOL, PRIVATE_BALANCES } from '../infra/tokens';
+import type { PrivateBalances } from './private-balance.resolver';
 import { amount as parseAmountUnits } from './validation';
 
 export type PersonalAccountType = 'CONFIDENTIAL' | 'PUBLIC';
@@ -81,6 +84,8 @@ export interface PersonalAccountTransferRow {
   disclosure_accepted: boolean;
   error_code: string | null;
   error_message: string | null;
+  relay_operation_id?: string | null;
+  withdraw_destination?: string | null;
   created_at: Date;
   updated_at: Date;
   completed_at: Date | null;
@@ -253,6 +258,7 @@ export interface PersonalTransferQuoteData {
   sufficientBalance: boolean;
   requiresDisclosure: boolean;
   disclosureText: string | null;
+  withdrawDestination: string | null;
 }
 
 export interface BoundaryTransferExecutors {
@@ -288,7 +294,7 @@ export function normalizeAccountLabel(raw: string): string {
   return collapsed;
 }
 
-function capabilitiesFor(account: PersonalAccountRow, privateMoves: boolean, executors?: BoundaryTransferExecutors | null): string[] {
+function capabilitiesFor(account: PersonalAccountRow, privateMoves: boolean, confidentialToPublic: boolean): string[] {
   if (account.status !== 'ACTIVE') {
     if (account.status === 'INACTIVE') return ['view_history', 'recovery_only', 'reactivate'];
     if (account.status === 'SUSPENDED') return ['view_history', 'recovery_only'];
@@ -297,7 +303,7 @@ function capabilitiesFor(account: PersonalAccountRow, privateMoves: boolean, exe
   }
   if (account.account_type === 'CONFIDENTIAL') {
     const caps = ['send_confidential', 'receive_confidential', 'deposit_other_networks', 'request'];
-    if (executors?.executeConfidentialToPublic) caps.push('transfer_to_public');
+    if (confidentialToPublic) caps.push('transfer_to_public');
     return caps;
   }
   const caps = ['send_obiba', 'receive_wallet', 'deposit_other_networks', 'withdraw_other_networks', 'transfer_to_public', 'request', 'pay'];
@@ -339,7 +345,102 @@ export class PersonalAccountsService {
     @Inject(APP_CONFIG) private readonly config: AppConfig,
     private readonly audit: AuditService,
     @Optional() @Inject(BOUNDARY_TRANSFER_EXECUTORS) private readonly executors?: BoundaryTransferExecutors | null,
+    @Optional() @Inject(PRIVATE_BALANCES) private readonly balances?: PrivateBalances | null,
   ) {}
+
+  private confidentialToPublicCustody(): string | null {
+    if (!this.config.PRIVATE_MOVES_ENABLED) return null;
+    if (!this.config.STELLAR_SETTLEMENT_CUSTODY_ADDRESS) return null;
+    if (!this.balances?.service) return null;
+    return this.config.STELLAR_SETTLEMENT_CUSTODY_ADDRESS;
+  }
+
+  private confidentialToPublicEnabled(): boolean {
+    return Boolean(this.confidentialToPublicCustody() || this.executors?.executeConfidentialToPublic);
+  }
+
+  private async reconcileWithdrawalRow(
+    uid: string,
+    row: PersonalAccountTransferRow,
+    labels: Map<string, string>,
+    requestId?: string,
+  ): Promise<PersonalAccountTransferRow> {
+    if (
+      row.execution_method !== 'CONFIDENTIAL_WITHDRAWAL' ||
+      !row.relay_operation_id ||
+      !this.balances?.service ||
+      (row.status !== 'PENDING' && row.status !== 'PROCESSING' && row.status !== 'RECOVERY_REQUIRED')
+    ) {
+      return row;
+    }
+    const outcome = await this.balances.service.personal.reconcileWithdrawal(row.id, row.relay_operation_id);
+    if (outcome === 'pending') return row;
+    return withUserTx(this.pool, uid, async (c) => {
+      const updated = (
+        await c.query<PersonalAccountTransferRow>(
+          `select id, uid, client_request_id, source_account_id, destination_account_id, asset, amount::text, source_decimals,
+                  destination_amount::text, destination_decimals, fee_amount::text, source_network, destination_network,
+                  direction, execution_method, status, provider_ref, source_tx_hash, destination_tx_hash, shielding_tx_hash,
+                  journal_id::text, disclosure_accepted, error_code, error_message, relay_operation_id, withdraw_destination,
+                  created_at, updated_at, completed_at
+             from ops.personal_account_transfers
+            where uid = $1 and id = $2`,
+          [uid, row.id],
+        )
+      ).rows[0];
+      if (!updated) return row;
+      const sourceLabel = (labels.get(updated.source_account_id) ?? 'Confidential').slice(0, 80);
+      const destinationLabel = (labels.get(updated.destination_account_id) ?? 'Public').slice(0, 80);
+      if (updated.status === 'COMPLETED' && row.status !== 'COMPLETED') {
+        await this.audit.record(
+          {
+            actor: uid,
+            action: 'personal_transfer.confidential_to_public',
+            target: updated.id,
+            outcome: 'ALLOWED',
+            requestId: requestId ?? 'internal',
+            details: { source: updated.source_account_id, destination: updated.destination_account_id, journal: updated.journal_id },
+          },
+          c,
+        );
+        await enqueueEmail(
+          c,
+          emailJob('PERSONAL_TRANSFER_COMPLETED', { uid }, `personal:transfer:${updated.id}:completed`, {
+            transferId: updated.id,
+            sourceLabel,
+            destinationLabel,
+            direction: 'CONFIDENTIAL_TO_PUBLIC',
+            units: null,
+            decimals: updated.source_decimals,
+            asset: updated.asset,
+            at: new Date(updated.completed_at ?? Date.now()).toISOString(),
+          }),
+        );
+      } else if ((updated.status === 'FAILED' || updated.status === 'RECOVERY_REQUIRED') && row.status !== updated.status) {
+        await enqueueEmail(
+          c,
+          emailJob('PERSONAL_TRANSFER_FAILED', { uid }, `personal:transfer:${updated.id}:failed`, {
+            transferId: updated.id,
+            sourceLabel,
+            destinationLabel,
+            recoveryRequired: updated.status === 'RECOVERY_REQUIRED',
+            at: new Date(updated.updated_at).toISOString(),
+          }),
+        );
+      }
+      return updated;
+    });
+  }
+
+  private translatePrivateError(error: unknown): never {
+    if (error instanceof BusinessError) {
+      throw new GraphQLError(error.message, { extensions: { code: error.code } });
+    }
+    if (error instanceof RelayRejected) {
+      throw new GraphQLError('This transfer cannot be sent right now.', { extensions: { code: 'RELAY_REJECTED' } });
+    }
+    throw error;
+  }
 
   private stellarNetworkKey(): string {
     const net = this.config.PRIVATE_BALANCE_NETWORK ?? (this.config.NEAR_NETWORK === 'mainnet' ? 'mainnet' : 'testnet');
@@ -553,7 +654,7 @@ export class PersonalAccountsService {
       asset: row.asset,
       assetDecimals: row.asset_decimals,
       walletAddress: this.ownStellarAddress(row),
-      capabilities: capabilitiesFor(row, this.config.PRIVATE_MOVES_ENABLED, this.executors),
+      capabilities: capabilitiesFor(row, this.config.PRIVATE_MOVES_ENABLED, this.confidentialToPublicEnabled()),
       balance,
       deactivatedAt: row.deactivated_at ? new Date(row.deactivated_at).toISOString() : null,
       suspendedAt: row.suspended_at ? new Date(row.suspended_at).toISOString() : null,
@@ -1369,7 +1470,7 @@ export class PersonalAccountsService {
   async listTransfers(uid: string, accountId?: string | null, limit = 25): Promise<PersonalAccountTransferData[]> {
     if (accountId && !UUID_RE.test(accountId)) throw appError('BAD_INPUT', 'accountId');
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw appError('BAD_INPUT', 'first');
-    return withUserTx(this.pool, uid, async (c) => {
+    const loaded = await withUserTx(this.pool, uid, async (c) => {
       const accounts = (await c.query<{ id: string; label: string }>('select id, label from identity.personal_accounts where uid = $1', [uid])).rows;
       const labels = new Map(accounts.map((a) => [a.id, a.label]));
       const rows = (
@@ -1378,27 +1479,35 @@ export class PersonalAccountsService {
             ? `select id, uid, client_request_id, source_account_id, destination_account_id, asset, amount::text, source_decimals,
                       destination_amount::text, destination_decimals, fee_amount::text, source_network, destination_network,
                       direction, execution_method, status, provider_ref, source_tx_hash, destination_tx_hash, shielding_tx_hash,
-                      journal_id::text, disclosure_accepted, error_code, error_message, created_at, updated_at, completed_at
+                      journal_id::text, disclosure_accepted, error_code, error_message, relay_operation_id, withdraw_destination,
+                      created_at, updated_at, completed_at
                  from ops.personal_account_transfers
                 where uid = $1 and (source_account_id = $2 or destination_account_id = $2)
                 order by created_at desc limit $3`
             : `select id, uid, client_request_id, source_account_id, destination_account_id, asset, amount::text, source_decimals,
                       destination_amount::text, destination_decimals, fee_amount::text, source_network, destination_network,
                       direction, execution_method, status, provider_ref, source_tx_hash, destination_tx_hash, shielding_tx_hash,
-                      journal_id::text, disclosure_accepted, error_code, error_message, created_at, updated_at, completed_at
+                      journal_id::text, disclosure_accepted, error_code, error_message, relay_operation_id, withdraw_destination,
+                      created_at, updated_at, completed_at
                  from ops.personal_account_transfers
                 where uid = $1
                 order by created_at desc limit $2`,
           accountId ? [uid, accountId, limit] : [uid, limit],
         )
       ).rows;
-      return rows.map((r) => this.toTransferData(r, labels));
+      return { rows, labels };
     });
+    const out: PersonalAccountTransferData[] = [];
+    for (const r of loaded.rows) {
+      const next = await this.reconcileWithdrawalRow(uid, r, loaded.labels);
+      out.push(this.toTransferData(next, loaded.labels));
+    }
+    return out;
   }
 
   async getTransfer(uid: string, transferId: string): Promise<PersonalAccountTransferData | null> {
     if (!UUID_RE.test(transferId)) throw appError('BAD_INPUT', 'transferId');
-    return withUserTx(this.pool, uid, async (c) => {
+    const loaded = await withUserTx(this.pool, uid, async (c) => {
       const accounts = (await c.query<{ id: string; label: string }>('select id, label from identity.personal_accounts where uid = $1', [uid])).rows;
       const labels = new Map(accounts.map((a) => [a.id, a.label]));
       const row = (
@@ -1406,14 +1515,18 @@ export class PersonalAccountsService {
           `select id, uid, client_request_id, source_account_id, destination_account_id, asset, amount::text, source_decimals,
                   destination_amount::text, destination_decimals, fee_amount::text, source_network, destination_network,
                   direction, execution_method, status, provider_ref, source_tx_hash, destination_tx_hash, shielding_tx_hash,
-                  journal_id::text, disclosure_accepted, error_code, error_message, created_at, updated_at, completed_at
+                  journal_id::text, disclosure_accepted, error_code, error_message, relay_operation_id, withdraw_destination,
+                  created_at, updated_at, completed_at
              from ops.personal_account_transfers
             where uid = $1 and id = $2`,
           [uid, transferId],
         )
       ).rows[0];
-      return row ? this.toTransferData(row, labels) : null;
+      return { row: row ?? null, labels };
     });
+    if (!loaded.row) return null;
+    const next = await this.reconcileWithdrawalRow(uid, loaded.row, loaded.labels);
+    return this.toTransferData(next, loaded.labels);
   }
 
   private async loadTransferPair(
@@ -1482,6 +1595,7 @@ export class PersonalAccountsService {
         sufficientBalance: BigInt(available) >= units,
         requiresDisclosure: false,
         disclosureText: null,
+        withdrawDestination: null,
       };
     }
 
@@ -1498,19 +1612,34 @@ export class PersonalAccountsService {
         sufficientBalance: BigInt(available) >= units,
         requiresDisclosure: false,
         disclosureText: null,
+        withdrawDestination: null,
       };
     }
 
-    const enabled = Boolean(this.executors?.executeConfidentialToPublic);
+    const downScale = 10n ** BigInt(Math.max(0, source.asset_decimals - destination.asset_decimals));
+    const precisionOk = source.asset_decimals >= destination.asset_decimals && units >= downScale && units % downScale === 0n;
+    const custody = this.confidentialToPublicCustody();
+    const enabled = Boolean(custody) || Boolean(this.executors?.executeConfidentialToPublic);
+    const supported = enabled && !mismatch && precisionOk;
+    const unavailableReason =
+      mismatch ??
+      (!this.config.PRIVATE_MOVES_ENABLED && !this.executors?.executeConfidentialToPublic
+        ? 'Moving out of a private account is paused right now.'
+        : !enabled
+          ? 'Moving out of a private account is not available yet.'
+          : !precisionOk
+            ? 'Use up to 6 decimal places to move to a public account.'
+            : null);
     return {
       ...common,
-      supported: enabled && !mismatch,
-      unavailableReason: mismatch ?? (enabled ? null : 'Moving out of a private account is not available yet.'),
-      estimatedDestinationAmount: null,
+      supported,
+      unavailableReason,
+      estimatedDestinationAmount: supported ? (units / downScale).toString() : null,
       availableBalance: null,
       sufficientBalance: true,
       requiresDisclosure: true,
       disclosureText: 'The amount becomes visible on Stellar when it reaches your public account.',
+      withdrawDestination: supported ? custody : null,
     };
   }
 
@@ -1528,8 +1657,10 @@ export class PersonalAccountsService {
       amount: string;
       disclosureAccepted?: boolean;
       clientRequestId?: string | null;
+      withdrawInvocation?: InvocationRequest | null;
     },
     requestId?: string,
+    caller?: VerifiedCaller,
   ): Promise<PersonalAccountTransferData> {
     const clientRequestId = input.clientRequestId?.trim() || null;
     if (clientRequestId !== null && !UUID_RE.test(clientRequestId)) {
@@ -1543,7 +1674,8 @@ export class PersonalAccountsService {
             `select id, uid, client_request_id, source_account_id, destination_account_id, asset, amount::text, source_decimals,
                     destination_amount::text, destination_decimals, fee_amount::text, source_network, destination_network,
                     direction, execution_method, status, provider_ref, source_tx_hash, destination_tx_hash, shielding_tx_hash,
-                    journal_id::text, disclosure_accepted, error_code, error_message, created_at, updated_at, completed_at
+                    journal_id::text, disclosure_accepted, error_code, error_message, relay_operation_id, withdraw_destination,
+                    created_at, updated_at, completed_at
                from ops.personal_account_transfers
               where uid = $1 and client_request_id = $2`,
             [uid, clientRequestId],
@@ -1551,9 +1683,30 @@ export class PersonalAccountsService {
         ).rows[0];
         if (!existing) return null;
         const accounts = (await c.query<{ id: string; label: string }>('select id, label from identity.personal_accounts where uid = $1', [uid])).rows;
-        return this.toTransferData(existing, new Map(accounts.map((a) => [a.id, a.label])));
+        return { row: existing, labels: new Map(accounts.map((a) => [a.id, a.label])) };
       });
-      if (prior) return prior;
+      if (prior) {
+        if (
+          prior.row.execution_method === 'CONFIDENTIAL_WITHDRAWAL' &&
+          prior.row.relay_operation_id &&
+          prior.row.withdraw_destination &&
+          (prior.row.status === 'PENDING' || prior.row.status === 'PROCESSING') &&
+          this.balances?.service &&
+          input.withdrawInvocation
+        ) {
+          const personal = this.balances.service.personal;
+          if (!(await personal.hasRelayJob(prior.row.relay_operation_id))) {
+            const verified: VerifiedCaller = caller ?? { uid, email: null, emailVerified: true, authTime: Math.floor(Date.now() / 1000) };
+            try {
+              await personal.submitWithdrawal(verified, prior.row.id, prior.row.withdraw_destination, BigInt(prior.row.amount), input.withdrawInvocation);
+            } catch (error) {
+              this.translatePrivateError(error);
+            }
+          }
+        }
+        const reconciled = await this.reconcileWithdrawalRow(uid, prior.row, prior.labels, requestId);
+        return this.toTransferData(reconciled, prior.labels);
+      }
     }
 
     const prep = await withUserTx(this.pool, uid, async (c) => {
@@ -1739,84 +1892,178 @@ export class PersonalAccountsService {
     }
 
     const withdrawExecutor = this.executors?.executeConfidentialToPublic;
-    if (!withdrawExecutor) {
+    if (withdrawExecutor) {
+      const transferId = randomUUID();
+      await withUserTx(this.pool, uid, async (c) => {
+        await c.query(
+          `insert into ops.personal_account_transfers(
+             id, uid, client_request_id, source_account_id, destination_account_id, asset, amount, source_decimals,
+             destination_decimals, fee_amount, source_network, destination_network, direction, execution_method,
+             status, disclosure_accepted
+           ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0, $10, $11, 'CONFIDENTIAL_TO_PUBLIC', 'CONFIDENTIAL_WITHDRAWAL', 'PROCESSING', true)`,
+          [
+            transferId,
+            uid,
+            clientRequestId,
+            source.id,
+            destination.id,
+            source.asset,
+            units.toString(),
+            source.asset_decimals,
+            destination.asset_decimals,
+            source.network,
+            destination.network,
+          ],
+        );
+      });
+      const outcome = await withdrawExecutor({ transferId, uid, source, destination, amountUnits: units });
+      return withUserTx(this.pool, uid, async (c) => {
+        const updated = (
+          await c.query<PersonalAccountTransferRow>(
+            outcome.ok
+              ? `update ops.personal_account_transfers
+                    set status = 'COMPLETED', destination_amount = $2, fee_amount = $3, source_tx_hash = $4, destination_tx_hash = $5, completed_at = now(), updated_at = now()
+                  where id = $1
+                  returning id, uid, client_request_id, source_account_id, destination_account_id, asset, amount::text, source_decimals,
+                            destination_amount::text, destination_decimals, fee_amount::text, source_network, destination_network,
+                            direction, execution_method, status, provider_ref, source_tx_hash, destination_tx_hash, shielding_tx_hash,
+                            journal_id::text, disclosure_accepted, error_code, error_message, created_at, updated_at, completed_at`
+              : `update ops.personal_account_transfers
+                    set status = 'FAILED', error_code = $2, error_message = $3, updated_at = now()
+                  where id = $1
+                  returning id, uid, client_request_id, source_account_id, destination_account_id, asset, amount::text, source_decimals,
+                            destination_amount::text, destination_decimals, fee_amount::text, source_network, destination_network,
+                            direction, execution_method, status, provider_ref, source_tx_hash, destination_tx_hash, shielding_tx_hash,
+                            journal_id::text, disclosure_accepted, error_code, error_message, created_at, updated_at, completed_at`,
+            outcome.ok
+              ? [transferId, outcome.destinationAmount, outcome.feeAmount, outcome.sourceTxHash, outcome.destinationTxHash]
+              : [transferId, outcome.errorCode, outcome.errorMessage.slice(0, 240)],
+          )
+        ).rows[0]!;
+        if (outcome.ok) {
+          await enqueueEmail(
+            c,
+            emailJob('PERSONAL_TRANSFER_COMPLETED', { uid }, `personal:transfer:${transferId}:completed`, {
+              transferId,
+              sourceLabel: source.label.slice(0, 80),
+              destinationLabel: destination.label.slice(0, 80),
+              direction: 'CONFIDENTIAL_TO_PUBLIC',
+              units: null,
+              decimals: updated.source_decimals,
+              asset: updated.asset,
+              at: new Date(updated.completed_at ?? Date.now()).toISOString(),
+            }),
+          );
+        } else {
+          await enqueueEmail(
+            c,
+            emailJob('PERSONAL_TRANSFER_FAILED', { uid }, `personal:transfer:${transferId}:failed`, {
+              transferId,
+              sourceLabel: source.label.slice(0, 80),
+              destinationLabel: destination.label.slice(0, 80),
+              recoveryRequired: false,
+              at: new Date(updated.updated_at).toISOString(),
+            }),
+          );
+        }
+        return this.toTransferData(updated, labels);
+      });
+    }
+
+    const custody = this.confidentialToPublicCustody();
+    const service = this.balances?.service;
+    if (!custody || !service) {
       throw appError('SERVICE_PAUSED', 'sourceAccountId');
     }
+    const downScale = 10n ** BigInt(Math.max(0, source.asset_decimals - destination.asset_decimals));
+    if (source.asset_decimals < destination.asset_decimals || units < downScale || units % downScale !== 0n) {
+      throw appError('BAD_INPUT', 'amount');
+    }
+    if (!input.withdrawInvocation) {
+      throw appError('BAD_INPUT', 'withdrawInvocation');
+    }
+
+    const verifiedCaller: VerifiedCaller = caller ?? { uid, email: null, emailVerified: true, authTime: Math.floor(Date.now() / 1000) };
+    const personal = service.personal;
+    try {
+      await personal.validateWithdrawal(verifiedCaller, custody, units, input.withdrawInvocation);
+    } catch (error) {
+      this.translatePrivateError(error);
+    }
+
     const transferId = randomUUID();
-    await withUserTx(this.pool, uid, async (c) => {
-      await c.query(
-        `insert into ops.personal_account_transfers(
-           id, uid, client_request_id, source_account_id, destination_account_id, asset, amount, source_decimals,
-           destination_decimals, fee_amount, source_network, destination_network, direction, execution_method,
-           status, disclosure_accepted
-         ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0, $10, $11, 'CONFIDENTIAL_TO_PUBLIC', 'CONFIDENTIAL_WITHDRAWAL', 'PROCESSING', true)`,
-        [
-          transferId,
-          uid,
-          clientRequestId,
-          source.id,
-          destination.id,
-          source.asset,
-          units.toString(),
-          source.asset_decimals,
-          destination.asset_decimals,
-          source.network,
-          destination.network,
-        ],
-      );
-    });
-    const outcome = await withdrawExecutor({ transferId, uid, source, destination, amountUnits: units });
-    return withUserTx(this.pool, uid, async (c) => {
-      const updated = (
-        await c.query<PersonalAccountTransferRow>(
-          outcome.ok
-            ? `update ops.personal_account_transfers
-                  set status = 'COMPLETED', destination_amount = $2, fee_amount = $3, source_tx_hash = $4, destination_tx_hash = $5, completed_at = now(), updated_at = now()
-                where id = $1
-                returning id, uid, client_request_id, source_account_id, destination_account_id, asset, amount::text, source_decimals,
-                          destination_amount::text, destination_decimals, fee_amount::text, source_network, destination_network,
-                          direction, execution_method, status, provider_ref, source_tx_hash, destination_tx_hash, shielding_tx_hash,
-                          journal_id::text, disclosure_accepted, error_code, error_message, created_at, updated_at, completed_at`
-            : `update ops.personal_account_transfers
-                  set status = 'FAILED', error_code = $2, error_message = $3, updated_at = now()
-                where id = $1
-                returning id, uid, client_request_id, source_account_id, destination_account_id, asset, amount::text, source_decimals,
-                          destination_amount::text, destination_decimals, fee_amount::text, source_network, destination_network,
-                          direction, execution_method, status, provider_ref, source_tx_hash, destination_tx_hash, shielding_tx_hash,
-                          journal_id::text, disclosure_accepted, error_code, error_message, created_at, updated_at, completed_at`,
-          outcome.ok
-            ? [transferId, outcome.destinationAmount, outcome.feeAmount, outcome.sourceTxHash, outcome.destinationTxHash]
-            : [transferId, outcome.errorCode, outcome.errorMessage.slice(0, 240)],
-        )
-      ).rows[0]!;
-      if (outcome.ok) {
-        await enqueueEmail(
-          c,
-          emailJob('PERSONAL_TRANSFER_COMPLETED', { uid }, `personal:transfer:${transferId}:completed`, {
-            transferId,
-            sourceLabel: source.label.slice(0, 80),
-            destinationLabel: destination.label.slice(0, 80),
-            direction: 'CONFIDENTIAL_TO_PUBLIC',
-            units: null,
-            decimals: updated.source_decimals,
-            asset: updated.asset,
-            at: new Date(updated.completed_at ?? Date.now()).toISOString(),
-          }),
+    const opId = personal.withdrawalOperationId(uid, transferId);
+    let inserted: PersonalAccountTransferRow;
+    try {
+      inserted = await withUserTx(this.pool, uid, async (c) => {
+        const row = (
+          await c.query<PersonalAccountTransferRow>(
+            `insert into ops.personal_account_transfers(
+               id, uid, client_request_id, source_account_id, destination_account_id, asset, amount, source_decimals,
+               destination_decimals, fee_amount, source_network, destination_network, direction, execution_method,
+               status, disclosure_accepted, relay_operation_id, withdraw_destination
+             ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0, $10, $11, 'CONFIDENTIAL_TO_PUBLIC', 'CONFIDENTIAL_WITHDRAWAL', 'PROCESSING', true, $12, $13)
+             returning id, uid, client_request_id, source_account_id, destination_account_id, asset, amount::text, source_decimals,
+                       destination_amount::text, destination_decimals, fee_amount::text, source_network, destination_network,
+                       direction, execution_method, status, provider_ref, source_tx_hash, destination_tx_hash, shielding_tx_hash,
+                       journal_id::text, disclosure_accepted, error_code, error_message, relay_operation_id, withdraw_destination,
+                       created_at, updated_at, completed_at`,
+            [
+              transferId,
+              uid,
+              clientRequestId,
+              source.id,
+              destination.id,
+              source.asset,
+              units.toString(),
+              source.asset_decimals,
+              destination.asset_decimals,
+              source.network,
+              destination.network,
+              opId,
+              custody,
+            ],
+          )
+        ).rows[0]!;
+        return row;
+      });
+    } catch (err) {
+      const pgErr = err as { code?: string };
+      if (pgErr.code === '23505' && clientRequestId !== null) {
+        const prior = await withUserTx(this.pool, uid, async (c) =>
+          (
+            await c.query<PersonalAccountTransferRow>(
+              `select id, uid, client_request_id, source_account_id, destination_account_id, asset, amount::text, source_decimals,
+                      destination_amount::text, destination_decimals, fee_amount::text, source_network, destination_network,
+                      direction, execution_method, status, provider_ref, source_tx_hash, destination_tx_hash, shielding_tx_hash,
+                      journal_id::text, disclosure_accepted, error_code, error_message, relay_operation_id, withdraw_destination,
+                      created_at, updated_at, completed_at
+                 from ops.personal_account_transfers where uid = $1 and client_request_id = $2`,
+              [uid, clientRequestId],
+            )
+          ).rows[0],
         );
-      } else {
-        await enqueueEmail(
-          c,
-          emailJob('PERSONAL_TRANSFER_FAILED', { uid }, `personal:transfer:${transferId}:failed`, {
-            transferId,
-            sourceLabel: source.label.slice(0, 80),
-            destinationLabel: destination.label.slice(0, 80),
-            recoveryRequired: false,
-            at: new Date(updated.updated_at).toISOString(),
-          }),
-        );
+        if (prior) {
+          const reconciled = await this.reconcileWithdrawalRow(uid, prior, labels, requestId);
+          return this.toTransferData(reconciled, labels);
+        }
       }
-      return this.toTransferData(updated, labels);
-    });
+      throw err;
+    }
+
+    try {
+      const job = await personal.submitWithdrawal(verifiedCaller, transferId, custody, units, input.withdrawInvocation);
+      if (job.state === 'confirmed' || job.state === 'failed') {
+        const reconciled = await this.reconcileWithdrawalRow(uid, inserted, labels, requestId);
+        return this.toTransferData(reconciled, labels);
+      }
+      return this.toTransferData(inserted, labels);
+    } catch (error) {
+      if (!(await personal.hasRelayJob(opId))) {
+        await personal.failWithdrawal(transferId, 'relay_rejected', 'The transfer could not be submitted. Your confidential balance was not changed.').catch(() => undefined);
+      }
+      this.translatePrivateError(error);
+    }
   }
 
   async retryTransfer(uid: string, transferId: string): Promise<PersonalAccountTransferData> {
@@ -1827,7 +2074,8 @@ export class PersonalAccountsService {
           `select id, uid, client_request_id, source_account_id, destination_account_id, asset, amount::text, source_decimals,
                   destination_amount::text, destination_decimals, fee_amount::text, source_network, destination_network,
                   direction, execution_method, status, provider_ref, source_tx_hash, destination_tx_hash, shielding_tx_hash,
-                  journal_id::text, disclosure_accepted, error_code, error_message, created_at, updated_at, completed_at
+                  journal_id::text, disclosure_accepted, error_code, error_message, relay_operation_id, withdraw_destination,
+                  created_at, updated_at, completed_at
              from ops.personal_account_transfers
             where uid = $1 and id = $2 for update`,
           [uid, transferId],
@@ -1839,12 +2087,19 @@ export class PersonalAccountsService {
       if (row.status === 'COMPLETED') {
         return { done: this.toTransferData(row, labels), row, accounts, labels };
       }
+      if (row.execution_method === 'CONFIDENTIAL_WITHDRAWAL' && row.relay_operation_id && (row.status === 'PENDING' || row.status === 'PROCESSING' || row.status === 'RECOVERY_REQUIRED')) {
+        return { done: null, row, accounts, labels };
+      }
       if (row.status !== 'RECOVERY_REQUIRED') {
         throw appError('CONFLICT', 'transferId');
       }
       return { done: null, row, accounts, labels };
     });
     if (state.done) return state.done;
+    if (state.row.execution_method === 'CONFIDENTIAL_WITHDRAWAL' && state.row.relay_operation_id && this.balances?.service) {
+      const reconciled = await this.reconcileWithdrawalRow(uid, state.row, state.labels);
+      return this.toTransferData(reconciled, state.labels);
+    }
 
     throw appError('SERVICE_PAUSED', 'transferId');
   }

@@ -11,6 +11,9 @@ const TRANSFER_FIELDS: Record<string, number> = {
   r_tilde_aud_s: 32, sigma: 32, v_tilde: 32, v_tilde_aud_r: 32, v_tilde_aud_s: 32,
 };
 const REGISTER_FIELDS: Record<string, number> = { pvk: 64, y: 64 };
+const WITHDRAW_FIELDS: Record<string, number> = {
+  b_tilde: 32, b_tilde_aud_s: 32, c_spend_new: 64, r_e_point: 64, r_tilde_aud_s: 32, sigma: 32,
+};
 
 function scval(value: string): xdr.ScVal {
   try {
@@ -162,7 +165,26 @@ export interface ShieldCheck extends AuthCheck {
 
 function i128(value: xdr.ScVal): bigint {
   if (value.type !== 'scvI128') throw new InvalidPayment('expected an amount');
-  return (BigInt(value.i128.hi) << 64n) | BigInt(value.i128.lo);
+  return (BigInt(value.i128.hi) << 64n) + BigInt.asUintN(64, BigInt(value.i128.lo));
+}
+
+export interface WithdrawCheck extends AuthCheck {
+  token: string;
+  to: string;
+  units: bigint;
+}
+
+export function checkWithdraw(request: InvocationRequest, check: WithdrawCheck): void {
+  if (request.contract !== check.token || request.fn !== 'withdraw') throw new InvalidPayment('not a withdrawal');
+  if (request.args.length !== 4) throw new InvalidPayment('wrong argument count');
+  if (check.units <= 0n) throw new InvalidPayment('invalid withdrawal amount');
+  const [from, to, amount, data] = request.args.map(scval) as [xdr.ScVal, xdr.ScVal, xdr.ScVal, xdr.ScVal];
+  if (address(from) !== check.account) throw new InvalidPayment('withdrawal from another account');
+  if (address(to) !== check.to) throw new InvalidPayment('withdrawal to wrong destination');
+  const units = i128(amount);
+  if (units <= 0n || units !== check.units) throw new InvalidPayment('wrong withdrawal amount');
+  envelope(data, WITHDRAW_FIELDS);
+  checkAuth(request, check);
 }
 
 export function checkShield(request: InvocationRequest, check: ShieldCheck): void {

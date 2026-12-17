@@ -31,12 +31,14 @@ CREATE TABLE IF NOT EXISTS personal_payments (
   operation_id TEXT PRIMARY KEY,
   sender_uid TEXT NOT NULL,
   client_id TEXT NOT NULL,
-  kind TEXT NOT NULL CHECK (kind IN ('transfer', 'merge')),
+  kind TEXT NOT NULL CHECK (kind IN ('transfer', 'merge', 'withdraw')),
   recipient_uid TEXT,
   created_at TIMESTAMPTZ NOT NULL,
   UNIQUE (sender_uid, client_id),
   CHECK ((kind = 'transfer') = (recipient_uid IS NOT NULL))
 );
+ALTER TABLE personal_payments DROP CONSTRAINT IF EXISTS personal_payments_kind_check;
+ALTER TABLE personal_payments ADD CONSTRAINT personal_payments_kind_check CHECK (kind IN ('transfer', 'merge', 'withdraw'));
 ALTER TABLE personal_payments ADD COLUMN IF NOT EXISTS request_id TEXT;
 ALTER TABLE personal_payments ADD COLUMN IF NOT EXISTS request_closed_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS personal_payments_open_requests ON personal_payments (created_at) WHERE request_id IS NOT NULL AND request_closed_at IS NULL;

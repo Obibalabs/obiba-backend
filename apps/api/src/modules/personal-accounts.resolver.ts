@@ -1,4 +1,7 @@
 import { Args, Context, Field, ID, InputType, Int, Mutation, ObjectType, Query, Resolver } from '@nestjs/graphql';
+import { parseInvocation } from '@obiba/confidential';
+import { appError } from '../errors';
+import { InvocationInput } from '../graphql/types';
 import { RateLimit } from '../security/decorators';
 import { identityOf, type ObibaRequest } from '../security/request';
 import { PersonalAccountsService, type PersonalAccountType } from './personal-accounts.service';
@@ -160,6 +163,7 @@ export class PersonalTransferQuote {
   @Field() sufficientBalance!: boolean;
   @Field() requiresDisclosure!: boolean;
   @Field(() => String, { nullable: true }) disclosureText!: string | null;
+  @Field(() => String, { nullable: true }) withdrawDestination!: string | null;
 }
 
 @ObjectType()
@@ -236,6 +240,7 @@ export class InitiatePersonalTransferInput {
   @Field() amount!: string;
   @Field({ defaultValue: false }) disclosureAccepted?: boolean;
   @Field(() => String, { nullable: true }) clientRequestId?: string | null;
+  @Field(() => InvocationInput, { nullable: true }) withdrawInvocation?: InvocationInput | null;
 }
 
 @Resolver()
@@ -399,8 +404,26 @@ export class PersonalAccountsResolver {
     @Context('req') req: ObibaRequest,
     @Args('input') input: InitiatePersonalTransferInput,
   ): Promise<PersonalAccountTransfer> {
-    const { uid } = identityOf(req);
-    return this.service.initiateTransfer(uid, input, req.requestId);
+    const id = identityOf(req);
+    let withdrawInvocation = null;
+    if (input.withdrawInvocation) {
+      try {
+        withdrawInvocation = parseInvocation({
+          contract: input.withdrawInvocation.contract,
+          fn: input.withdrawInvocation.fn,
+          args: input.withdrawInvocation.args,
+          auth: input.withdrawInvocation.auth,
+        });
+      } catch {
+        throw appError('BAD_INPUT', 'withdrawInvocation');
+      }
+    }
+    return this.service.initiateTransfer(
+      id.uid,
+      { ...input, withdrawInvocation },
+      req.requestId,
+      { uid: id.uid, email: id.email, emailVerified: id.emailVerified, authTime: id.authTime },
+    );
   }
 
   @Mutation(() => PersonalAccountTransfer)

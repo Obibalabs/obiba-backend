@@ -653,6 +653,7 @@ input InitiatePersonalTransferInput {
   destinationAccountId: ID!
   disclosureAccepted: Boolean! = false
   sourceAccountId: ID!
+  withdrawInvocation: InvocationInput
 }
 
 type PersonalAccountBalance {
@@ -870,6 +871,7 @@ type PersonalTransferQuote {
   sufficientBalance: Boolean!
   supported: Boolean!
   unavailableReason: String
+  withdrawDestination: String
 }
 
 type DirectDeposit {

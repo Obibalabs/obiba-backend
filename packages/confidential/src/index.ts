@@ -10,6 +10,7 @@ import { SorobanPersonalChain } from './personal/chain';
 import { PgPendingLedger } from './personal/pending';
 import { PgRequestLedger } from './personal/requests';
 import { PERSONAL_DEFAULTS, PersonalAccounts } from './personal/service';
+import { PgWithdrawalLedger } from './personal/withdrawals';
 import { StellarWallets, WALLET_DEFAULTS } from './personal/wallet';
 import { SorobanWalletChain, resolveWalletAsset } from './personal/wallet-chain';
 import { BOUND_FUNCTIONS, DEFAULT_OPTIONS, Relayer } from './relayer';
@@ -28,7 +29,7 @@ export type { VerifiedCaller } from './business/identity';
 export { PersonalAccounts } from './personal/service';
 export { StellarWallets } from './personal/wallet';
 export type { IncomingView, RouteCandidate, RouteQuote, RouteState, ShieldDraft, TrustlineDraft, WalletStatusView } from './personal/wallet';
-export type { KeyBackupView, PaymentView, PendingClaimView, PendingTargetView, PendingView, PrivateAccountView, RecipientView, WalletEvent, WalletView } from './personal/service';
+export type { KeyBackupView, PaymentView, PendingClaimView, PendingTargetView, PendingView, PrivateAccountView, RecipientView, WalletEvent, WalletView, WithdrawalReconcileOutcome } from './personal/service';
 export type { PendingListItem, PendingState } from './personal/pending';
 export { RelayRejected } from './relayer';
 export type { InvocationRequest } from './soroban';
@@ -40,7 +41,7 @@ export function isStellarAccount(value: string): boolean {
 
 export const PASSPHRASES = { testnet: 'Test SDF Network ; September 2015', local: 'Standalone Network ; February 2017' } as const;
 
-export const PERSONAL_FUNCTIONS = ['register', 'confidential_transfer', 'merge', 'deposit'];
+export const PERSONAL_FUNCTIONS = ['register', 'confidential_transfer', 'merge', 'deposit', 'withdraw'];
 
 export interface PersonalServiceOptions {
   databaseUrl: string;
@@ -132,7 +133,10 @@ export function openPersonalService(o: PersonalServiceOptions): PersonalService 
   });
   const directory = new PgLiveDirectory(bridge);
   const personal = new PersonalAccounts(db, directory, chain, relayer,
-    { ...PERSONAL_DEFAULTS, token: o.token, passphrase: o.passphrase, groupId: o.groupId, now }, new PgRequestLedger(bridge), new PgPendingLedger(bridge));
+    {
+      ...PERSONAL_DEFAULTS, token: o.token, passphrase: o.passphrase, groupId: o.groupId, now,
+      onActivated: async (uid) => { await bridge.query('select bridge.wake_user_shields($1)', [uid]); },
+    }, new PgRequestLedger(bridge), new PgPendingLedger(bridge), new PgWithdrawalLedger(bridge));
   const team = new Team(db, directory, { ...TEAM_DEFAULTS, now, appOrigin: o.appOrigin, anyAccount: payrollFunding() === 'treasury' });
   const payroll = new Payroll(team, relayer, NO_PROVER, { fire: async () => undefined }, { now, token: o.token, batchSize: 8, maxUnits: 10n ** 12n, funding: payrollFunding() });
   const desk = new PayrollDesk(team, payroll, new PayrollSchedules(team, now, { token: o.token, policy: payroll }), relayer);

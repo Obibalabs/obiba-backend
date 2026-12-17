@@ -11,7 +11,8 @@ import { TEST_MONEY_UNITS, TESTNET_PASSPHRASE } from './faucet';
 import { verifyRequestAmount } from './request-proof';
 import type { PendingLedger, PendingListItem, PendingState } from './pending';
 import type { RequestLedger } from './requests';
-import { InvalidPayment, checkMerge, checkRegister, checkTransfer } from './validate';
+import { InvalidPayment, checkMerge, checkRegister, checkTransfer, checkWithdraw } from './validate';
+import type { WithdrawalLedger } from './withdrawals';
 
 export const DEPOSIT_COUNTERPARTY = ':deposit';
 
@@ -32,6 +33,7 @@ export interface PersonalOptions {
   pendingRecoverySeconds: number;
   pendingSenderGraceSeconds: number;
   pendingSenderRemindSeconds: number;
+  onActivated?: (uid: string) => Promise<void>;
 }
 
 export const PERSONAL_DEFAULTS = {
@@ -111,11 +113,13 @@ export interface RecipientView {
 
 export interface PaymentView {
   operationId: string;
-  kind: 'transfer' | 'merge';
+  kind: 'transfer' | 'merge' | 'withdraw';
   state: 'queued' | 'submitted' | 'confirmed' | 'failed';
   txHash: string | null;
   requestId: string | null;
 }
+
+export type WithdrawalReconcileOutcome = 'pending' | 'completed' | 'failed' | 'recovery';
 
 export interface KeyBackupView {
   credentialId: string;
@@ -164,6 +168,13 @@ function topicAddress(topic: string): string | null {
   }
 }
 
+function withdrawalError(lastError: string | null): { code: string; message: string } {
+  if (lastError && /InvalidProof|simulation failed/i.test(lastError)) {
+    return { code: 'withdrawal_rejected', message: 'The withdrawal could not be verified on-chain. Your confidential balance was not changed.' };
+  }
+  return { code: 'withdrawal_failed', message: 'The transfer did not go through. Your confidential balance was not changed.' };
+}
+
 export class PersonalAccounts {
   constructor(
     private readonly db: Pool,
@@ -173,6 +184,7 @@ export class PersonalAccounts {
     private readonly opts: PersonalOptions,
     private readonly requests: RequestLedger | null = null,
     private readonly pending: PendingLedger | null = null,
+    private readonly withdrawals: WithdrawalLedger | null = null,
   ) {}
 
   async requestTestMoney(caller: VerifiedCaller): Promise<TestMoneyView> {
@@ -239,11 +251,27 @@ export class PersonalAccounts {
     const profile = await this.directory.profile(caller.uid);
     if (!profile || !profile.active) throw suspicious(4202);
     const view = await this.tx(async (c) => {
-      const existing = await c.query('SELECT state, account, spending_key, viewing_key, auditor_id FROM personal_accounts WHERE uid = $1 FOR UPDATE', [caller.uid]);
+      const existing = await c.query('SELECT state, account, spending_key, viewing_key, auditor_id, failure FROM personal_accounts WHERE uid = $1 FOR UPDATE', [caller.uid]);
       const row = existing.rows[0];
       if (row) {
         if (row.account !== input.account || row.spending_key !== input.spendingKey || row.viewing_key !== input.viewingKey) {
           throw new BusinessError('ALREADY_SET_UP', 'Your private balance is set up on another device');
+        }
+        if (row.state === 'failed' && row.failure !== 'auditor') {
+          const now = this.opts.now();
+          await c.query(
+            `UPDATE personal_accounts
+                SET state = 'awaiting_registration',
+                    attempts = 0,
+                    failure = NULL,
+                    register_request = NULL,
+                    register_operation = NULL,
+                    next_run_at = to_timestamp($2),
+                    updated_at = to_timestamp($2)
+              WHERE uid = $1`,
+            [caller.uid, now],
+          );
+          return { state: 'awaiting_registration' as const, account: row.account as string, auditorId: Number(row.auditor_id) };
         }
         return { state: row.state as PersonalState, account: row.account as string, auditorId: Number(row.auditor_id) };
       }
@@ -275,14 +303,28 @@ export class PersonalAccounts {
       const row = rows[0];
       if (!row) throw notReady();
       const view = { state: row.state as PersonalState, account: row.account as string, auditorId: Number(row.auditor_id) };
-      if (row.state !== 'awaiting_registration') return view;
+      const retryableFailed = row.state === 'failed' && row.failure !== 'auditor';
+      if (row.state !== 'awaiting_registration' && !retryableFailed) return view;
       this.validated(() => checkRegister(request, {
         token: this.opts.token, account: row.account, auditorId: Number(row.auditor_id),
         spendingKey: row.spending_key, viewingKey: row.viewing_key, latestLedger, passphrase: this.opts.passphrase,
       }));
       const now = this.opts.now();
       await c.query(
-        "UPDATE personal_accounts SET state = 'provisioning', register_request = $2, registered_at = to_timestamp($3), next_run_at = to_timestamp($3), updated_at = to_timestamp($3) WHERE uid = $1",
+        `UPDATE personal_accounts
+            SET state = 'provisioning',
+                register_request = $2,
+                register_operation = NULL,
+                attempts = 0,
+                failure = NULL,
+                registered_at = to_timestamp($3),
+                next_run_at = CASE
+                  WHEN prepared_at IS NULL AND next_run_at > to_timestamp($3)
+                    THEN LEAST(next_run_at, to_timestamp($3 + 30))
+                  ELSE to_timestamp($3)
+                END,
+                updated_at = to_timestamp($3)
+          WHERE uid = $1`,
         [caller.uid, JSON.stringify(request), now],
       );
       return { ...view, state: 'provisioning' as const };
@@ -292,7 +334,7 @@ export class PersonalAccounts {
   async provision(limit = 5): Promise<number> {
     const now = this.opts.now();
     const { rows } = await this.db.query(
-      `UPDATE personal_accounts SET next_run_at = to_timestamp($2 + 120), updated_at = to_timestamp($2)
+      `UPDATE personal_accounts SET next_run_at = to_timestamp($2 + 30), updated_at = to_timestamp($2)
         WHERE uid IN (SELECT uid FROM personal_accounts
                        WHERE (state IN ('provisioning', 'registering') OR (state = 'awaiting_registration' AND prepared_at IS NULL))
                          AND next_run_at <= to_timestamp($2)
@@ -309,7 +351,7 @@ export class PersonalAccounts {
         await this.db.query(
           `UPDATE personal_accounts SET attempts = $2, state = CASE WHEN $3 THEN 'failed' ELSE state END, failure = CASE WHEN $3 THEN 'provisioning' ELSE failure END,
                   next_run_at = to_timestamp($4), updated_at = to_timestamp($5) WHERE uid = $1`,
-          [row.uid, attempts, failed, this.opts.now() + Math.min(300, 5 * 2 ** attempts), this.opts.now()],
+          [row.uid, attempts, failed, this.opts.now() + Math.min(60, 2 * 2 ** attempts), this.opts.now()],
         );
       }
     }
@@ -349,25 +391,48 @@ export class PersonalAccounts {
 
   private async step(row: Record<string, any>): Promise<void> {
     const account: string = row.account;
+    const auditorId = Number(row.auditor_id);
     if (row.state === 'registering') {
       const job = await this.relayer.job(row.register_operation);
       if (job?.state === 'confirmed') return this.mark(row.uid, 'active', null);
       if (job?.state === 'failed') return this.mark(row.uid, 'failed', 'registration');
-      await this.db.query('UPDATE personal_accounts SET next_run_at = to_timestamp($2) WHERE uid = $1', [row.uid, this.opts.now() + 2]);
+      await this.db.query('UPDATE personal_accounts SET next_run_at = to_timestamp($2) WHERE uid = $1', [row.uid, this.opts.now() + 1]);
       return;
     }
     const preparedAt = row.prepared_at === null ? null : Number(row.prepared_at);
+    let state: PersonalState = row.state;
+    let registerRequest = row.register_request as InvocationRequest | null;
     if (preparedAt === null) {
       if (!(await this.prepare(row))) return;
+      const latest = await this.db.query<{ state: PersonalState; register_request: InvocationRequest | null }>(
+        'SELECT state, register_request FROM personal_accounts WHERE uid = $1',
+        [row.uid],
+      );
+      if (latest.rows[0]) {
+        state = latest.rows[0].state;
+        registerRequest = latest.rows[0].register_request;
+      }
     } else if (this.opts.now() - preparedAt > this.opts.allowanceLedgers * 4) {
-      await this.allowIfNeeded(account, Number(row.auditor_id));
+      await this.allowIfNeeded(account, auditorId);
     }
-    if (row.state === 'awaiting_registration') return;
-    const opId = operationId('pr', row.uid, account);
-    await this.relayer.submit(opId, row.register_request as InvocationRequest, { kind: 'user', id: row.uid, account });
+    if (state !== 'provisioning' || !registerRequest) return;
+    const onChain = await this.chain.confidentialAccount(account).catch(() => null);
+    if (onChain && onChain.auditorId === auditorId) {
+      return this.mark(row.uid, 'active', null);
+    }
+    const baseOpId = operationId('pr', row.uid, account);
+    const prior = await this.relayer.job(baseOpId);
+    if (prior?.state === 'confirmed') {
+      return this.mark(row.uid, 'active', null);
+    }
+    const opId =
+      prior?.state === 'failed'
+        ? operationId('pr', row.uid, `${account}:${createHash('sha256').update(JSON.stringify(registerRequest)).digest('hex').slice(0, 16)}`)
+        : baseOpId;
+    await this.relayer.submit(opId, registerRequest, { kind: 'user', id: row.uid, account });
     await this.db.query(
       "UPDATE personal_accounts SET state = 'registering', register_operation = $2, next_run_at = to_timestamp($3), updated_at = to_timestamp($3) WHERE uid = $1",
-      [row.uid, opId, this.opts.now() + 2],
+      [row.uid, opId, this.opts.now() + 1],
     );
   }
 
@@ -376,7 +441,10 @@ export class PersonalAccounts {
       "UPDATE personal_accounts SET state = $2, failure = $3, updated_at = to_timestamp($4), active_at = CASE WHEN $2 = 'active' THEN to_timestamp($4) ELSE active_at END WHERE uid = $1",
       [uid, state, failure, this.opts.now()],
     );
-    if (state === 'active' && this.pending) await this.pending.promote(uid, this.opts.now());
+    if (state === 'active') {
+      if (this.pending) await this.pending.promote(uid, this.opts.now());
+      if (this.opts.onActivated) await this.opts.onActivated(uid).catch(() => undefined);
+    }
   }
 
   async wallet(caller: VerifiedCaller, after: string | null = null): Promise<WalletView | null> {
@@ -418,15 +486,43 @@ export class PersonalAccounts {
     }
     const handles = await this.handles([...others]);
     const deposits = await this.depositSources([...others]);
+    const depositHashes = [...new Set(rows.filter((r) => (r.topics as string[]).some((t) => {
+      const a = topicAddress(t);
+      return Boolean(a && a !== base.account && deposits.has(a));
+    })).map((r) => r.tx_hash as string))];
+    const creditTags = await this.shieldCreditTags(caller.uid, depositHashes);
     return {
       ...base, latestLedger, auditorKey, spendingKey: chain.spendingKey, viewingKey: chain.viewingKey, spendable: chain.spendable, receiving: chain.receiving,
       hasMore,
       events: rows.map((r) => {
         const other = (r.topics as string[]).map(topicAddress).find((a) => a && a !== base.account) ?? null;
-        const counterparty = other ? (deposits.has(other) ? DEPOSIT_COUNTERPARTY : handles.get(other) ?? null) : null;
+        const counterparty = other ? (deposits.has(other) ? (creditTags.get(r.tx_hash) ?? DEPOSIT_COUNTERPARTY) : handles.get(other) ?? null) : null;
         return { id: r.id, ledger: Number(r.ledger), topics: r.topics, value: r.value, txHash: r.tx_hash, closedAt: Number(r.closed_at), counterparty };
       }),
     };
+  }
+
+  private async shieldCreditTags(uid: string, txHashes: string[]): Promise<Map<string, string>> {
+    const out = new Map<string, string>();
+    if (txHashes.length === 0) return out;
+    const { rows } = await this.db.query<{ tx_hash: string; kind: string; deposit_id: string }>(
+      `SELECT b.tx_hash, c.kind, c.deposit_id::text AS deposit_id
+         FROM shield_credits c
+         JOIN shield_batches b ON b.id = c.batch_id
+        WHERE to_regclass('shield_credits') IS NOT NULL
+          AND to_regclass('shield_batches') IS NOT NULL
+          AND c.uid = $1
+          AND b.tx_hash = ANY($2::text[])`,
+      [uid, txHashes],
+    ).catch((error: { code?: string }) => {
+      if (error.code === '42P01') return { rows: [] as Array<{ tx_hash: string; kind: string; deposit_id: string }> };
+      throw error;
+    });
+    for (const r of rows) {
+      if (r.kind === 'payroll') out.set(r.tx_hash, `:payroll:${r.deposit_id}`);
+      else if (r.kind === 'move' && !out.has(r.tx_hash)) out.set(r.tx_hash, `:move:${r.deposit_id}`);
+    }
+    return out;
   }
 
   private async depositSources(accounts: string[]): Promise<Set<string>> {
@@ -700,8 +796,75 @@ export class PersonalAccounts {
     return rows.length;
   }
 
-  private async relay(caller: VerifiedCaller, clientId: string, kind: 'transfer' | 'merge', account: string, recipientUid: string | null, request: InvocationRequest, requestId: string | null): Promise<PaymentView> {
-    const opId = operationId(kind === 'transfer' ? 'pt' : 'pm', caller.uid, clientId);
+  withdrawalOperationId(uid: string, transferId: string): string {
+    return operationId('pw', uid, transferId);
+  }
+
+  async validateWithdrawal(caller: VerifiedCaller, to: string, units: bigint, request: InvocationRequest): Promise<string> {
+    if (!StrKey.isValidEd25519PublicKey(to) || units <= 0n) throw suspicious(4214);
+    const [account, latestLedger] = await Promise.all([this.active(caller), this.chain.latestLedger()]);
+    this.validated(() => checkWithdraw(request, { token: this.opts.token, account, to, units, latestLedger, passphrase: this.opts.passphrase }));
+    return account;
+  }
+
+  async submitWithdrawal(caller: VerifiedCaller, transferId: string, to: string, units: bigint, request: InvocationRequest): Promise<PaymentView> {
+    if (!CLIENT_ID.test(transferId)) throw suspicious(4214);
+    const account = await this.validateWithdrawal(caller, to, units, request);
+    return this.relay(caller, transferId, 'withdraw', account, null, request, null);
+  }
+
+  async hasRelayJob(opId: string): Promise<boolean> {
+    return Boolean(await this.relayer.job(opId));
+  }
+
+  async failWithdrawal(transferId: string, reason: string, message: string | null = null): Promise<string> {
+    if (!this.withdrawals) return 'NOT_FOUND';
+    return this.withdrawals.fail(transferId, reason, message);
+  }
+
+  async reconcileWithdrawal(transferId: string, opId: string): Promise<WithdrawalReconcileOutcome> {
+    if (!this.withdrawals) return 'pending';
+    const job = await this.relayer.job(opId);
+    if (!job) return 'pending';
+    if (job.state === 'confirmed' && job.txHash) {
+      const outcome = await this.withdrawals.complete(transferId, job.txHash);
+      if (outcome === 'OK') return 'completed';
+      if (outcome === 'RECOVERY_REQUIRED') return 'recovery';
+      return 'pending';
+    }
+    if (job.state === 'failed') {
+      const err = withdrawalError(job.lastError);
+      await this.withdrawals.fail(transferId, err.code, err.message);
+      return 'failed';
+    }
+    return 'pending';
+  }
+
+  async settleWithdrawals(limit = 20): Promise<number> {
+    if (!this.withdrawals) return 0;
+    const now = this.opts.now();
+    const rows = await this.withdrawals.open(limit);
+    let settled = 0;
+    for (const row of rows) {
+      const job = await this.relayer.job(row.relayOperationId);
+      if (job?.state === 'confirmed' && job.txHash) {
+        const outcome = await this.withdrawals.complete(row.transferId, job.txHash);
+        if (outcome === 'OK' || outcome === 'RECOVERY_REQUIRED') settled++;
+      } else if (job?.state === 'failed') {
+        const err = withdrawalError(job.lastError);
+        const outcome = await this.withdrawals.fail(row.transferId, err.code, err.message);
+        if (outcome === 'OK') settled++;
+      } else if (!job && now - row.updatedAt >= 60) {
+        const outcome = await this.withdrawals.fail(row.transferId, 'submission_interrupted', 'The transfer was interrupted before submission. Your confidential balance was not changed.');
+        if (outcome === 'OK') settled++;
+      }
+    }
+    return settled;
+  }
+
+  private async relay(caller: VerifiedCaller, clientId: string, kind: 'transfer' | 'merge' | 'withdraw', account: string, recipientUid: string | null, request: InvocationRequest, requestId: string | null): Promise<PaymentView> {
+    const prefix = kind === 'transfer' ? 'pt' : kind === 'merge' ? 'pm' : 'pw';
+    const opId = operationId(prefix, caller.uid, clientId);
     await this.db.query(
       `INSERT INTO personal_payments (operation_id, sender_uid, client_id, kind, recipient_uid, request_id, created_at)
        VALUES ($1, $2, $3, $4, $5, $6, to_timestamp($7)) ON CONFLICT (operation_id) DO NOTHING`,

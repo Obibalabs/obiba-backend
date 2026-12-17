@@ -53,7 +53,7 @@ export const RULES: Record<string, Rule> = {
   commerce_write: { points: 30, duration: 60, key: 'uid', onStoreFailure: 'deny' },
   invoice_pay_quote: { points: 10, duration: 60, key: 'ip', onStoreFailure: 'deny' },
   sandbox: { points: 30, duration: 60, key: 'uid', onStoreFailure: 'allow' },
-  private_setup: { points: 10, duration: 3_600, key: 'uid', onStoreFailure: 'deny' },
+  private_setup: { points: 30, duration: 3_600, key: 'uid', onStoreFailure: 'deny' },
   private_merge: { points: 60, duration: 3_600, key: 'uid', onStoreFailure: 'deny' },
   private_claim: { points: 20, duration: 3_600, key: 'uid', onStoreFailure: 'deny' },
   test_money: { points: 10, duration: 3_600, key: 'uid', onStoreFailure: 'deny' },

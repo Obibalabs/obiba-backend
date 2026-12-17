@@ -38,6 +38,7 @@ import { PERSONAL_SCHEMA } from '../personal/schema';
 import { PERSONAL_DEFAULTS, PersonalAccounts, importAuditorKeys } from '../personal/service';
 import { PgRequestLedger } from '../personal/requests';
 import { DepositShielding, SHIELD_DEFAULTS, SHIELD_SCHEMA } from '../personal/shielding';
+import { PgWithdrawalLedger } from '../personal/withdrawals';
 
 const COMPONENTS = ['relayer', 'indexer', 'monitor', 'archive', 'deadman', 'business'] as const;
 const DEFAULT_COMPONENTS = ['relayer', 'indexer', 'monitor', 'archive', 'deadman'];
@@ -329,11 +330,15 @@ async function main(): Promise<void> {
         if (p.pool) await importAuditorKeys(db, JSON.parse(readFileSync(p.pool, 'utf8')));
         const chain = new SorobanPersonalChain(new stellarRpc.Server(p.rpcUrl, { allowHttp: p.rpcUrl.startsWith('http:') }), cfg.passphrase, cfg.token, cfg.auditor,
           { funder: p.funder, registrar: p.registrar, owner: p.owner });
-        personal = new PersonalAccounts(db, directory, chain, submitter, { ...PERSONAL_DEFAULTS, token: cfg.token, passphrase: cfg.passphrase, groupId: p.groupId, now }, new PgRequestLedger(live), new PgPendingLedger(live));
+        personal = new PersonalAccounts(db, directory, chain, submitter, {
+          ...PERSONAL_DEFAULTS, token: cfg.token, passphrase: cfg.passphrase, groupId: p.groupId, now,
+          onActivated: async (uid) => { await live!.query('select bridge.wake_user_shields($1)', [uid]); },
+        }, new PgRequestLedger(live), new PgPendingLedger(live), new PgWithdrawalLedger(live));
         const accounts = personal;
         launch('business', cfg.pollMs, () => accounts.provision());
         launch('business', cfg.pollMs, () => accounts.settleRequests());
         launch('business', cfg.pollMs, () => accounts.sweepPending());
+        launch('business', cfg.pollMs, () => accounts.settleWithdrawals());
         const walletServer = new stellarRpc.Server(p.rpcUrl, { allowHttp: p.rpcUrl.startsWith('http:') });
         const walletAsset = await resolveWalletAsset(walletServer, cfg.passphrase, cfg.token, p.funder.publicKey());
         if (walletAsset.sac !== cfg.underlyingAsset) throw new ConfigurationError('Wallet asset does not match the manifest');

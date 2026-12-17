@@ -232,14 +232,18 @@ export class Relayer {
       await this.alerts.fire({ rule: 'relayer_gave_up', severity: 'page', summary: 'A relay job exhausted its attempts', metrics: { attempts: job.attempt }, at: this.opts.now() });
       return;
     }
-    let balance: bigint;
-    try {
-      balance = await this.rpc.call((r) => r.balance(this.opts.source));
-    } catch {
+    const [balRes, seqRes, ledgerRes, prevRes] = await Promise.allSettled([
+      this.rpc.call((r) => r.balance(this.opts.source)),
+      this.rpc.call((r) => r.sequence(this.opts.source)),
+      this.rpc.call((r) => r.latestLedger()),
+      this.db.query('SELECT max(max_time) AS m FROM relay_attempts WHERE operation_id = $1', [job.operationId]),
+    ]);
+    if (balRes.status === 'rejected') {
       await this.alerts.fire({ rule: 'relayer_rpc_down', severity: 'page', summary: 'No RPC provider answered the relayer', metrics: {}, at: this.opts.now() });
       await this.update(job.operationId, { next_run_at: this.later(this.backoff(job.attempt)), last_error: 'RPC unavailable' });
       return;
     }
+    const balance = balRes.value;
     if (balance < this.opts.feeFloor) {
       await this.alerts.fire({
         rule: 'relayer_fee_low',
@@ -255,11 +259,12 @@ export class Relayer {
     let maxTime: number;
     let base = 0n;
     try {
-      const [current, ledger, previous] = await Promise.all([
-        this.rpc.call((r) => r.sequence(this.opts.source)),
-        this.rpc.call((r) => r.latestLedger()),
-        this.db.query('SELECT max(max_time) AS m FROM relay_attempts WHERE operation_id = $1', [job.operationId]),
-      ]);
+      if (seqRes.status === 'rejected') throw seqRes.reason;
+      if (ledgerRes.status === 'rejected') throw ledgerRes.reason;
+      if (prevRes.status === 'rejected') throw prevRes.reason;
+      const current = seqRes.value;
+      const ledger = ledgerRes.value;
+      const previous = prevRes.value;
       const fetched = BigInt(current);
       base = this.submittedSequence !== null && this.submittedSequence > fetched ? this.submittedSequence : fetched;
       const sequence = base.toString();

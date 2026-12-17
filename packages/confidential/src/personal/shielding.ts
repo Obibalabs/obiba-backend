@@ -363,8 +363,9 @@ export class DepositShielding {
       const ready = view && view.state === 'active' && ACCOUNT.test(view.account) ? await this.chain.confidentialAccount(view.account).catch(() => null) : null;
       if (!view || !ready) {
         const reason = view ? 'account_setup' : 'account_missing';
+        const retrySeconds = reason === 'account_setup' ? Math.min(this.opts.notReadyRetrySeconds, 10) : this.opts.notReadyRetrySeconds;
         if (this.opts.now() - Number(row.created) > this.opts.payrollExpirySeconds) await this.live.query('select bridge.fail_payroll_shield($1, $2)', [row.payout_id, 'account_not_ready']);
-        else await this.live.query('select bridge.defer_payroll_shield($1, $2, $3)', [row.payout_id, reason, this.opts.notReadyRetrySeconds]);
+        else await this.live.query('select bridge.defer_payroll_shield($1, $2, $3)', [row.payout_id, reason, retrySeconds]);
         continue;
       }
       if (!covered) {
