@@ -85,7 +85,10 @@ export class AccountCallRunner {
       if (call?.method === 'remove_device' && status === 'SETTLED') await settleDeviceRemove(c, uid, callId, call.args_b64);
       if (call?.method === 'cancel_recovery' && status === 'SETTLED') await settleDeviceCancel(c, uid, callId);
     });
-    await publishUserEvents(this.publisher, [{ uid, kind: 'account', id: callId, status: `CALL_${status}` }]);
+    await publishUserEvents(this.publisher, [
+      { uid, kind: 'account', id: callId, status: `CALL_${status}` },
+      ...(status === 'SETTLED' ? [{ uid, kind: 'notification' as const, id: callId, status: 'SECURITY' }] : []),
+    ]);
     return status === 'SETTLED' ? 'settled' : 'failed';
   }
 }

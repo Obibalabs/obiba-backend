@@ -34,7 +34,7 @@ export class TransactionView {
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 const PENDING_OPS = ['COSIGNED', 'SUBMITTED', 'RELAYED', 'UNKNOWN'];
-const PENDING_DEPOSITS = ['AWAITING_DEPOSIT', 'DETECTED', 'CONVERTING', 'INCOMPLETE', 'REFUND_PENDING', 'VERIFYING_SETTLEMENT', 'REVIEW_REQUIRED'];
+const PENDING_DEPOSITS = ['AWAITING_DEPOSIT', 'DETECTED', 'CONVERTING', 'REFUND_PENDING', 'VERIFYING_SETTLEMENT', 'SHIELDING_PENDING', 'REVIEW_REQUIRED'];
 const PENDING_WITHDRAWALS = ['SUBMITTED', 'SENT', 'PROCESSING', 'VERIFYING', 'REVIEW_REQUIRED'];
 
 @Resolver()
@@ -84,10 +84,17 @@ export class ActivityResolver {
            select op_id as id, case when kind = 'PayInvoice' then 'INVOICE_PAYMENT' else 'TRANSFER' end as kind, status,
                   amount::text, receiver as counterparty, created_at
              from ops.prepared_ops p
-            where status = any($1) and not exists (select 1 from ops.withdrawals w where w.op_id = p.op_id)
+            where status = any($1)
+              and not exists (select 1 from ops.withdrawals w where w.op_id = p.op_id)
+              and not (status = 'COSIGNED' and created_at < now() - interval '15 minutes')
+              and not (status in ('SUBMITTED', 'RELAYED', 'UNKNOWN') and updated_at < now() - interval '2 hours')
            union all
            select id::text, 'DEPOSIT', status, min_amount_out::text, origin_asset, created_at
-             from ops.deposits where status = any($2) and business_id is null
+             from ops.deposits
+            where status = any($2)
+              and business_id is null
+              and checkout_id is null
+              and not (status = 'AWAITING_DEPOSIT' and (created_at < now() - interval '30 minutes' or (deadline is not null and deadline < now())))
            union all
            select id::text, 'WITHDRAWAL', status, amount_in::text, recipient, created_at
              from ops.withdrawals where status = any($3)

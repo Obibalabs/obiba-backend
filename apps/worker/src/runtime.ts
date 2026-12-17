@@ -260,6 +260,8 @@ export class WorkerRuntime {
       { appOrigin: cfg.APP_ORIGIN, assetOrigin: cfg.MAIL_ASSET_ORIGIN ?? cfg.APP_ORIGIN, supportEmail: cfg.MAIL_REPLY_TO },
       cfg.IDP_PROJECT_ID ? new FirebaseAccountLinks(initializeApp({ projectId: cfg.IDP_PROJECT_ID }, `obiba-worker-${process.pid}`), cfg.APP_ORIGIN) : null,
       this.log,
+      () => Date.now(),
+      this.redis,
     );
     this.sandbox = new SandboxSettler(this.pool, cfg.SANDBOX_SETTLE_SECONDS, this.log, this.redis);
     this.calls = new AccountCallRunner(

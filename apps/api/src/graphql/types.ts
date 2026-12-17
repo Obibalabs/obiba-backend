@@ -593,6 +593,15 @@ export class PrivateWallet extends PrivateAccount {
 }
 
 @ObjectType()
+export class PrivateKeyBackup {
+  @Field() credentialId!: string;
+  @Field() account!: string;
+  @Field() wrappedSecret!: string;
+  @Field() iv!: string;
+  @Field(() => Int) updatedAt!: number;
+}
+
+@ObjectType()
 export class PrivateRecipient {
   @Field() handle!: string;
   @Field() displayName!: string;

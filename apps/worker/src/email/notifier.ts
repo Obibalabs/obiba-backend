@@ -2,11 +2,11 @@ import { createHash } from 'node:crypto';
 import type { Pool } from 'pg';
 import type { Logger } from 'pino';
 import { withTx } from '@obiba/db';
-import { emailJob, enqueueEmail, type EmailKind, type EmailPayloads, type NotifyEmailJob } from '@obiba/domain';
+import { emailJob, enqueueEmail, publishUserEvents, type EmailKind, type EmailPayloads, type EventPublisher, type NotifyEmailJob } from '@obiba/domain';
 import { EMAIL, EMAIL_TEMPLATES, MailProviderError, type Mailer } from '../mailer';
 import type { Brand, RenderedEmail } from './design';
 import { CRITICAL_KINDS, EMAIL_SCHEMAS, LINK_KINDS, LINK_MAX_AGE_MS, isEmailKind } from './events';
-import { firstName } from './format';
+import { firstName, formatUnits } from './format';
 import type { AccountLinks, IssuedLink } from './links';
 import { renderKind, renderNotice } from './templates';
 
@@ -25,6 +25,142 @@ function dedupeOf(job: NotifyEmailJob, jobId: string): string {
   return job.dedupe ?? `job:${jobId}`;
 }
 
+interface InAppNotice {
+  kind: string;
+  title: string;
+  body: string;
+  href: string;
+  category: 'payment' | 'deposit' | 'withdrawal' | 'payroll' | 'business' | 'request' | 'security';
+  scope: 'personal' | 'business';
+}
+
+function inAppFor(kind: string, raw: unknown): InAppNotice | null {
+  const d = (raw ?? {}) as Record<string, unknown>;
+  const str = (k: string, fallback = '') => (typeof d[k] === 'string' ? d[k] : fallback);
+  const num = (k: string) => (typeof d[k] === 'number' ? d[k] : 0);
+  const money = () =>
+    typeof d.units === 'string' && typeof d.decimals === 'number'
+      ? `${formatUnits(d.units, d.decimals)} ${str('currency', 'USDC')}`
+      : '';
+  switch (kind) {
+    case 'PAYROLL_APPROVAL_REQUIRED': {
+      const n = num('payees');
+      return {
+        kind: 'PAYROLL_APPROVAL_NEEDED',
+        title: 'Payroll needs approval',
+        body: `${str('businessName')} ${str('period')} payroll (${n} ${n === 1 ? 'person' : 'people'}) is waiting for approval.`,
+        href: '/business/payroll',
+        category: 'payroll',
+        scope: 'business',
+      };
+    }
+    case 'PAYROLL_DECIDED': {
+      const approved = str('decision') === 'APPROVED';
+      return {
+        kind: approved ? 'PAYROLL_APPROVED' : 'PAYROLL_REJECTED',
+        title: approved ? 'Payroll approved' : 'Payroll rejected',
+        body: `${str('businessName')} · ${str('period')}.`,
+        href: '/business/payroll',
+        category: 'payroll',
+        scope: 'business',
+      };
+    }
+    case 'PAYROLL_PAID':
+      return {
+        kind: 'PAYROLL_PAID',
+        title: `Pay received from ${str('businessName')}`,
+        body: `Your ${str('period')} pay has arrived in your account.`,
+        href: '/payroll',
+        category: 'payroll',
+        scope: 'personal',
+      };
+    case 'PAYROLL_SETTLED': {
+      const n = num('payees');
+      return {
+        kind: 'PAYROLL_COMPLETED',
+        title: 'Payroll completed',
+        body: `${str('businessName')} paid ${n} ${n === 1 ? 'person' : 'people'} for ${str('period')}.`,
+        href: '/business/payroll',
+        category: 'payroll',
+        scope: 'business',
+      };
+    }
+    case 'PAYROLL_FAILED': {
+      const employee = str('audience') === 'EMPLOYEE';
+      return {
+        kind: 'PAYROLL_FAILED',
+        title: employee ? 'Pay delivery delayed' : 'Payroll needs attention',
+        body: employee
+          ? `Your ${str('period')} pay from ${str('businessName')} could not be delivered yet.`
+          : `${str('businessName')} ${str('period')} payroll could not be completed.`,
+        href: employee ? '/payroll' : '/business/payroll',
+        category: 'payroll',
+        scope: employee ? 'personal' : 'business',
+      };
+    }
+    case 'TREASURY_FUNDED':
+      return {
+        kind: 'TREASURY_FUNDED',
+        title: 'Business treasury funded',
+        body: `${money()} added to ${str('businessName')} Treasury.`,
+        href: '/business/treasury',
+        category: 'business',
+        scope: 'business',
+      };
+    case 'TREASURY_APPROVAL_REQUIRED':
+      return {
+        kind: 'TREASURY_APPROVAL_NEEDED',
+        title: 'Treasury transfer needs approval',
+        body: `${money()} to ${str('destination')} (${str('businessName')}).`,
+        href: '/business/treasury',
+        category: 'business',
+        scope: 'business',
+      };
+    case 'TREASURY_TRANSFER_DECIDED': {
+      const rejected = str('decision') === 'REJECTED';
+      return {
+        kind: rejected ? 'TREASURY_TRANSFER_REJECTED' : 'TREASURY_TRANSFER_COMPLETED',
+        title: rejected ? 'Treasury transfer rejected' : 'Treasury transfer completed',
+        body: rejected
+          ? `${str('businessName')} transfer to ${str('destination')} was rejected.`
+          : `${money()} sent to ${str('destination')} (${str('businessName')}).`,
+        href: '/business/treasury',
+        category: 'business',
+        scope: 'business',
+      };
+    }
+    case 'BUSINESS_ROLE_CHANGED':
+      return {
+        kind: 'BUSINESS_ROLE_CHANGED',
+        title: 'Business access updated',
+        body: `Your access at ${str('businessName')} was updated.`,
+        href: '/business',
+        category: 'business',
+        scope: 'business',
+      };
+    case 'PERSONAL_TRANSFER_COMPLETED':
+      return {
+        kind: 'PERSONAL_TRANSFER_COMPLETED',
+        title: 'Account transfer completed',
+        body: `Moved ${money()} between your personal accounts.`,
+        href: '/activity',
+        category: 'payment',
+        scope: 'personal',
+      };
+    case 'PERSONAL_TRANSFER_FAILED':
+      return {
+        kind: 'PERSONAL_TRANSFER_FAILED',
+        title: 'Account transfer failed',
+        body: 'Your personal account transfer could not be completed.',
+        href: '/activity',
+        category: 'payment',
+        scope: 'personal',
+      };
+    default:
+      return null;
+  }
+}
+
 export class EmailNotifier {
   private watchedAt = 0;
 
@@ -35,6 +171,7 @@ export class EmailNotifier {
     private readonly links: AccountLinks | null,
     private readonly log: Logger,
     private readonly now: () => number = () => Date.now(),
+    private readonly publisher?: EventPublisher,
   ) {}
 
   private async claim(key: string, uid: string | null, kind: string): Promise<'go' | 'done' | 'busy'> {
@@ -103,11 +240,29 @@ export class EmailNotifier {
     const claim = await this.claim(key, job.uid ?? null, job.kind);
     if (claim === 'done') return 'duplicate';
     if (claim === 'busy') throw new MailProviderError(0, false, 'claim_busy');
+    if (typed && job.uid) await this.mirrorInApp(job.uid, job.kind, key, data);
     try {
       return await this.dispatch(job, key, data);
     } catch (err) {
       await this.finish(key, 'failed', { error: err instanceof MailProviderError ? err.code : 'internal' }).catch(() => undefined);
       throw err;
+    }
+  }
+
+  private async mirrorInApp(uid: string, kind: string, key: string, data: unknown): Promise<void> {
+    const notice = inAppFor(kind, data);
+    if (!notice) return;
+    const ref = createHash('sha256').update(key).digest('hex').slice(0, 40);
+    try {
+      const r = await this.pool.query<{ ok: boolean }>(
+        'select ops.record_notification($1, $2, $3, $4, $5, $6, $7, $8) as ok',
+        [uid, notice.kind, ref, notice.title, notice.body, notice.href, notice.category, notice.scope],
+      );
+      if (r.rows[0]?.ok && this.publisher) {
+        await publishUserEvents(this.publisher, [{ uid, kind: 'notification', id: ref, status: notice.kind }]);
+      }
+    } catch {
+      return;
     }
   }
 

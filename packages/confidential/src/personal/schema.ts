@@ -47,5 +47,16 @@ CREATE TABLE IF NOT EXISTS device_reports (
   report JSONB NOT NULL,
   received_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+CREATE TABLE IF NOT EXISTS personal_key_backups (
+  uid TEXT NOT NULL,
+  credential_id TEXT NOT NULL,
+  account TEXT NOT NULL CHECK (account ~ '^G[A-Z2-7]{55}$'),
+  wrapped_secret TEXT NOT NULL,
+  iv TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL,
+  PRIMARY KEY (uid, credential_id)
+);
+CREATE INDEX IF NOT EXISTS personal_key_backups_uid ON personal_key_backups (uid, updated_at DESC);
 ${FAUCET_SCHEMA}
 ${WALLET_SCHEMA}`;

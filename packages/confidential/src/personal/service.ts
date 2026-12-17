@@ -117,7 +117,17 @@ export interface PaymentView {
   requestId: string | null;
 }
 
+export interface KeyBackupView {
+  credentialId: string;
+  account: string;
+  wrappedSecret: string;
+  iv: string;
+  updatedAt: number;
+}
+
 const KEY = /^[0-9a-f]{128}$/;
+const CREDENTIAL_ID = /^[A-Za-z0-9_-]{8,256}$/;
+const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
 const EMPTY = '0'.repeat(128);
 const CLIENT_ID = /^[A-Za-z0-9_-]{16,64}$/;
 const HANDLE = /^[a-z0-9_.]{1,40}$/;
@@ -182,6 +192,46 @@ export class PersonalAccounts {
   async view(caller: VerifiedCaller): Promise<PrivateAccountView | null> {
     const { rows } = await this.db.query('SELECT state, account, auditor_id FROM personal_accounts WHERE uid = $1', [caller.uid]);
     return rows[0] ? { state: rows[0].state, account: rows[0].account, auditorId: Number(rows[0].auditor_id) } : null;
+  }
+
+  async keyBackups(caller: VerifiedCaller): Promise<KeyBackupView[]> {
+    const base = await this.view(caller);
+    if (!base) return [];
+    const { rows } = await this.db.query(
+      'SELECT credential_id, account, wrapped_secret, iv, extract(epoch from updated_at) AS updated_at FROM personal_key_backups WHERE uid = $1 AND account = $2 ORDER BY updated_at DESC',
+      [caller.uid, base.account],
+    );
+    return rows.map((r) => ({
+      credentialId: r.credential_id as string,
+      account: r.account as string,
+      wrappedSecret: r.wrapped_secret as string,
+      iv: r.iv as string,
+      updatedAt: Math.floor(Number(r.updated_at)),
+    }));
+  }
+
+  async saveKeyBackup(
+    caller: VerifiedCaller,
+    input: { credentialId: string; account: string; wrappedSecret: string; iv: string },
+  ): Promise<boolean> {
+    if (!CREDENTIAL_ID.test(input.credentialId)) throw suspicious(4210);
+    if (!StrKey.isValidEd25519PublicKey(input.account)) throw suspicious(4211);
+    if (!BASE64.test(input.wrappedSecret) || !BASE64.test(input.iv)) throw suspicious(4212);
+    const wrappedLen = Buffer.from(input.wrappedSecret, 'base64').length;
+    const ivLen = Buffer.from(input.iv, 'base64').length;
+    if (wrappedLen < 48 || wrappedLen > 256 || ivLen !== 12) throw suspicious(4212);
+    const base = await this.view(caller);
+    if (!base) throw notReady();
+    if (base.account !== input.account) throw suspicious(4211);
+    const now = this.opts.now();
+    await this.db.query(
+      `INSERT INTO personal_key_backups (uid, credential_id, account, wrapped_secret, iv, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, to_timestamp($6), to_timestamp($6))
+       ON CONFLICT (uid, credential_id) DO UPDATE
+       SET account = EXCLUDED.account, wrapped_secret = EXCLUDED.wrapped_secret, iv = EXCLUDED.iv, updated_at = EXCLUDED.updated_at`,
+      [caller.uid, input.credentialId, input.account, input.wrappedSecret, input.iv, now],
+    );
+    return true;
   }
 
   async setup(caller: VerifiedCaller, input: { account: string; spendingKey: string; viewingKey: string }): Promise<PrivateAccountView & { latestLedger: number }> {

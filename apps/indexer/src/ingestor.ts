@@ -242,6 +242,8 @@ export class Ingestor {
     const at = new Date().toISOString();
     const token = hit ? this.tokens.get(hit.token) : undefined;
     if (hit && token) {
+      await c.query("select ops.record_notification($1, 'DEPOSIT_CONFIRMED', $2, 'Deposit completed', 'Your funds have been added to your account.', '/activity', 'deposit', 'personal')", [d.uid, depositId]);
+      notices.push({ uid: d.uid, kind: 'notification', id: depositId, status: 'DEPOSIT_CONFIRMED' });
       await enqueueEmail(
         c,
         emailJob('DEPOSIT_CONFIRMED', { uid: d.uid }, creditDedupeKey(hit.receiptId, hit.logIndex), {
@@ -255,6 +257,8 @@ export class Ingestor {
         }),
       );
     } else {
+      await c.query("select ops.record_notification($1, 'DEPOSIT_REVIEW', $2, 'Deposit under review', 'Our team is reviewing your deposit.', '/activity', 'deposit', 'personal')", [d.uid, depositId]);
+      notices.push({ uid: d.uid, kind: 'notification', id: depositId, status: 'DEPOSIT_REVIEW' });
       await enqueueEmail(c, emailJob('DEPOSIT_REVIEW', { uid: d.uid }, `deposit:${depositId}:REVIEW`, { depositId, origin: originLabel(d.origin_asset), amount: null, at }));
     }
     return hit ?? null;

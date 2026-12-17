@@ -1142,6 +1142,7 @@ type Mutation {
   beginPasskeyApproval(publicKey: String, purpose: String!): PasskeySignInOptions!
   beginPasskeyRegistration: PasskeyRegistrationOptions!
   beginPasskeySignIn(newPublicKey: String!): PasskeySignInOptions!
+  beginPrivateKeyUnlock: PasskeySignInOptions!
   beginPersonalPaymentApproval(input: PersonalPaymentInput!): PaymentApproval!
   beginPersonalRouteWithdrawalApproval(input: PersonalRouteWithdrawalInput!): PaymentApproval!
   beginPersonalWithdrawalApproval(input: PersonalWithdrawalInput!): PaymentApproval!
@@ -1190,6 +1191,7 @@ type Mutation {
   finishPasskeyRegistration(input: FinishPasskeyRegistrationInput!): AccountCall!
   finishPasskeySignIn(label: String, responseJson: String!): PasskeySignInGrant!
   inviteEmployee(businessId: ID!, email: String!, name: String!): InvitationIssued!
+  markNotificationRead(id: ID!): Boolean!
   markNotificationsRead(upToId: String!): Int!
   mergePrivateBalance(clientId: String!, invocation: InvocationInput!): PrivatePayment!
   openSupportRecovery(newPublicKey: String!): SupportCaseView!
@@ -1251,6 +1253,7 @@ type Mutation {
   setPayrollApprovals(approvals: Int!, businessId: ID!): PayrollTerms!
   setPayrollScheduleState(businessId: ID!, state: ScheduleState!, version: Int!): PayrollSchedule!
   setTreasury(account: String!, businessId: ID!): Boolean!
+  savePrivateKeyBackup(account: String!, credentialId: String!, iv: String!, wrappedSecret: String!): Boolean!
   setupPrivateBalance(account: String!, spendingKey: String!, viewingKey: String!): PrivateSetup!
   retryDepositShielding(depositId: ID!): DepositInstructions!
   createPersonalAccount(input: CreatePersonalAccountInput!): PersonalAccount!
@@ -1275,11 +1278,16 @@ type Mutation {
 }
 
 type NotificationView {
+  body: String
+  category: String!
   createdAt: String!
+  href: String
   id: ID!
   kind: String!
   read: Boolean!
   ref: String
+  scope: String!
+  title: String
 }
 
 type OpView {
@@ -1623,6 +1631,14 @@ type PrivateSetup {
   state: String!
 }
 
+type PrivateKeyBackup {
+  account: String!
+  credentialId: String!
+  iv: String!
+  updatedAt: Int!
+  wrappedSecret: String!
+}
+
 type PrivateWallet {
   account: String!
   auditorId: Int!
@@ -1702,6 +1718,7 @@ type Query {
   myBusinesses: [BusinessMembershipView!]!
   myPayroll: MyPayroll!
   notifications(first: Int! = 20): [NotificationView!]!
+  unreadNotificationCount: Int!
   op(opId: String!): OpView
   passkeys: [PasskeyView!]!
   businessContacts(businessId: ID!): [BusinessContact!]!
@@ -1713,6 +1730,7 @@ type Query {
   payrollSchedule(businessId: ID!): PayrollSchedule
   payrollTerms(businessId: ID!): PayrollTerms!
   pendingActivity: [PendingItem!]!
+  privateKeyBackups: [PrivateKeyBackup!]!
   privatePayment(operationId: String!): PrivatePayment
   privateRecipient(handle: String!): PrivateRecipient!
   privateWallet(after: String): PrivateWallet

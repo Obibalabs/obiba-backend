@@ -25,6 +25,7 @@ import {
 } from '../graphql/types';
 import { APP_CONFIG, type AppConfig } from '../config';
 import { AuditService } from '../infra/audit';
+import { formatUsdUnits, notifyUser } from '../infra/notify';
 import { Approvals } from '../security/approvals';
 import { FxRates } from '../infra/fx';
 import { PG_POOL, REDIS } from '../infra/tokens';
@@ -545,9 +546,25 @@ export class CommerceResolver {
       if (status === 'ALREADY_PAID') return { status: 'SUCCEEDED', payment: view?.payment ?? null, owner: null };
       if (status !== 'OK') return { status, payment: null, owner: null };
       const owner = view ? await this.ownerOf(c, view.checkout.businessId) : null;
-      return { status: 'SUCCEEDED', payment: view?.payment ?? (await this.paymentById(c, paymentId)), owner };
+      const payment = view?.payment ?? (await this.paymentById(c, paymentId));
+      if (owner && payment) {
+        const usd = formatUsdUnits(payment.usdc, 6);
+        await notifyUser(c, owner, 'BUSINESS_PAYMENT_RECEIVED', payment.paymentId, false, {
+          title: `Payment link paid (${usd})`,
+          body: `${payment.payerName} paid your business payment link.`,
+          href: '/business/payments',
+          category: 'business',
+          scope: 'business',
+        });
+      }
+      return { status: 'SUCCEEDED', payment, owner };
     });
-    if (done.owner && done.payment) await publishUserEvents(this.redis, [{ uid: done.owner, kind: 'invoice', id: done.payment.paymentId, status: 'PAID' }]);
+    if (done.owner && done.payment) {
+      await publishUserEvents(this.redis, [
+        { uid: done.owner, kind: 'invoice', id: done.payment.paymentId, status: 'PAID' },
+        { uid: done.owner, kind: 'notification', id: done.payment.paymentId, status: 'BUSINESS_PAYMENT_RECEIVED' },
+      ]);
+    }
     return { status: done.status, payment: done.payment };
   }
 
@@ -637,7 +654,12 @@ export class CommerceResolver {
     if (!this.config.COMMERCE_WALLET_PAYMENTS) return { status: 'ROUTE_UNAVAILABLE', payment: null };
     const run =(c: PoolClient) => this.pay(c, req, req.identity?.uid ?? null, checkoutId, 'NEAR_WALLET', wallet, 'NEAR wallet', null);
     const done = req.identity ? await withUserTx(this.pool, req.identity.uid, run) : await withTx(this.pool, run);
-    if (done.owner && done.payment) await publishUserEvents(this.redis, [{ uid: done.owner, kind: 'invoice', id: done.payment.paymentId, status: 'PAID' }]);
+    if (done.owner && done.payment) {
+      await publishUserEvents(this.redis, [
+        { uid: done.owner, kind: 'invoice', id: done.payment.paymentId, status: 'PAID' },
+        { uid: done.owner, kind: 'notification', id: done.payment.paymentId, status: 'BUSINESS_PAYMENT_RECEIVED' },
+      ]);
+    }
     return { status: done.status, payment: done.payment };
   }
 
@@ -663,6 +685,16 @@ export class CommerceResolver {
     const view = await this.load(c, checkoutId);
     const owner = view ? await this.ownerOf(c, view.checkout.businessId) : null;
     const paid = view?.payment ?? (await this.paymentById(c, paymentId));
+    if (owner && paid) {
+      const usd = formatUsdUnits(paid.usdc, 6);
+      await notifyUser(c, owner, 'BUSINESS_PAYMENT_RECEIVED', paid.paymentId, false, {
+        title: `Payment link paid (${usd})`,
+        body: `${paid.payerName} paid your business payment link.`,
+        href: '/business/payments',
+        category: 'business',
+        scope: 'business',
+      });
+    }
     return { status: 'SUCCEEDED', payment: paid, owner };
   }
 
@@ -688,7 +720,17 @@ export class CommerceResolver {
       await this.audit.record({ actor: uid, action: 'checkout.refund', target: paymentId, outcome: status === 'OK' || status === 'PENDING' ? 'ALLOWED' : 'DENIED', requestId: req.requestId, details: { status, amount: cedis(value) } }, c);
       if (status === 'PENDING') return { status: 'REFUND_PENDING', payment: await this.paymentById(c, paymentId) };
       if (status !== 'OK') return { status, payment: null };
-      return { status: 'REFUNDED', payment: await this.paymentById(c, paymentId) };
+      const refunded = await this.paymentById(c, paymentId);
+      if (refunded) {
+        await notifyUser(c, uid, 'BUSINESS_REFUND_ISSUED', paymentId, false, {
+          title: 'Business refund completed',
+          body: `Refunded payment to ${refunded.payerName}.`,
+          href: '/business/payments',
+          category: 'business',
+          scope: 'business',
+        });
+      }
+      return { status: 'REFUNDED', payment: refunded };
     });
   }
 

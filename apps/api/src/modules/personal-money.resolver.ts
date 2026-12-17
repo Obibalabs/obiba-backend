@@ -10,6 +10,7 @@ import { APP_CONFIG, type AppConfig } from '../config';
 import { appError } from '../errors';
 import { PaymentApproval } from '../graphql/types';
 import { AuditService } from '../infra/audit';
+import { formatUsdUnits, notifyUser } from '../infra/notify';
 import { PG_POOL, REDIS } from '../infra/tokens';
 import { Approvals } from '../security/approvals';
 import { RateLimit } from '../security/decorators';
@@ -232,13 +233,36 @@ export class PersonalMoneyResolver {
         { actor: uid, action: input.requestId ? 'personal_payment.request' : 'personal_payment.send', target: row.payment_id ?? undefined, outcome: row.status === 'OK' ? 'ALLOWED' : 'DENIED', requestId: req.requestId, details: { status: row.status } },
         c,
       );
+      if (row.status === 'OK' && row.payment_id) {
+        const sender = (await c.query<{ display_name: string }>('select display_name from identity.users where uid = $1', [uid])).rows[0]?.display_name ?? 'Someone';
+        const usd = formatUsdUnits(input.amount, 6);
+        const toLabel = payee.name ?? (payee.handle ? `@${payee.handle}` : 'recipient');
+        await notifyUser(c, uid, 'PAYMENT_SENT', row.payment_id, false, {
+          title: `Sent ${usd} to ${toLabel}`,
+          body: 'Payment completed from your personal account.',
+          href: '/activity',
+          category: 'payment',
+          scope: 'personal',
+        });
+        if (!input.requestId) {
+          await notifyUser(c, payee.uid, 'PAYMENT_RECEIVED', row.payment_id, false, {
+            title: `Received ${usd} from ${sender}`,
+            body: 'Added to your personal balance.',
+            href: '/activity',
+            category: 'payment',
+            scope: 'personal',
+          });
+        }
+      }
       return row;
     });
     const status = PAYMENT_STATUS.has(out.status) ? out.status : 'INVALID';
     if (status === 'OK' && out.payment_id) {
       await publishUserEvents(this.redis, [
         { uid, kind: 'balance', id: out.payment_id, status: 'SENT' },
+        { uid, kind: 'notification', id: out.payment_id, status: 'PAYMENT_SENT' },
         { uid: payee.uid, kind: 'balance', id: out.payment_id, status: 'RECEIVED' },
+        { uid: payee.uid, kind: 'notification', id: out.payment_id, status: input.requestId ? 'MONEY_REQUEST_PAID' : 'PAYMENT_RECEIVED' },
       ]);
     }
     return { status, paymentId: out.payment_id, amount: input.amount, recipientName: payee.name, recipientHandle: payee.handle };

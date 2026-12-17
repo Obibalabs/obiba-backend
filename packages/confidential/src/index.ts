@@ -28,7 +28,7 @@ export type { VerifiedCaller } from './business/identity';
 export { PersonalAccounts } from './personal/service';
 export { StellarWallets } from './personal/wallet';
 export type { IncomingView, RouteCandidate, RouteQuote, RouteState, ShieldDraft, TrustlineDraft, WalletStatusView } from './personal/wallet';
-export type { PaymentView, PendingClaimView, PendingTargetView, PendingView, PrivateAccountView, RecipientView, WalletEvent, WalletView } from './personal/service';
+export type { KeyBackupView, PaymentView, PendingClaimView, PendingTargetView, PendingView, PrivateAccountView, RecipientView, WalletEvent, WalletView } from './personal/service';
 export type { PendingListItem, PendingState } from './personal/pending';
 export { RelayRejected } from './relayer';
 export type { InvocationRequest } from './soroban';

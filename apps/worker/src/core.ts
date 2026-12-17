@@ -379,8 +379,12 @@ export class DepositPoller {
           'select * from ops.credit_verified_stellar_public_deposit($1, $2, $3::numeric, $4::bigint, $5, $6)',
           [d.id, txHash, check.amount.toString(), check.ledger.toString(), recipient, d.destination_usdc_contract ?? `USDC:${issuer}`],
         );
+        await c.query("select ops.record_notification($1, 'DEPOSIT_CONFIRMED', $2, 'Deposit completed', 'Your funds have been added to your account.', '/activity', 'deposit', 'personal')", [d.uid, d.id]);
       });
-      await publishUserEvents(this.publisher, [{ uid: d.uid, kind: 'deposit', id: d.id, status: 'CREDITED' }]);
+      await publishUserEvents(this.publisher, [
+        { uid: d.uid, kind: 'deposit', id: d.id, status: 'CREDITED' },
+        { uid: d.uid, kind: 'notification', id: d.id, status: 'DEPOSIT_CONFIRMED' },
+      ]);
       return 'credited';
     }
     await withTx(this.pool, async (c) => {
@@ -509,6 +513,13 @@ export class DepositPoller {
         }
         const email = depositEmail(d, next!);
         if (email) await enqueueEmail(c, email);
+        if (next === 'REFUNDED') {
+          await c.query("select ops.record_notification($1, 'DEPOSIT_REFUNDED', $2, 'Deposit refunded', 'Your deposit was refunded to your refund address.', '/activity', 'deposit', 'personal')", [d.uid, d.id]);
+        } else if (next === 'FAILED') {
+          await c.query("select ops.record_notification($1, 'DEPOSIT_FAILED', $2, 'Deposit failed', 'Your deposit could not be completed.', '/activity', 'deposit', 'personal')", [d.uid, d.id]);
+        } else if (next === 'REVIEW_REQUIRED') {
+          await c.query("select ops.record_notification($1, 'DEPOSIT_REVIEW', $2, 'Deposit under review', 'Our team is reviewing your deposit.', '/activity', 'deposit', 'personal')", [d.uid, d.id]);
+        }
         if (next === 'VERIFYING_SETTLEMENT') {
           const destNet = (d.destination_network ?? 'near').toLowerCase();
           if (destNet === 'near' || destNet.startsWith('near-')) {
@@ -531,7 +542,11 @@ export class DepositPoller {
         return true;
       });
       if (!applied) continue;
-      await publishUserEvents(this.publisher, [{ uid: d.uid, kind: 'deposit', id: d.id, status: next }]);
+      const notifyDeposit = next === 'REFUNDED' || next === 'FAILED' || next === 'REVIEW_REQUIRED';
+      await publishUserEvents(this.publisher, [
+        { uid: d.uid, kind: 'deposit', id: d.id, status: next },
+        ...(notifyDeposit ? [{ uid: d.uid, kind: 'notification' as const, id: d.id, status: next }] : []),
+      ]);
       moved++;
       const destChain = (d.destination_chain ?? (d.destination_network?.startsWith('stellar') ? 'stellar' : 'near')).toLowerCase();
       if (next === 'VERIFYING_SETTLEMENT' && destChain === 'stellar') {
@@ -552,10 +567,19 @@ export class DepositPoller {
       await c.query("insert into audit.log(actor, action, target, outcome, details) values ($1, 'deposit.review', $2, 'FAILED', $3)", [d.uid, d.id, JSON.stringify(details)]);
       const email = depositEmail(d, to);
       if (email) await enqueueEmail(c, email);
+      if (to === 'REVIEW_REQUIRED') {
+        await c.query("select ops.record_notification($1, 'DEPOSIT_REVIEW', $2, 'Deposit under review', 'Our team is reviewing your deposit.', '/activity', 'deposit', 'personal')", [d.uid, d.id]);
+      } else if (to === 'FAILED') {
+        await c.query("select ops.record_notification($1, 'DEPOSIT_FAILED', $2, 'Deposit failed', 'Your deposit could not be completed.', '/activity', 'deposit', 'personal')", [d.uid, d.id]);
+      }
       return true;
     });
     if (!applied) return 0;
-    await publishUserEvents(this.publisher, [{ uid: d.uid, kind: 'deposit', id: d.id, status: to }]);
+    const notifyMove = to === 'REVIEW_REQUIRED' || to === 'FAILED';
+    await publishUserEvents(this.publisher, [
+      { uid: d.uid, kind: 'deposit', id: d.id, status: to },
+      ...(notifyMove ? [{ uid: d.uid, kind: 'notification' as const, id: d.id, status: to }] : []),
+    ]);
     return 1;
   }
 }

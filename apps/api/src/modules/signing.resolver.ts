@@ -1,8 +1,9 @@
-import { Inject } from '@nestjs/common';
+import { Inject, Optional } from '@nestjs/common';
 import { Args, Context, Field, ID, InputType, Int, Mutation, ObjectType, Query, Resolver } from '@nestjs/graphql';
+import type Redis from 'ioredis';
 import type { Pool } from 'pg';
 import { withUserTx } from '@obiba/db';
-import { ed25519KeyBytes, guardianPreimage, isHexId, newHexId, sha256, USDC_DECIMALS, verifyEd25519 } from '@obiba/domain';
+import { ed25519KeyBytes, guardianPreimage, isHexId, newHexId, publishUserEvents, sha256, USDC_DECIMALS, verifyEd25519 } from '@obiba/domain';
 import { assembleSignedDelegate, buildUnsignedDelegate, checkSignedDelegate } from '@obiba/near';
 import { APP_CONFIG, explorerAccountUrl, type AppConfig } from '../config';
 import { appError } from '../errors';
@@ -10,7 +11,7 @@ import { AuditService } from '../infra/audit';
 import { GuardianClient } from '../infra/guardian-client';
 import { localGuardianSign } from '../infra/local-guardian';
 import { NearChain } from '../infra/near-chain';
-import { PG_POOL } from '../infra/tokens';
+import { PG_POOL, REDIS } from '../infra/tokens';
 import { RateLimit, RequireFreshSession } from '../security/decorators';
 import { IdTokenVerifier } from '../security/identity';
 import { identityOf, type ObibaRequest } from '../security/request';
@@ -98,8 +99,34 @@ export class NotificationView {
   @Field(() => ID) id!: string;
   @Field() kind!: string;
   @Field(() => String, { nullable: true }) ref!: string | null;
+  @Field(() => String, { nullable: true }) title!: string | null;
+  @Field(() => String, { nullable: true }) body!: string | null;
+  @Field(() => String, { nullable: true }) href!: string | null;
+  @Field() category!: string;
+  @Field() scope!: string;
   @Field() createdAt!: string;
   @Field() read!: boolean;
+}
+
+function defaultNotificationMeta(kind: string, ref: string | null): { category: string; scope: string; href: string } {
+  if (kind.startsWith('MONEY_REQUEST')) {
+    return { category: 'request', scope: 'personal', href: kind === 'MONEY_REQUESTED' && ref ? `/requests/pay?id=${encodeURIComponent(ref)}` : '/requests' };
+  }
+  if (kind.startsWith('PAYROLL_')) {
+    const business = kind === 'PAYROLL_APPROVAL_NEEDED' || kind === 'PAYROLL_APPROVED' || kind === 'PAYROLL_COMPLETED' || kind === 'PAYROLL_FAILED' || kind === 'PAYROLL_SHORTFALL';
+    return { category: 'payroll', scope: business ? 'business' : 'personal', href: business ? '/business/payroll' : '/payroll' };
+  }
+  if (kind.startsWith('BUSINESS_') || kind.startsWith('TREASURY_')) {
+    return {
+      category: 'business',
+      scope: 'business',
+      href: kind.startsWith('TREASURY_') ? '/business/treasury' : kind === 'BUSINESS_ROLE_CHANGED' ? '/business' : '/business/payments',
+    };
+  }
+  if (kind.startsWith('DEPOSIT_')) return { category: 'deposit', scope: 'personal', href: '/activity' };
+  if (kind.startsWith('WITHDRAWAL_')) return { category: 'withdrawal', scope: 'personal', href: '/activity' };
+  if (kind.startsWith('PAYMENT_') || kind.startsWith('REFUND_')) return { category: 'payment', scope: 'personal', href: '/activity' };
+  return { category: 'security', scope: 'personal', href: '/settings#recovery' };
 }
 
 export interface CallRow {
@@ -124,6 +151,7 @@ export class SigningResolver {
     private readonly guardian: GuardianClient,
     private readonly identity: IdTokenVerifier,
     private readonly audit: AuditService,
+    @Optional() @Inject(REDIS) private readonly redis?: Redis,
   ) {}
 
   @Mutation(() => UnsignedDelegateView)
@@ -337,9 +365,55 @@ export class SigningResolver {
     const { uid } = identityOf(req);
     if (!Number.isInteger(first) || first < 1 || first > 100) throw appError('BAD_INPUT', 'first');
     const r = await withUserTx(this.pool, uid, (c) =>
-      c.query<{ id: string; kind: string; ref: string | null; created_at: Date; read_at: Date | null }>('select id, kind, ref, created_at, read_at from ops.notifications order by id desc limit $1', [first]),
+      c.query<{
+        id: string;
+        kind: string;
+        ref: string | null;
+        title: string | null;
+        body: string | null;
+        href: string | null;
+        category: string | null;
+        scope: string | null;
+        created_at: Date;
+        read_at: Date | null;
+      }>('select id, kind, ref, title, body, href, category, scope, created_at, read_at from ops.notifications order by id desc limit $1', [first]),
     );
-    return r.rows.map((n) => ({ id: String(n.id), kind: n.kind, ref: n.ref, createdAt: new Date(n.created_at).toISOString(), read: n.read_at !== null }));
+    return r.rows.map((n) => {
+      const fallback = defaultNotificationMeta(n.kind, n.ref);
+      return {
+        id: String(n.id),
+        kind: n.kind,
+        ref: n.ref,
+        title: n.title,
+        body: n.body,
+        href: n.href ?? fallback.href,
+        category: n.category && n.category !== 'security' ? n.category : fallback.category,
+        scope: n.scope && n.scope !== 'personal' ? n.scope : fallback.scope,
+        createdAt: new Date(n.created_at).toISOString(),
+        read: n.read_at !== null,
+      };
+    });
+  }
+
+  @Query(() => Int)
+  async unreadNotificationCount(@Context('req') req: ObibaRequest): Promise<number> {
+    const { uid } = identityOf(req);
+    const r = await withUserTx(this.pool, uid, (c) =>
+      c.query<{ n: string }>('select count(*)::text as n from ops.notifications where read_at is null'),
+    );
+    return Number(r.rows[0]?.n ?? 0);
+  }
+
+  @Mutation(() => Boolean)
+  async markNotificationRead(@Context('req') req: ObibaRequest, @Args('id', { type: () => ID }) id: string): Promise<boolean> {
+    const { uid } = identityOf(req);
+    if (!/^[1-9]\d{0,17}$/.test(id)) throw appError('BAD_INPUT', 'id');
+    const r = await withUserTx(this.pool, uid, (c) =>
+      c.query('update ops.notifications set read_at = now() where id = $1 and read_at is null', [id]),
+    );
+    const updated = (r.rowCount ?? 0) > 0;
+    if (updated && this.redis) await publishUserEvents(this.redis, [{ uid, kind: 'notification', id, status: 'READ' }]);
+    return updated;
   }
 
   @Mutation(() => Int)
@@ -347,6 +421,8 @@ export class SigningResolver {
     const { uid } = identityOf(req);
     if (!/^[1-9]\d{0,17}$/.test(upToId)) throw appError('BAD_INPUT', 'upToId');
     const r = await withUserTx(this.pool, uid, (c) => c.query('update ops.notifications set read_at = now() where id <= $1 and read_at is null', [upToId]));
-    return r.rowCount ?? 0;
+    const count = r.rowCount ?? 0;
+    if (count > 0 && this.redis) await publishUserEvents(this.redis, [{ uid, kind: 'notification', id: upToId, status: 'READ_ALL' }]);
+    return count;
   }
 }

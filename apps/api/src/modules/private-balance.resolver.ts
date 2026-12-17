@@ -11,6 +11,7 @@ import {
   PendingPrivatePayment,
   PendingPrivateTarget,
   PrivateAccount,
+  PrivateKeyBackup,
   PrivatePayment,
   PrivateRecipient,
   PrivateSetup,
@@ -48,6 +49,23 @@ export class PrivateBalanceResolver {
   @Query(() => PrivateWallet, { nullable: true })
   async privateWallet(@Context('req') req: ObibaRequest, @Args('after', { type: () => String, nullable: true }) after: string | null): Promise<PrivateWallet | null> {
     return this.run(req, 'wallet', (p, caller) => p.wallet(caller, after ?? null));
+  }
+
+  @Query(() => [PrivateKeyBackup])
+  async privateKeyBackups(@Context('req') req: ObibaRequest): Promise<PrivateKeyBackup[]> {
+    return this.run(req, 'key_backups', (p, caller) => p.keyBackups(caller));
+  }
+
+  @Mutation(() => Boolean)
+  @RateLimit('private_setup')
+  async savePrivateKeyBackup(
+    @Context('req') req: ObibaRequest,
+    @Args('credentialId') credentialId: string,
+    @Args('account') account: string,
+    @Args('wrappedSecret') wrappedSecret: string,
+    @Args('iv') iv: string,
+  ): Promise<boolean> {
+    return this.run(req, 'key_backup_save', (p, caller) => p.saveKeyBackup(caller, { credentialId, account, wrappedSecret, iv }));
   }
 
   @Query(() => PrivateRecipient)

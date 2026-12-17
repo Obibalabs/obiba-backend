@@ -154,7 +154,10 @@ export class MoneyRequestsResolver {
       const row = (await c.query<RequestRow>('select * from ops.my_money_requests(100) where request_id = $1', [requestId])).rows[0];
       return { row: row!, payer: payer.uid };
     });
-    await publishUserEvents(this.redis, [{ uid: created.payer, kind: 'invoice', id: requestId, status: 'REQUESTED' }]);
+    await publishUserEvents(this.redis, [
+      { uid: created.payer, kind: 'invoice', id: requestId, status: 'REQUESTED' },
+      { uid: created.payer, kind: 'notification', id: requestId, status: 'MONEY_REQUESTED' },
+    ]);
     return view(created.row);
   }
 
@@ -234,7 +237,10 @@ export class MoneyRequestsResolver {
       }
       return r;
     });
-    await publishUserEvents(this.redis, [{ uid: done.notify_uid, kind: 'invoice', id: requestId, status: done.status }]);
+    await publishUserEvents(this.redis, [
+      { uid: done.notify_uid, kind: 'invoice', id: requestId, status: done.status },
+      ...(action === 'DECLINE' ? [{ uid: done.notify_uid, kind: 'notification' as const, id: requestId, status: 'MONEY_REQUEST_DECLINED' }] : []),
+    ]);
     return done.status;
   }
 }

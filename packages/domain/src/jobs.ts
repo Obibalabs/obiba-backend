@@ -76,7 +76,7 @@ export function parseTokenSpecs(json: string): TokenSpec[] {
   });
 }
 
-export type UserEventKind = 'balance' | 'op' | 'deposit' | 'withdrawal' | 'invoice' | 'account' | 'device';
+export type UserEventKind = 'balance' | 'op' | 'deposit' | 'withdrawal' | 'invoice' | 'account' | 'device' | 'notification';
 
 export interface UserEvent {
   kind: UserEventKind;
@@ -106,7 +106,7 @@ export function parseUserEvent(message: string): UserEvent | null {
     return null;
   }
   const e = raw as Partial<UserEvent>;
-  const kinds: UserEventKind[] = ['balance', 'op', 'deposit', 'withdrawal', 'invoice', 'account', 'device'];
+  const kinds: UserEventKind[] = ['balance', 'op', 'deposit', 'withdrawal', 'invoice', 'account', 'device', 'notification'];
   if (!e || !kinds.includes(e.kind as UserEventKind) || typeof e.id !== 'string' || e.id.length > 64 || typeof e.status !== 'string' || e.status.length > 32) return null;
   return { kind: e.kind as UserEventKind, id: e.id, status: e.status };
 }

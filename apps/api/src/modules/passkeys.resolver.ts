@@ -299,6 +299,20 @@ export class PasskeysResolver {
     return { optionsJson: JSON.stringify(options), salts: [] };
   }
 
+  @Mutation(() => PasskeySignInOptions)
+  @RateLimit('passkey_approval', 'passkey_options_ip')
+  async beginPrivateKeyUnlock(@Context('req') req: ObibaRequest): Promise<PasskeySignInOptions> {
+    const { uid } = identityOf(req);
+    const rows = (
+      await withUserTx(this.pool, uid, (c) =>
+        c.query<PasskeyRow>(`select credential_id, public_key, counter, transports, prf_salt from identity.passkeys where uid = $1 and status = 'active'`, [uid]),
+      )
+    ).rows;
+    if (rows.length === 0) throw appError('NOT_FOUND', 'passkey');
+    const options = await this.webauthn.authenticationOptions(uid, rows.map(stored), 'private_key_unlock', 'approve');
+    return { optionsJson: JSON.stringify(options), salts: rows.map((p) => ({ credentialId: p.credential_id, prfSalt: p.prf_salt })) };
+  }
+
   @Mutation(() => AccountCall)
   @RequireFreshSession()
   @RateLimit('device_remove', 'device_remove_ip')

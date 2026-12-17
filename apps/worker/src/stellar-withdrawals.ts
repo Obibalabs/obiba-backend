@@ -230,30 +230,36 @@ export class StellarWithdrawals {
   private async followRoute(row: DueRow): Promise<boolean> {
     const st = await this.opts.intents!.status(row.destination, row.memo_id);
     const status = st.status.toUpperCase();
-    if (status === 'SUCCESS') {
-      const tx = st.swapDetails?.destinationChainTxHashes?.[0]?.hash ?? null;
-      await this.pool.query("select ops.settle_route_withdrawal($1, 'SUCCESS', $2, $3, null)", [row.withdrawal_id, tx, decimalOf(st.swapDetails?.amountOut, row.target?.decimals)]);
-      await this.notify(row, 'COMPLETED');
-      this.log.info({ withdrawalId: row.withdrawal_id }, 'routed withdrawal settled');
-      return true;
-    }
-    if (status === 'REFUNDED') {
-      const refunded = st.swapDetails?.refundedAmount;
-      if (!refunded || !/^\d{1,40}$/.test(refunded)) {
-        await this.pool.query("select ops.review_stellar_withdrawal($1, 'refund_unknown')", [row.withdrawal_id]);
+      if (status === 'SUCCESS') {
+        const tx = st.swapDetails?.destinationChainTxHashes?.[0]?.hash ?? null;
+        await this.pool.query("select ops.settle_route_withdrawal($1, 'SUCCESS', $2, $3, null)", [row.withdrawal_id, tx, decimalOf(st.swapDetails?.amountOut, row.target?.decimals)]);
+        await this.recordNote(row, 'WITHDRAWAL_COMPLETED', 'Withdrawal completed', 'Your withdrawal has been delivered.');
+        await this.notify(row, 'COMPLETED');
+        this.log.info({ withdrawalId: row.withdrawal_id }, 'routed withdrawal settled');
         return true;
       }
-      await this.pool.query("select ops.settle_route_withdrawal($1, 'REFUNDED', null, null, $2)", [row.withdrawal_id, (BigInt(refunded) / 10n).toString()]);
-      await this.notify(row, 'FAILED');
-      this.log.warn({ withdrawalId: row.withdrawal_id }, 'routed withdrawal refunded and returned');
-      return true;
-    }
-    const stalled = Date.now() - row.updated_at.getTime() > (this.opts.routeStallSeconds ?? 21_600) * 1000;
-    if (status === 'FAILED' || status === 'INCOMPLETE_DEPOSIT' || stalled) {
-      await this.pool.query('select ops.review_stellar_withdrawal($1, $2)', [row.withdrawal_id, stalled ? 'route_stalled' : 'route_failed']);
-      this.log.error({ withdrawalId: row.withdrawal_id }, 'routed withdrawal needs review');
-      return true;
-    }
+      if (status === 'REFUNDED') {
+        const refunded = st.swapDetails?.refundedAmount;
+        if (!refunded || !/^\d{1,40}$/.test(refunded)) {
+          await this.pool.query("select ops.review_stellar_withdrawal($1, 'refund_unknown')", [row.withdrawal_id]);
+          await this.recordNote(row, 'WITHDRAWAL_REVIEW', 'Withdrawal under review', 'Our team is reviewing your withdrawal. Your funds remain protected.');
+          await this.notify(row, 'REVIEW_REQUIRED');
+          return true;
+        }
+        await this.pool.query("select ops.settle_route_withdrawal($1, 'REFUNDED', null, null, $2)", [row.withdrawal_id, (BigInt(refunded) / 10n).toString()]);
+        await this.recordNote(row, 'WITHDRAWAL_REFUNDED', 'Withdrawal refunded', 'Your withdrawal was refunded back to your balance.');
+        await this.notify(row, 'REFUNDED');
+        this.log.warn({ withdrawalId: row.withdrawal_id }, 'routed withdrawal refunded and returned');
+        return true;
+      }
+      const stalled = Date.now() - row.updated_at.getTime() > (this.opts.routeStallSeconds ?? 21_600) * 1000;
+      if (status === 'FAILED' || status === 'INCOMPLETE_DEPOSIT' || stalled) {
+        await this.pool.query('select ops.review_stellar_withdrawal($1, $2)', [row.withdrawal_id, stalled ? 'route_stalled' : 'route_failed']);
+        await this.recordNote(row, 'WITHDRAWAL_REVIEW', 'Withdrawal under review', 'Our team is reviewing your withdrawal. Your funds remain protected.');
+        await this.notify(row, 'REVIEW_REQUIRED');
+        this.log.error({ withdrawalId: row.withdrawal_id }, 'routed withdrawal needs review');
+        return true;
+      }
     return false;
   }
 
@@ -290,7 +296,12 @@ export class StellarWithdrawals {
         status.ledger,
         (status.fee ?? 0n).toString(),
       ]);
-      if (out.rows[0]?.s === 'OK') await this.notify(row, row.route === 'intents' ? 'ROUTING' : 'COMPLETED');
+      if (out.rows[0]?.s === 'OK') {
+        if (row.route !== 'intents') {
+          await this.recordNote(row, 'WITHDRAWAL_COMPLETED', 'Withdrawal completed', 'Your withdrawal has been delivered.');
+        }
+        await this.notify(row, row.route === 'intents' ? 'ROUTING' : 'COMPLETED');
+      }
       this.log.info({ withdrawalId: row.withdrawal_id }, 'stellar withdrawal confirmed');
       return true;
     }
@@ -325,12 +336,32 @@ export class StellarWithdrawals {
 
   private async fail(row: DueRow, reason: string): Promise<'failed'> {
     await withTx(this.pool, (c) => c.query('select ops.fail_stellar_withdrawal($1, $2)', [row.withdrawal_id, reason]));
+    await this.recordNote(row, 'WITHDRAWAL_FAILED', 'Withdrawal failed', 'Could not be completed. Your funds were returned to your balance.');
     await this.notify(row, 'FAILED');
     this.log.warn({ withdrawalId: row.withdrawal_id, reason }, 'stellar withdrawal failed and released');
     return 'failed';
   }
 
+  private async recordNote(row: DueRow, kind: string, title: string, body: string): Promise<void> {
+    if (!row.uid) return;
+    await this.pool
+      .query("select ops.record_notification($1, $2, $3, $4, $5, '/activity', 'withdrawal', 'personal')", [
+        row.uid,
+        kind,
+        row.withdrawal_id,
+        title,
+        body,
+      ])
+      .catch(() => undefined);
+  }
+
   private async notify(row: DueRow, status: string): Promise<void> {
-    if (this.opts.publisher && row.uid) await publishUserEvents(this.opts.publisher, [{ uid: row.uid, kind: 'withdrawal', id: row.withdrawal_id, status }]);
+    if (this.opts.publisher && row.uid) {
+      const terminal = status === 'COMPLETED' || status === 'FAILED' || status === 'REFUNDED' || status === 'REVIEW_REQUIRED';
+      await publishUserEvents(this.opts.publisher, [
+        { uid: row.uid, kind: 'withdrawal', id: row.withdrawal_id, status },
+        ...(terminal ? [{ uid: row.uid, kind: 'notification' as const, id: row.withdrawal_id, status }] : []),
+      ]);
+    }
   }
 }
