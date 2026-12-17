@@ -2,7 +2,7 @@ import { Inject, Optional } from '@nestjs/common';
 import { Args, Context, Field, ID, InputType, Int, Mutation, ObjectType, Query, Resolver } from '@nestjs/graphql';
 import type { Pool } from 'pg';
 import { withUserTx } from '@obiba/db';
-import { emailJob, enqueueEmail, isHexId } from '@obiba/domain';
+import { isHexId } from '@obiba/domain';
 import { createHash } from 'node:crypto';
 import { BusinessError, type StellarWallets, type VerifiedCaller } from '@obiba/confidential';
 import { GraphQLError } from 'graphql';
@@ -1054,15 +1054,6 @@ export class DepositsResolver {
           [id, uid, res.correlationId ?? null, JSON.stringify(manual ? { origin_kind: 'manual_wallet_deposit', incoming_op: manual.incoming, wallet: manual.account } : { origin_kind: 'user_started' })],
         );
         await this.audit.record({ actor: uid, action: manual ? 'deposit.start_manual' : 'deposit.start', target: id, outcome: 'ALLOWED', requestId: req.requestId }, c);
-        await enqueueEmail(
-          c,
-          emailJob('DEPOSIT_INITIATED', { uid }, `deposit:${id}:INITIATED`, {
-            depositId: id,
-            origin: origin.label,
-            amount: typeof q.amountInFormatted === 'string' && /^\d{1,30}(\.\d{1,24})?$/.test(q.amountInFormatted) ? q.amountInFormatted : null,
-            at: new Date().toISOString(),
-          }),
-        );
         const view = await c.query<DepositRow>(`${DEPOSIT_SELECT} where d.id = $1`, [id]);
         return toDepositView(view.rows[0]!, this.config, origin);
       });

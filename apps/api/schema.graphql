@@ -1136,6 +1136,7 @@ type MoneyRequestView {
 
 type Mutation {
   acceptInvitation(token: String!): AcceptResult!
+  approvePayrollSchedule(approvalJson: String, businessId: ID!, externalApproved: Boolean! = false, scheduleHash: String!, version: Int!): PayrollSchedule!
   beginCheckoutApproval(checkoutId: String!, sourceAccountId: String!): PaymentApproval!
   beginCommercePayoutApproval(businessId: String!, units: String!): PaymentApproval!
   beginPasskeyApproval(publicKey: String, purpose: String!): PasskeySignInOptions!
@@ -1145,6 +1146,7 @@ type Mutation {
   beginPersonalRouteWithdrawalApproval(input: PersonalRouteWithdrawalInput!): PaymentApproval!
   beginPersonalWithdrawalApproval(input: PersonalWithdrawalInput!): PaymentApproval!
   beginPayrollApproval(businessId: ID!, instructionHash: String!, runId: ID!): PaymentApproval!
+  beginPayrollScheduleApproval(businessId: ID!, scheduleHash: String!): PaymentApproval!
   beginTreasuryDecisionApproval(businessId: ID!, instructionHash: String!, transferId: ID!): PaymentApproval!
   beginTreasuryFundApproval(businessId: ID!, clientId: String!, sourceAccountId: ID, units: String!): PaymentApproval!
   beginTreasuryTransferApproval(businessId: ID!, clientId: String!, kind: TreasuryTransferKind!, recipientTag: String, units: String!): PaymentApproval!
@@ -1396,19 +1398,78 @@ type PayrollRun {
   total: String
 }
 
+type MyPayroll {
+  asset: String!
+  decimals: Int!
+  employers: [MyPayrollEmployer!]!
+  involved: Boolean!
+  needsSetup: Boolean!
+  payments: [MyPayrollPayment!]!
+  today: String!
+  totalReceivedUnits: String!
+}
+
+type MyPayrollEmployer {
+  asset: String!
+  businessId: ID!
+  businessName: String!
+  decimals: Int!
+  department: String
+  nextPayDate: String
+  payoutReady: Boolean!
+  payrollId: String
+  privacy: String
+  scheduleApproved: Boolean!
+  scheduleFirstPayDate: String
+  scheduleFrequency: String
+  scheduleIntervalCount: Int
+  scheduleIntervalUnit: String
+  scheduleMonthLast: Boolean!
+  scheduledUnits: String
+  state: String!
+  usualPayUnits: String
+}
+
+type MyPayrollPayment {
+  asset: String!
+  businessName: String!
+  createdAt: Float!
+  decimals: Int!
+  id: ID!
+  paidAt: Float
+  payDate: String
+  period: String!
+  privacy: String!
+  runId: ID!
+  runState: String!
+  stage: String
+  state: String!
+  txHash: String
+  units: String!
+}
+
 type PayrollSchedule {
   approveDays: Int!
+  approved: Boolean!
+  approvedAt: Float
+  approvedBy: ID
+  approvedByName: String
   endsOn: String
   firstPayDate: String!
   frequency: String!
   intervalCount: Int
   intervalUnit: String
+  lines: [PayrollScheduleLine!]!
   maxPayments: Int
   monthLast: Boolean!
   prepareDays: Int!
+  privacy: String
+  publicConfirmed: Boolean!
+  scheduleHash: String
   state: String!
   timezone: String!
   today: String!
+  total: String
   upcoming: [UpcomingPayroll!]!
   updatedAt: Float!
   updatedBy: ID!
@@ -1422,9 +1483,20 @@ input PayrollScheduleInput {
   frequency: String!
   intervalCount: Int
   intervalUnit: String
+  lines: [PayrollLineInput!]
   maxPayments: Int
   monthLast: Boolean!
   prepareDays: Int!
+  privacy: String
+  publicConfirmed: Boolean
+}
+
+type PayrollScheduleLine {
+  employeeId: ID!
+  handle: String
+  name: String!
+  recipientKind: String!
+  units: String
 }
 
 type PayrollSummary {
@@ -1628,6 +1700,7 @@ type Query {
   merchantInvoices(before: String, first: Int! = 20): [MerchantInvoice!]!
   moneyRequests(first: Int! = 50): [MoneyRequestView!]!
   myBusinesses: [BusinessMembershipView!]!
+  myPayroll: MyPayroll!
   notifications(first: Int! = 20): [NotificationView!]!
   op(opId: String!): OpView
   passkeys: [PasskeyView!]!
@@ -1996,6 +2069,7 @@ type UnsignedDelegateView {
 type UpcomingPayroll {
   adjusted: Boolean!
   approveBy: String!
+  outcome: String
   payDate: String!
   prepareOn: String!
   runId: ID

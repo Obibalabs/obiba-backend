@@ -135,7 +135,7 @@ export function openPersonalService(o: PersonalServiceOptions): PersonalService 
     { ...PERSONAL_DEFAULTS, token: o.token, passphrase: o.passphrase, groupId: o.groupId, now }, new PgRequestLedger(bridge), new PgPendingLedger(bridge));
   const team = new Team(db, directory, { ...TEAM_DEFAULTS, now, appOrigin: o.appOrigin, anyAccount: payrollFunding() === 'treasury' });
   const payroll = new Payroll(team, relayer, NO_PROVER, { fire: async () => undefined }, { now, token: o.token, batchSize: 8, maxUnits: 10n ** 12n, funding: payrollFunding() });
-  const desk = new PayrollDesk(team, payroll, new PayrollSchedules(team, now), relayer);
+  const desk = new PayrollDesk(team, payroll, new PayrollSchedules(team, now, { token: o.token, policy: payroll }), relayer);
   let wallets: Promise<StellarWallets> | null = null;
   const openWallets = () => {
     wallets ??= resolveWalletAsset(server, o.passphrase, o.token, o.viewAccount).then(

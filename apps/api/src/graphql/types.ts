@@ -751,6 +751,16 @@ export class UpcomingPayroll {
   @Field() adjusted!: boolean;
   @Field(() => ID, { nullable: true }) runId!: string | null;
   @Field(() => String, { nullable: true }) runState!: string | null;
+  @Field(() => String, { nullable: true }) outcome!: string | null;
+}
+
+@ObjectType()
+export class PayrollScheduleLine {
+  @Field(() => ID) employeeId!: string;
+  @Field() name!: string;
+  @Field(() => String, { nullable: true }) handle!: string | null;
+  @Field() recipientKind!: string;
+  @Field(() => String, { nullable: true }) units!: string | null;
 }
 
 @ObjectType()
@@ -771,6 +781,68 @@ export class PayrollSchedule {
   @Field(() => Float) updatedAt!: number;
   @Field() today!: string;
   @Field(() => [UpcomingPayroll]) upcoming!: UpcomingPayroll[];
+  @Field(() => String, { nullable: true }) privacy!: string | null;
+  @Field() publicConfirmed!: boolean;
+  @Field(() => [PayrollScheduleLine]) lines!: PayrollScheduleLine[];
+  @Field(() => String, { nullable: true }) total!: string | null;
+  @Field(() => String, { nullable: true }) scheduleHash!: string | null;
+  @Field() approved!: boolean;
+  @Field(() => ID, { nullable: true }) approvedBy!: string | null;
+  @Field(() => String, { nullable: true }) approvedByName!: string | null;
+  @Field(() => Float, { nullable: true }) approvedAt!: number | null;
+}
+
+@ObjectType()
+export class MyPayrollEmployer {
+  @Field(() => ID) businessId!: string;
+  @Field() businessName!: string;
+  @Field() state!: string;
+  @Field(() => String, { nullable: true }) department!: string | null;
+  @Field(() => String, { nullable: true }) payrollId!: string | null;
+  @Field(() => String, { nullable: true }) usualPayUnits!: string | null;
+  @Field() asset!: string;
+  @Field(() => Int) decimals!: number;
+  @Field(() => String, { nullable: true }) privacy!: string | null;
+  @Field(() => String, { nullable: true }) scheduleFrequency!: string | null;
+  @Field() scheduleApproved!: boolean;
+  @Field(() => Int, { nullable: true }) scheduleIntervalCount!: number | null;
+  @Field(() => String, { nullable: true }) scheduleIntervalUnit!: string | null;
+  @Field() scheduleMonthLast!: boolean;
+  @Field(() => String, { nullable: true }) scheduleFirstPayDate!: string | null;
+  @Field(() => String, { nullable: true }) nextPayDate!: string | null;
+  @Field(() => String, { nullable: true }) scheduledUnits!: string | null;
+  @Field() payoutReady!: boolean;
+}
+
+@ObjectType()
+export class MyPayrollPayment {
+  @Field(() => ID) id!: string;
+  @Field(() => ID) runId!: string;
+  @Field() businessName!: string;
+  @Field() period!: string;
+  @Field(() => String, { nullable: true }) payDate!: string | null;
+  @Field() units!: string;
+  @Field() asset!: string;
+  @Field(() => Int) decimals!: number;
+  @Field() privacy!: string;
+  @Field() state!: string;
+  @Field() runState!: string;
+  @Field(() => String, { nullable: true }) stage!: string | null;
+  @Field(() => String, { nullable: true }) txHash!: string | null;
+  @Field(() => Float, { nullable: true }) paidAt!: number | null;
+  @Field(() => Float) createdAt!: number;
+}
+
+@ObjectType()
+export class MyPayroll {
+  @Field() involved!: boolean;
+  @Field() today!: string;
+  @Field() asset!: string;
+  @Field(() => Int) decimals!: number;
+  @Field() totalReceivedUnits!: string;
+  @Field() needsSetup!: boolean;
+  @Field(() => [MyPayrollEmployer]) employers!: MyPayrollEmployer[];
+  @Field(() => [MyPayrollPayment]) payments!: MyPayrollPayment[];
 }
 
 @InputType()
@@ -791,6 +863,9 @@ export class PayrollScheduleInput {
   @Field(() => Int, { nullable: true }) maxPayments?: number | null;
   @Field(() => Int, { nullable: true }) intervalCount?: number | null;
   @Field(() => String, { nullable: true }) intervalUnit?: string | null;
+  @Field(() => [PayrollLineInput], { nullable: true }) lines?: PayrollLineInput[] | null;
+  @Field(() => String, { nullable: true }) privacy?: string | null;
+  @Field(() => Boolean, { nullable: true }) publicConfirmed?: boolean | null;
 }
 
 @ObjectType()

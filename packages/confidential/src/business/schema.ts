@@ -231,6 +231,28 @@ ALTER TABLE payroll_runs ADD COLUMN IF NOT EXISTS self_approved BOOLEAN NOT NULL
 ALTER TABLE payroll_runs DROP CONSTRAINT IF EXISTS payroll_runs_check;
 ALTER TABLE payroll_runs DROP CONSTRAINT IF EXISTS payroll_runs_decider_check;
 ALTER TABLE payroll_runs ADD CONSTRAINT payroll_runs_decider_check CHECK (decided_by IS NULL OR decided_by <> prepared_by OR self_approved);
+ALTER TABLE payroll_schedules ADD COLUMN IF NOT EXISTS privacy TEXT CHECK (privacy IN ('confidential', 'public'));
+ALTER TABLE payroll_schedules ADD COLUMN IF NOT EXISTS public_confirmed BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE payroll_schedules ADD COLUMN IF NOT EXISTS schedule_hash TEXT;
+ALTER TABLE payroll_schedules ADD COLUMN IF NOT EXISTS approved_hash TEXT;
+ALTER TABLE payroll_schedules ADD COLUMN IF NOT EXISTS approved_by TEXT;
+ALTER TABLE payroll_schedules ADD COLUMN IF NOT EXISTS approved_at TIMESTAMPTZ;
+ALTER TABLE payroll_schedules ADD COLUMN IF NOT EXISTS approved_public BOOLEAN NOT NULL DEFAULT false;
+CREATE TABLE IF NOT EXISTS payroll_schedule_lines (
+  business_id UUID NOT NULL REFERENCES payroll_schedules (business_id) ON DELETE CASCADE,
+  employee_id UUID NOT NULL REFERENCES employees (id),
+  units NUMERIC(39, 0) NOT NULL CHECK (units > 0),
+  expected_account TEXT,
+  PRIMARY KEY (business_id, employee_id)
+);
+CREATE TABLE IF NOT EXISTS payroll_schedule_runs (
+  business_id UUID NOT NULL REFERENCES businesses (id),
+  pay_date DATE NOT NULL,
+  run_id UUID,
+  outcome TEXT NOT NULL,
+  at TIMESTAMPTZ NOT NULL,
+  PRIMARY KEY (business_id, pay_date)
+);
 
 ${RECIPIENT_SCHEMA}
 ${TREASURY_SCHEMA}

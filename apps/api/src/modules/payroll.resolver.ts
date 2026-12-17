@@ -5,7 +5,7 @@ import type { Pool } from 'pg';
 import { withUserTx } from '@obiba/db';
 import { BusinessError, RelayRejected, type PayrollDesk, type VerifiedCaller } from '@obiba/confidential';
 import {
-  BusinessContact, BusinessContactInput, PaymentApproval, BusinessTreasury, PayrollDraft, PayrollDraftLine, PayrollDraftRevision, PersonalContact, PersonalContactInput, RecipientInput, RecipientPreview, AcceptResult, AuditEntry, Decision, Employee, InvitationIssued, PayrollLineInput, PayrollRun, PayrollSchedule, PayrollScheduleInput, PayrollTerms,
+  BusinessContact, BusinessContactInput, PaymentApproval, BusinessTreasury, MyPayroll, PayrollDraft, PayrollDraftLine, PayrollDraftRevision, PersonalContact, PersonalContactInput, RecipientInput, RecipientPreview, AcceptResult, AuditEntry, Decision, Employee, InvitationIssued, PayrollLineInput, PayrollRun, PayrollSchedule, PayrollScheduleInput, PayrollTerms,
   PreparedPayroll, PrivacyMode, ScheduleState, TreasuryTransfer, TreasuryTransferKind, WithdrawReason,
 } from '../graphql/types';
 import { appError } from '../errors';
@@ -167,6 +167,16 @@ export class PayrollResolver {
     return { optionsJson: await this.approvals.paymentOptions(req, binding('payroll_decide', businessId, runId, instructionHash)) };
   }
 
+  @Mutation(() => PaymentApproval)
+  @RateLimit('passkey_approval', 'passkey_options_ip')
+  async beginPayrollScheduleApproval(
+    @Context('req') req: ObibaRequest,
+    @Args('businessId', { type: () => ID }) businessId: string,
+    @Args('scheduleHash') scheduleHash: string,
+  ): Promise<PaymentApproval> {
+    return { optionsJson: await this.approvals.paymentOptions(req, binding('schedule_approve', businessId, scheduleHash)) };
+  }
+
   @Mutation(() => TreasuryTransfer)
   @RateLimit('money')
   async createTreasuryTransfer(
@@ -279,6 +289,23 @@ export class PayrollResolver {
     @Args('runId', { type: () => ID }) runId: string,
   ): Promise<PayrollRun | null> {
     return this.run(req, 'run', (d, c) => d.run(c, businessId, runId) as Promise<PayrollRun | null>);
+  }
+
+  @Query(() => MyPayroll)
+  async myPayroll(@Context('req') req: ObibaRequest): Promise<MyPayroll> {
+    if (!this.balances.service) {
+      return {
+        involved: false,
+        today: new Date().toISOString().slice(0, 10),
+        asset: 'USDC',
+        decimals: 7,
+        totalReceivedUnits: '0',
+        needsSetup: false,
+        employers: [],
+        payments: [],
+      };
+    }
+    return this.run(req, 'my_payroll', (d, c) => d.myPayroll(c) as Promise<MyPayroll>);
   }
 
   @Query(() => PayrollSchedule, { nullable: true })
@@ -415,6 +442,20 @@ export class PayrollResolver {
     @Args('version', { type: () => Int, nullable: true }) version: number | null,
   ): Promise<PayrollSchedule> {
     return this.run(req, 'schedule_save', (d, c) => d.saveSchedule(c, businessId, { ...input, endsOn: input.endsOn ?? null, maxPayments: input.maxPayments ?? null, intervalCount: input.intervalCount ?? null, intervalUnit: input.intervalUnit ?? null }, version ?? null) as Promise<PayrollSchedule>);
+  }
+
+  @Mutation(() => PayrollSchedule)
+  @RateLimit('money', 'money_daily')
+  async approvePayrollSchedule(
+    @Context('req') req: ObibaRequest,
+    @Args('businessId', { type: () => ID }) businessId: string,
+    @Args('version', { type: () => Int }) version: number,
+    @Args('scheduleHash') scheduleHash: string,
+    @Args('externalApproved', { defaultValue: false }) externalApproved: boolean,
+    @Args('approvalJson', { type: () => String, nullable: true }) approvalJson: string | null,
+  ): Promise<PayrollSchedule> {
+    await this.approvals.requirePayment(req, binding('schedule_approve', businessId, scheduleHash), approvalJson ?? null, 'payroll.schedule_approve');
+    return this.run(req, 'schedule_approve', (d, c) => d.approveSchedule(c, businessId, version, scheduleHash, externalApproved) as Promise<PayrollSchedule>);
   }
 
   @Mutation(() => PayrollSchedule)

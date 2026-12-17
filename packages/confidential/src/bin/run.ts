@@ -23,6 +23,7 @@ import { TestnetKeyStore, testnetCustodyConfig } from '../custody/testnet-keysto
 import { TreasurySetup } from '../custody/treasury';
 import { FaucetRefused, TestFaucet } from '../personal/faucet';
 import { BUSINESS_SCHEMA } from '../business/schema';
+import { ScheduledPayrolls } from '../business/schedules';
 import { TEAM_DEFAULTS, Team } from '../business/team';
 import type { TxFactory } from '../soroban';
 import { KeypairSigner, KmsRelaySigner, chooseSigner, type KmsClientLike, type RelaySigner, type SignerChoice } from '../signer';
@@ -418,6 +419,8 @@ async function main(): Promise<void> {
       launch('business', cfg.pollMs * 5, () => deposits.run());
       launch('business', cfg.pollMs * 5, () => fundings.settlePendingFundings());
       launch('business', cfg.pollMs * 5, () => fundings.settleProcessingTransfers());
+      const scheduled = new ScheduledPayrolls(db, payroll, now, cfg.alerts);
+      launch('business', cfg.pollMs * 30, () => scheduled.run());
       launch('business', cfg.pollMs * 5, async () => {
         const { rows } = await db.query("SELECT id FROM payroll_runs WHERE state = 'approved' ORDER BY decided_at LIMIT 5");
         for (const row of rows) await payroll.execute(row.id);

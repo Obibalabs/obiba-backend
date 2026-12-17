@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { isDate } from './schedule';
+import { isDate, todayIn, upcoming, type Frequency, type IntervalUnit } from './schedule';
 import { ContactsService, type BusinessContactInput, type PersonalContactInput } from './contacts';
 import { Recipients, type RecipientInput } from './recipients';
 import { BusinessTreasuryService } from './treasury';
@@ -8,10 +8,60 @@ import type { InvocationRequest } from '../soroban';
 import { parseInvocation } from '../submit';
 import type { Action } from './access';
 import { BusinessError } from './errors';
-import type { VerifiedCaller } from './identity';
+import { normalizeEmail, type VerifiedCaller } from './identity';
 import { summarize, type PaymentPrivacy, type Payroll, type PayrollLine, type PayrollSummary } from './payroll';
 import type { PayrollSchedules, ScheduleInput, ScheduleView } from './schedules';
 import type { BusinessContext, Team } from './team';
+
+export interface MyPayrollEmployer {
+  businessId: string;
+  businessName: string;
+  state: 'linked' | 'invited';
+  department: string | null;
+  payrollId: string | null;
+  usualPayUnits: string | null;
+  asset: string;
+  decimals: number;
+  privacy: 'confidential' | 'public' | null;
+  scheduleFrequency: string | null;
+  scheduleApproved: boolean;
+  scheduleIntervalCount: number | null;
+  scheduleIntervalUnit: string | null;
+  scheduleMonthLast: boolean;
+  scheduleFirstPayDate: string | null;
+  nextPayDate: string | null;
+  scheduledUnits: string | null;
+  payoutReady: boolean;
+}
+
+export interface MyPayrollPayment {
+  id: string;
+  runId: string;
+  businessName: string;
+  period: string;
+  payDate: string | null;
+  units: string;
+  asset: string;
+  decimals: number;
+  privacy: 'confidential' | 'public';
+  state: 'pending' | 'submitted' | 'settled' | 'failed';
+  runState: string;
+  stage: string | null;
+  txHash: string | null;
+  paidAt: number | null;
+  createdAt: number;
+}
+
+export interface MyPayroll {
+  involved: boolean;
+  today: string;
+  asset: string;
+  decimals: number;
+  totalReceivedUnits: string;
+  needsSetup: boolean;
+  employers: MyPayrollEmployer[];
+  payments: MyPayrollPayment[];
+}
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -231,8 +281,141 @@ export class PayrollDesk {
     return { ...runView({ ...rows[0], public_payees: items.rows.filter((i) => i.privacy === 'public').length }), total: visible ? total : null, summary: visible ? summarize(items.rows) : null, items: visible ? items.rows.map((i) => ({ employeeId: i.employee_id, name: i.name, account: i.account, recipientKind: i.recipient_kind, network: i.network, handle: i.handle, units: i.units, asset: i.asset, state: i.state, privacy: i.privacy, route: i.route, txHash: i.tx_hash, stage: i.stage ?? null, failure: i.failure ?? null })) : null };
   }
 
+  private async masked(caller: VerifiedCaller, businessId: string, view: ScheduleView): Promise<ScheduleView> {
+    if (seesAmounts(await this.view(businessId, caller, 'payroll.view'))) return view;
+    return { ...view, total: null, scheduleHash: null, lines: view.lines.map((l) => ({ ...l, units: null })) };
+  }
+
   async schedule(caller: VerifiedCaller, businessId: string): Promise<ScheduleView | null> {
-    return this.schedules.get(caller, await this.inside(businessId, caller));
+    const view = await this.schedules.get(caller, await this.inside(businessId, caller));
+    return view ? this.masked(caller, businessId, view) : null;
+  }
+
+  async myPayroll(caller: VerifiedCaller): Promise<MyPayroll> {
+    const terms = this.payroll.terms();
+    const email = caller.emailVerified && caller.email ? normalizeEmail(caller.email) : null;
+    const readyRow = await this.db.query(
+      "SELECT (EXISTS (SELECT 1 FROM payout_accounts WHERE uid = $1) OR EXISTS (SELECT 1 FROM personal_accounts WHERE uid = $1 AND state = 'active')) AS ready",
+      [caller.uid],
+    );
+    const confidentialReady = readyRow.rows[0]?.ready === true;
+    const { rows: empRows } = await this.db.query(
+      `SELECT e.id AS employee_id, e.business_id, b.canonical_id, b.name AS business_name, b.privacy_mode, b.timezone,
+              e.state, e.department, e.payroll_id,
+              comp.units::text AS comp_units,
+              s.frequency, to_char(s.first_pay_date, 'YYYY-MM-DD') AS first_day, s.month_last,
+              s.prepare_days, s.approve_days, to_char(s.ends_on, 'YYYY-MM-DD') AS end_day,
+              s.max_payments, s.interval_count, s.interval_unit,
+              s.privacy AS schedule_privacy, s.timezone AS schedule_tz,
+              (s.schedule_hash IS NOT NULL AND s.approved_hash = s.schedule_hash) AS schedule_approved,
+              sl.units::text AS schedule_units,
+              (s.business_id IS NOT NULL AND EXISTS (SELECT 1 FROM payroll_schedule_lines al WHERE al.business_id = s.business_id)) AS schedule_has_lines
+         FROM employees e
+         JOIN businesses b ON b.id = e.business_id
+         LEFT JOIN compensation comp ON comp.business_id = e.business_id AND comp.employee_id = e.id
+         LEFT JOIN payroll_schedules s ON s.business_id = e.business_id AND s.state = 'active'
+         LEFT JOIN payroll_schedule_lines sl ON sl.business_id = e.business_id AND sl.employee_id = e.id
+        WHERE (e.uid = $1 AND e.state = 'linked')
+           OR ($2::text IS NOT NULL AND e.state = 'invited' AND e.contact_kind = 'email' AND lower(e.contact) = $2)
+        ORDER BY b.name`,
+      [caller.uid, email],
+    );
+    const nowDate = new Date(this.team.now() * 1000);
+    const employers: MyPayrollEmployer[] = empRows.map((r) => {
+      const onSchedule = Boolean(r.frequency) && (r.schedule_units !== null || !r.schedule_has_lines);
+      const tz = (r.schedule_tz as string | null) ?? (r.timezone as string | null) ?? 'UTC';
+      let nextPayDate: string | null = null;
+      if (onSchedule && r.first_day) {
+        const today = todayIn(tz, nowDate);
+        const next = upcoming(
+          {
+            frequency: r.frequency as Frequency,
+            firstPayDate: r.first_day as string,
+            monthLast: r.month_last === true,
+            prepareDays: Number(r.prepare_days ?? 0),
+            approveDays: Number(r.approve_days ?? 0),
+            endsOn: (r.end_day as string | null) ?? null,
+            maxPayments: r.max_payments !== null && r.max_payments !== undefined ? Number(r.max_payments) : null,
+            intervalCount: r.interval_count !== null && r.interval_count !== undefined ? Number(r.interval_count) : null,
+            intervalUnit: (r.interval_unit as IntervalUnit | null) ?? null,
+          },
+          today > (r.first_day as string) ? today : (r.first_day as string),
+          1,
+        );
+        nextPayDate = next[0]?.payDate ?? null;
+      }
+      const privacy = ((onSchedule ? r.schedule_privacy : null) ?? r.privacy_mode ?? null) as 'confidential' | 'public' | null;
+      return {
+        businessId: (r.canonical_id as string | null) ?? (r.business_id as string),
+        businessName: r.business_name as string,
+        state: r.state as 'linked' | 'invited',
+        department: (r.department as string | null) ?? null,
+        payrollId: (r.payroll_id as string | null) ?? null,
+        usualPayUnits: (r.schedule_units as string | null) ?? (r.comp_units as string | null) ?? null,
+        asset: terms.asset,
+        decimals: terms.decimals,
+        privacy,
+        scheduleFrequency: onSchedule ? (r.frequency as string) : null,
+        scheduleApproved: onSchedule && r.schedule_approved === true,
+        scheduleIntervalCount: onSchedule && r.interval_count !== null && r.interval_count !== undefined ? Number(r.interval_count) : null,
+        scheduleIntervalUnit: onSchedule ? ((r.interval_unit as string | null) ?? null) : null,
+        scheduleMonthLast: onSchedule && r.month_last === true,
+        scheduleFirstPayDate: onSchedule ? ((r.first_day as string | null) ?? null) : null,
+        nextPayDate,
+        scheduledUnits: onSchedule ? ((r.schedule_units as string | null) ?? null) : null,
+        payoutReady: privacy === 'public' || confidentialReady,
+      };
+    });
+
+    const { rows: payRows } = await this.db.query(
+      `SELECT r.id AS run_id, i.employee_id, b.name AS business_name, r.period,
+              to_char(r.pay_date, 'YYYY-MM-DD') AS pay_day,
+              i.units::text AS units, i.asset, i.privacy, i.state, r.state AS run_state,
+              i.stage, i.tx_hash,
+              extract(epoch FROM coalesce(r.finished_at, r.decided_at, r.prepared_at))::float AS paid_at,
+              extract(epoch FROM r.prepared_at)::float AS created_at
+         FROM payroll_items i
+         JOIN payroll_runs r ON r.id = i.run_id
+         JOIN businesses b ON b.id = r.business_id
+        WHERE i.uid = $1
+          AND r.state IN ('approved', 'executing', 'settled', 'partially_failed', 'failed', 'blocked')
+          AND i.state <> 'cancelled'
+        ORDER BY coalesce(r.pay_date, r.prepared_at::date) DESC, r.prepared_at DESC
+        LIMIT 100`,
+      [caller.uid],
+    );
+    const payments: MyPayrollPayment[] = payRows.map((r) => ({
+      id: `${r.run_id}:${r.employee_id}`,
+      runId: r.run_id as string,
+      businessName: r.business_name as string,
+      period: r.period as string,
+      payDate: (r.pay_day as string | null) ?? null,
+      units: r.units as string,
+      asset: (r.asset as string) ?? terms.asset,
+      decimals: terms.decimals,
+      privacy: (r.privacy as 'confidential' | 'public') ?? 'confidential',
+      state: r.state as 'pending' | 'submitted' | 'settled' | 'failed',
+      runState: r.run_state as string,
+      stage: (r.stage as string | null) ?? null,
+      txHash: r.privacy === 'public' ? ((r.tx_hash as string | null) ?? null) : null,
+      paidAt: r.paid_at !== null && r.paid_at !== undefined ? Number(r.paid_at) : null,
+      createdAt: Number(r.created_at),
+    }));
+
+    const totalReceivedUnits = payments.reduce((sum, item) => (item.state === 'settled' ? sum + BigInt(item.units) : sum), 0n).toString();
+    const needsSetup = payments.some((item) => item.stage === 'awaiting_authorization')
+      || employers.some((e) => e.state === 'linked' && e.privacy !== 'public' && !e.payoutReady);
+
+    return {
+      involved: employers.length > 0 || payments.length > 0,
+      today: todayIn('UTC', nowDate),
+      asset: terms.asset,
+      decimals: terms.decimals,
+      totalReceivedUnits,
+      needsSetup,
+      employers,
+      payments,
+    };
   }
 
   async auditLog(caller: VerifiedCaller, businessId: string, before: string | null) {
@@ -309,7 +492,8 @@ export class PayrollDesk {
   }
 
   async saveSchedule(caller: VerifiedCaller, businessId: string, input: ScheduleInput, version: number | null): Promise<ScheduleView> {
-    return this.schedules.save(caller, await this.inside(businessId, caller), { ...input, endsOn: input.endsOn ?? null, maxPayments: input.maxPayments ?? null, intervalCount: input.intervalCount ?? null, intervalUnit: input.intervalUnit ?? null }, version);
+    const view = await this.schedules.save(caller, await this.inside(businessId, caller), { ...input, endsOn: input.endsOn ?? null, maxPayments: input.maxPayments ?? null, intervalCount: input.intervalCount ?? null, intervalUnit: input.intervalUnit ?? null }, version);
+    return this.masked(caller, businessId, view);
   }
 
   async setPayrollApprovals(caller: VerifiedCaller, businessId: string, approvals: number) {
@@ -318,7 +502,11 @@ export class PayrollDesk {
   }
 
   async setScheduleState(caller: VerifiedCaller, businessId: string, state: 'ACTIVE' | 'PAUSED', version: number): Promise<ScheduleView> {
-    return this.schedules.setState(caller, await this.inside(businessId, caller), state === 'ACTIVE' ? 'active' : 'paused', version);
+    return this.masked(caller, businessId, await this.schedules.setState(caller, await this.inside(businessId, caller), state === 'ACTIVE' ? 'active' : 'paused', version));
+  }
+
+  async approveSchedule(caller: VerifiedCaller, businessId: string, version: number, hash: string, publicConfirmed = false): Promise<ScheduleView> {
+    return this.masked(caller, businessId, await this.schedules.approve(caller, await this.inside(businessId, caller), version, hash, publicConfirmed));
   }
 
   async removeSchedule(caller: VerifiedCaller, businessId: string, version: number): Promise<boolean> {

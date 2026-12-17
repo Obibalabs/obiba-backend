@@ -291,14 +291,8 @@ export function depositEmail(d: Pick<DepositPollRow, 'id' | 'uid' | 'origin_asse
   const facts = { depositId: d.id, origin: originLabel(d.origin_asset), amount: d.amount_formatted && DECIMAL.test(d.amount_formatted) ? d.amount_formatted : null, at };
   const target = { uid: d.uid };
   switch (to) {
-    case 'DETECTED':
-    case 'CONVERTING':
-    case 'VERIFYING_SETTLEMENT':
-      return emailJob('DEPOSIT_PENDING', target, `deposit:${d.id}:PENDING`, facts);
     case 'REVIEW_REQUIRED':
       return emailJob('DEPOSIT_REVIEW', target, `deposit:${d.id}:REVIEW`, facts);
-    case 'EXPIRED':
-      return emailJob('DEPOSIT_FAILED', target, `deposit:${d.id}:EXPIRED`, { ...facts, reason: 'EXPIRED' });
     case 'INCOMPLETE':
     case 'REFUND_PENDING':
       return emailJob('DEPOSIT_FAILED', target, `deposit:${d.id}:REFUNDING`, { ...facts, reason: 'REFUNDING' });

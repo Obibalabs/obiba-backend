@@ -5,7 +5,7 @@ import { PgLiveDirectory, type VerifiedCaller } from '../src/business/identity';
 import { NO_PROVER, Payroll, type RelaySubmitter } from '../src/business/payroll';
 import { PayrollDesk } from '../src/business/desk';
 import { Recipients } from '../src/business/recipients';
-import { PayrollSchedules } from '../src/business/schedules';
+import { PayrollSchedules, ScheduledPayrolls } from '../src/business/schedules';
 import { Team, TEAM_DEFAULTS } from '../src/business/team';
 import { BusinessTreasuryService } from '../src/business/treasury';
 import { DepositShielding, SHIELD_DEFAULTS, SHIELD_SCHEMA } from '../src/personal/shielding';
@@ -182,7 +182,7 @@ describe('confidential payroll from the Business Treasury', () => {
   });
 
   test('treats every linked Obiba member as payable and offers both choices', async () => {
-    const payrollDesk = new PayrollDesk(team, payroll, new PayrollSchedules(team, now), {} as never);
+    const payrollDesk = new PayrollDesk(team, payroll, new PayrollSchedules(team, now, { token: TOKEN, policy: payroll }), {} as never);
     const members = await payrollDesk.members(caller('owner'), canonical);
     expect(members.filter((m) => m.recipientKind === 'obiba_account').map((m) => m.payoutReady)).toEqual([true, true, true]);
     expect(await payrollDesk.terms(caller('owner'), canonical)).toMatchObject({ choosePrivacy: true, treasuryReady: true, route: expect.any(String) });
@@ -411,5 +411,81 @@ describe('confidential payroll from the Business Treasury', () => {
     expect(await payoutOf(run.runId, 'wally')).toBeUndefined();
     await conf('UPDATE employees SET wallet = $2 WHERE id = $1', [employees.wally, WALLET]);
     await expect(payroll.prepare(caller('owner'), business, period(), [{ employeeId: employees.wally!, units: '100000000', expectedAccount: moved }], true, undefined, 'confidential')).rejects.toThrow('A recipient changed');
+  });
+});
+
+describe('scheduled paydays from the Business Treasury', () => {
+  test('reserves only on prepareOn for the next occurrence, releases on schedule change/pause, notifies on shortfall, and retries after top-up', async () => {
+    const startClock = clock;
+    const startUnits = await treasuryUnits();
+    const sched = new PayrollSchedules(team, now, { token: TOKEN, policy: payroll });
+    const alertSink = new MemorySink();
+    const runner = new ScheduledPayrolls(dbs.confidential, payroll, now, alertSink);
+
+    const saved = await sched.save(
+      caller('owner'),
+      business,
+      { frequency: 'weekly', firstPayDate: '2040-01-19', monthLast: false, prepareDays: 10, approveDays: 1, endsOn: null, maxPayments: null, privacy: 'public', lines: [{ employeeId: employees.ama!, units: '1000000000' }] },
+      null,
+    );
+    const approvedSched = await sched.approve(caller('checker'), business, saved.version, saved.scheduleHash!);
+    expect(approvedSched.approved).toBe(true);
+    expect(await treasuryUnits()).toEqual(startUnits);
+
+    clock = Date.UTC(2040, 0, 17, 9) / 1000;
+    expect(await runner.run()).toBe(1);
+    expect(await runner.run()).toBe(0);
+    const rec = (await conf("SELECT outcome, run_id FROM payroll_schedule_runs WHERE business_id = $1 AND pay_date = '2040-01-19'", [business]))[0];
+    expect(rec.outcome).toBe('approved');
+    const secondClaim = await conf("SELECT outcome FROM payroll_schedule_runs WHERE business_id = $1 AND pay_date = '2040-01-26'", [business]);
+    expect(secondClaim).toHaveLength(0);
+    const runRow = (await conf('SELECT state, privacy, decided_by, self_approved, reserved_units::text AS reserved FROM payroll_runs WHERE id = $1', [rec.run_id]))[0];
+    expect(runRow).toEqual({ state: 'approved', privacy: 'public', decided_by: uid('checker'), self_approved: false, reserved: '100000000' });
+    expect(await treasuryUnits()).toEqual({ available: startUnits.available - 100_000_000n, reserved: startUnits.reserved + 100_000_000n });
+    const items = await conf('SELECT privacy, route FROM payroll_items WHERE run_id = $1', [rec.run_id]);
+    expect(items).toEqual([{ privacy: 'public', route: 'treasury_public' }]);
+
+    const paused = await sched.setState(caller('owner'), business, 'paused', approvedSched.version);
+    expect(paused.approved).toBe(true);
+    expect(await treasuryUnits()).toEqual(startUnits);
+    expect((await conf('SELECT state FROM payroll_runs WHERE id = $1', [rec.run_id]))[0].state).toBe('cancelled');
+
+    const resumed = await sched.setState(caller('owner'), business, 'active', paused.version);
+    expect(await runner.run()).toBe(1);
+    expect(await treasuryUnits()).toEqual({ available: startUnits.available - 100_000_000n, reserved: startUnits.reserved + 100_000_000n });
+
+    const edited = await sched.save(
+      caller('owner'),
+      business,
+      { frequency: 'weekly', firstPayDate: '2040-01-26', monthLast: false, prepareDays: 2, approveDays: 1, endsOn: null, maxPayments: null, privacy: 'confidential', lines: [{ employeeId: employees.ama!, units: '90000000000' }] },
+      resumed.version,
+    );
+    expect(edited.approved).toBe(false);
+    expect(await treasuryUnits()).toEqual(startUnits);
+
+    const bigApproved = await sched.approve(caller('checker'), business, edited.version, edited.scheduleHash!);
+    clock = Date.UTC(2040, 0, 24, 9) / 1000;
+    expect(await runner.run()).toBe(0);
+    expect(await runner.run()).toBe(0);
+    const shortfall = (await conf("SELECT outcome, run_id FROM payroll_schedule_runs WHERE business_id = $1 AND pay_date = '2040-01-26'", [business]))[0];
+    expect(shortfall).toEqual({ outcome: 'INSUFFICIENT_FUNDS', run_id: null });
+    expect(alertSink.fired.filter((e) => e.rule === 'scheduled_payroll_failed')).toHaveLength(1);
+    const shortfallMail = await conf("SELECT job FROM email_handoffs WHERE kind = 'PAYROLL_FAILED' AND dedupe_key LIKE $1", [`confidential:schedule:${business}:2040-01-26:shortfall:%`]);
+    expect(shortfallMail.length).toBeGreaterThan(0);
+    expect(await treasuryUnits()).toEqual(startUnits);
+    expect((await conf("SELECT count(*)::int AS n FROM payroll_entitlements WHERE business_id = $1 AND period = '2040-01-26'", [business]))[0].n).toBe(0);
+    const view = (await sched.get(caller('owner'), business))!;
+    expect(view.upcoming.find((u) => u.payDate === '2040-01-26')?.outcome).toBe('INSUFFICIENT_FUNDS');
+
+    clock = Date.UTC(2040, 0, 24, 10) / 1000;
+    await conf('UPDATE business_treasury_accounts SET available_units = available_units + 9000000000, updated_at = to_timestamp($2) WHERE business_id = $1', [business, clock]);
+    expect(await runner.run()).toBe(1);
+    const recovered = (await conf("SELECT outcome, run_id FROM payroll_schedule_runs WHERE business_id = $1 AND pay_date = '2040-01-26'", [business]))[0];
+    expect(recovered.outcome).toBe('approved');
+    await sched.remove(caller('owner'), business, bigApproved.version);
+    expect((await conf('SELECT state FROM payroll_runs WHERE id = $1', [recovered.run_id]))[0].state).toBe('cancelled');
+    await conf('UPDATE business_treasury_accounts SET available_units = available_units - 9000000000, updated_at = to_timestamp($2) WHERE business_id = $1', [business, clock]);
+    expect(await treasuryUnits()).toEqual(startUnits);
+    clock = startClock;
   });
 });
