@@ -1199,7 +1199,7 @@ type Mutation {
   payCheckoutWithWallet(checkoutId: String!, wallet: String!): CheckoutPayResult!
   prepareInternalTestPayment(input: SandboxRequestInput!): InternalTestPayment!
   prepareInvoicePayment(invoiceId: String!): PreparedOp!
-  preparePayroll(businessId: ID!, draft: PayrollDraftRevision, externalApproved: Boolean! = false, lines: [PayrollLineInput!], period: String!, privacy: PrivacyMode): PreparedPayroll!
+  preparePayroll(approveDays: Int, approverUids: [ID!], businessId: ID!, draft: PayrollDraftRevision, externalApproved: Boolean! = false, lines: [PayrollLineInput!], period: String!, prepareDays: Int, privacy: PrivacyMode, requiredApprovals: Int): PreparedPayroll!
   prepareRemoveDevice(approvalJson: String, publicKey: String!): AccountCall!
   prepareTokenEnable(token: String!): AccountCall!
   prepareTransfer(input: PrepareTransferInput!): PreparedOp!
@@ -1384,7 +1384,24 @@ input PayrollLineInput {
   units: String!
 }
 
+type PayrollApprovalRecord {
+  approvedAt: Float!
+  displayName: String
+  handle: String
+  uid: ID!
+}
+
+type PayrollApprover {
+  displayName: String!
+  handle: String
+  role: String!
+  uid: ID!
+}
+
 type PayrollRun {
+  approvals: [PayrollApprovalRecord!]!
+  approveBy: String
+  approverUids: [ID!]!
   blockedReason: String
   decidedAt: Float
   decidedBy: ID
@@ -1397,9 +1414,11 @@ type PayrollRun {
   payees: Int!
   paymentPrivacy: String!
   period: String!
+  prepareOn: String
   preparedAt: Float!
   preparedBy: ID!
   privacy: String!
+  requiredApprovals: Int!
   scheduled: Boolean!
   state: String!
   summary: PayrollSummary
@@ -1457,11 +1476,13 @@ type MyPayrollPayment {
 }
 
 type PayrollSchedule {
+  approvals: [PayrollApprovalRecord!]!
   approveDays: Int!
   approved: Boolean!
   approvedAt: Float
   approvedBy: ID
   approvedByName: String
+  approverUids: [ID!]!
   endsOn: String
   firstPayDate: String!
   frequency: String!
@@ -1473,6 +1494,7 @@ type PayrollSchedule {
   prepareDays: Int!
   privacy: String
   publicConfirmed: Boolean!
+  requiredApprovals: Int!
   scheduleHash: String
   state: String!
   timezone: String!
@@ -1486,6 +1508,7 @@ type PayrollSchedule {
 
 input PayrollScheduleInput {
   approveDays: Int!
+  approverUids: [ID!]
   endsOn: String
   firstPayDate: String!
   frequency: String!
@@ -1497,6 +1520,7 @@ input PayrollScheduleInput {
   prepareDays: Int!
   privacy: String
   publicConfirmed: Boolean
+  requiredApprovals: Int
 }
 
 type PayrollScheduleLine {
@@ -1519,6 +1543,7 @@ type PayrollTerms {
   asset: String!
   choosePrivacy: Boolean!
   decimals: Int!
+  eligibleApprovers: [PayrollApprover!]!
   maxUnits: String!
   privacy: String!
   route: String

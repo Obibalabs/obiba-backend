@@ -385,7 +385,18 @@ export class PersonalAccounts {
     const base = await this.view(caller);
     if (!base) return null;
     if (base.state !== 'active') {
-      return { ...base, latestLedger: await this.chain.latestLedger(), spendingKey: null, viewingKey: null, spendable: null, receiving: null, auditorKey: null, events: [], hasMore: false };
+      const stored = await this.db.query<{ spending_key: string; viewing_key: string }>('SELECT spending_key, viewing_key FROM personal_accounts WHERE uid = $1', [caller.uid]);
+      return {
+        ...base,
+        latestLedger: await this.chain.latestLedger(),
+        spendingKey: stored.rows[0]?.spending_key ?? null,
+        viewingKey: stored.rows[0]?.viewing_key ?? null,
+        spendable: null,
+        receiving: null,
+        auditorKey: null,
+        events: [],
+        hasMore: false,
+      };
     }
     const [latestLedger, chain, auditorKey] = await Promise.all([
       this.chain.latestLedger(), this.chain.confidentialAccount(base.account), this.chain.auditorKey(base.auditorId),

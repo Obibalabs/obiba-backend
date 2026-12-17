@@ -218,14 +218,14 @@ BEGIN
   END LOOP;
 END $$;
 ALTER TABLE payroll_schedules ADD CONSTRAINT payroll_schedules_frequency_check
-  CHECK (frequency IN ('daily', 'weekly', 'biweekly', 'monthly', 'quarterly', 'custom'));
+  CHECK (frequency IN ('daily', 'weekly', 'biweekly', 'monthly', 'quarterly', 'yearly', 'custom'));
 ALTER TABLE payroll_schedules ADD CONSTRAINT payroll_schedules_interval_check CHECK (
   (frequency = 'custom') = (interval_count IS NOT NULL AND interval_unit IS NOT NULL)
   AND (frequency = 'custom' OR (interval_count IS NULL AND interval_unit IS NULL))
-  AND (interval_unit IS NULL OR (interval_unit = 'day' AND interval_count BETWEEN 1 AND 365) OR (interval_unit = 'week' AND interval_count BETWEEN 1 AND 52) OR (interval_unit = 'month' AND interval_count BETWEEN 1 AND 24))
+  AND (interval_unit IS NULL OR (interval_unit = 'day' AND interval_count BETWEEN 1 AND 365) OR (interval_unit = 'week' AND interval_count BETWEEN 1 AND 52) OR (interval_unit = 'month' AND interval_count BETWEEN 1 AND 24) OR (interval_unit = 'year' AND interval_count BETWEEN 1 AND 10))
 );
 ALTER TABLE payroll_schedules ADD CONSTRAINT payroll_schedules_month_last_check
-  CHECK (NOT month_last OR frequency IN ('monthly', 'quarterly') OR (frequency = 'custom' AND interval_unit = 'month'));
+  CHECK (NOT month_last OR frequency IN ('monthly', 'quarterly', 'yearly') OR (frequency = 'custom' AND interval_unit IN ('month', 'year')));
 ALTER TABLE businesses ADD COLUMN IF NOT EXISTS payroll_approvals SMALLINT NOT NULL DEFAULT 1 CHECK (payroll_approvals IN (1, 2));
 ALTER TABLE payroll_runs ADD COLUMN IF NOT EXISTS self_approved BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE payroll_runs DROP CONSTRAINT IF EXISTS payroll_runs_check;
@@ -238,6 +238,27 @@ ALTER TABLE payroll_schedules ADD COLUMN IF NOT EXISTS approved_hash TEXT;
 ALTER TABLE payroll_schedules ADD COLUMN IF NOT EXISTS approved_by TEXT;
 ALTER TABLE payroll_schedules ADD COLUMN IF NOT EXISTS approved_at TIMESTAMPTZ;
 ALTER TABLE payroll_schedules ADD COLUMN IF NOT EXISTS approved_public BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE payroll_schedules ADD COLUMN IF NOT EXISTS required_approvals SMALLINT NOT NULL DEFAULT 1 CHECK (required_approvals BETWEEN 1 AND 10);
+ALTER TABLE payroll_schedules ADD COLUMN IF NOT EXISTS approver_uids TEXT[] NOT NULL DEFAULT '{}';
+CREATE TABLE IF NOT EXISTS payroll_schedule_approvals (
+  business_id UUID NOT NULL REFERENCES payroll_schedules (business_id) ON DELETE CASCADE,
+  schedule_hash TEXT NOT NULL,
+  approver_uid TEXT NOT NULL,
+  approved_public BOOLEAN NOT NULL DEFAULT false,
+  approved_at TIMESTAMPTZ NOT NULL,
+  PRIMARY KEY (business_id, schedule_hash, approver_uid)
+);
+ALTER TABLE payroll_runs ADD COLUMN IF NOT EXISTS required_approvals SMALLINT NOT NULL DEFAULT 1 CHECK (required_approvals BETWEEN 1 AND 10);
+ALTER TABLE payroll_runs ADD COLUMN IF NOT EXISTS approver_uids TEXT[] NOT NULL DEFAULT '{}';
+ALTER TABLE payroll_runs ADD COLUMN IF NOT EXISTS prepare_on DATE;
+ALTER TABLE payroll_runs ADD COLUMN IF NOT EXISTS approve_by DATE;
+CREATE TABLE IF NOT EXISTS payroll_run_approvals (
+  run_id UUID NOT NULL REFERENCES payroll_runs (id) ON DELETE CASCADE,
+  approver_uid TEXT NOT NULL,
+  approved_public BOOLEAN NOT NULL DEFAULT false,
+  approved_at TIMESTAMPTZ NOT NULL,
+  PRIMARY KEY (run_id, approver_uid)
+);
 CREATE TABLE IF NOT EXISTS payroll_schedule_lines (
   business_id UUID NOT NULL REFERENCES payroll_schedules (business_id) ON DELETE CASCADE,
   employee_id UUID NOT NULL REFERENCES employees (id),

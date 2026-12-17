@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { emailJob } from '@obiba/domain';
+import { emailJob, type BusinessRole } from '@obiba/domain';
 import type { Pool, PoolClient } from 'pg';
 import type { AlertSink } from '../alerts';
 import { BusinessError } from './errors';
@@ -7,6 +7,15 @@ import { queueEmail, type Queryable } from './handoff';
 import type { VerifiedCaller } from './identity';
 import { checkRule, todayIn, upcoming, type Frequency, type IntervalUnit, type ScheduleRule } from './schedule';
 import type { Team } from './team';
+
+const APPROVER_ROLES: BusinessRole[] = ['admin', 'payroll_maker', 'payroll_checker'];
+
+export interface ScheduleApprovalRecord {
+  uid: string;
+  displayName: string | null;
+  handle: string | null;
+  approvedAt: number;
+}
 
 export interface ScheduleInput {
   frequency: string;
@@ -21,6 +30,8 @@ export interface ScheduleInput {
   lines?: ScheduleLineInput[] | null;
   privacy?: string | null;
   publicConfirmed?: boolean | null;
+  requiredApprovals?: number | null;
+  approverUids?: string[] | null;
 }
 
 export interface ScheduleLineInput {
@@ -64,6 +75,9 @@ export interface ScheduleView extends ScheduleRule {
   approvedBy: string | null;
   approvedByName: string | null;
   approvedAt: number | null;
+  requiredApprovals: number;
+  approverUids: string[];
+  approvals: ScheduleApprovalRecord[];
 }
 
 export interface ApprovalPolicyChecker {
@@ -78,11 +92,15 @@ export function scheduleHash(input: {
   privacy: string | null;
   publicConfirmed: boolean;
   token: string;
+  requiredApprovals?: number;
+  approverUids?: string[];
 }): string {
   const sorted = [...input.lines]
     .sort((a, b) => (a.employeeId < b.employeeId ? -1 : a.employeeId > b.employeeId ? 1 : 0))
     .map((l) => [l.employeeId, String(l.units), l.expectedAccount ?? null]);
-  const canonical = JSON.stringify({
+  const reqApprovals = input.requiredApprovals ?? 1;
+  const approvers = [...(input.approverUids ?? [])].sort();
+  const base: Record<string, unknown> = {
     v: 1,
     business: input.businessId,
     token: input.token,
@@ -100,14 +118,19 @@ export function scheduleHash(input: {
     privacy: input.privacy ?? null,
     publicConfirmed: input.publicConfirmed,
     lines: sorted,
-  });
+  };
+  if (reqApprovals !== 1 || approvers.length > 0) {
+    base.requiredApprovals = reqApprovals;
+    base.approverUids = approvers;
+  }
+  const canonical = JSON.stringify(base);
   return createHash('sha256').update(canonical).digest('hex');
 }
 
 const UNITS = /^[1-9]\d{0,38}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-const FREQUENCIES = new Set<Frequency>(['daily', 'weekly', 'biweekly', 'monthly', 'quarterly', 'custom']);
+const FREQUENCIES = new Set<Frequency>(['daily', 'weekly', 'biweekly', 'monthly', 'quarterly', 'yearly', 'custom']);
 const PROBLEMS: Record<string, string> = {
   INVALID_DATE: 'Choose a real date',
   INVALID_LEAD: 'Choose valid preparation and approval days',
@@ -189,6 +212,27 @@ export class PayrollSchedules {
     ).rows;
     const approved = Boolean(row.schedule_hash && row.approved_hash === row.schedule_hash);
     const approverName = approved && row.approved_by ? (await this.team.profile(row.approved_by as string))?.displayName ?? null : null;
+    const approvalRows = row.schedule_hash
+      ? (
+          await c.query(
+            'SELECT approver_uid, extract(epoch FROM approved_at)::bigint AS approved_at FROM payroll_schedule_approvals WHERE business_id = $1 AND schedule_hash = $2 ORDER BY approved_at',
+            [businessId, row.schedule_hash],
+          )
+        ).rows
+      : [];
+    const approvals: ScheduleApprovalRecord[] = await Promise.all(
+      approvalRows.map(async (a) => {
+        const prof = await this.team.profile(a.approver_uid as string).catch(() => null);
+        return {
+          uid: a.approver_uid as string,
+          displayName: prof?.displayName ?? null,
+          handle: prof?.handle ?? null,
+          approvedAt: Number(a.approved_at),
+        };
+      }),
+    );
+    const requiredApprovals = Number(row.required_approvals ?? 1);
+    const approverUids = Array.isArray(row.approver_uids) ? (row.approver_uids as string[]) : [];
     return {
       ...r,
       timezone: row.timezone,
@@ -207,6 +251,9 @@ export class PayrollSchedules {
       approvedBy: approved ? (row.approved_by as string | null) ?? null : null,
       approvedByName: approverName,
       approvedAt: approved && row.approved_at ? Math.floor(new Date(row.approved_at).getTime() / 1000) : null,
+      requiredApprovals,
+      approverUids,
+      approvals,
     };
   }
 
@@ -227,28 +274,38 @@ export class PayrollSchedules {
       const problem = checkRule(r, this.today(timezone));
       if (problem) throw new BusinessError('INVALID_SCHEDULE', PROBLEMS[problem]!, problem);
       const lines = await this.checkLines(c, businessId, input);
+      const approvalCfg = await this.checkApprovals(c, businessId, input);
       const values = [businessId, r.frequency, r.firstPayDate, r.monthLast, timezone, r.prepareDays, r.approveDays, r.endsOn, r.maxPayments, caller.uid, this.now(), r.intervalCount, r.intervalUnit];
       if (version === null) {
         const inserted = await c.query(
-          `INSERT INTO payroll_schedules (business_id, frequency, first_pay_date, month_last, timezone, prepare_days, approve_days, ends_on, max_payments, state, version, updated_by, updated_at, interval_count, interval_unit)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'active', 1, $10, to_timestamp($11), $12, $13) ON CONFLICT (business_id) DO NOTHING`,
-          values,
+          `INSERT INTO payroll_schedules (business_id, frequency, first_pay_date, month_last, timezone, prepare_days, approve_days, ends_on, max_payments, state, version, updated_by, updated_at, interval_count, interval_unit, required_approvals, approver_uids)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'active', 1, $10, to_timestamp($11), $12, $13, $14, $15) ON CONFLICT (business_id) DO NOTHING`,
+          [...values, approvalCfg.requiredApprovals, approvalCfg.approverUids],
         );
         if (!inserted.rowCount) throw new BusinessError('SCHEDULE_EXISTS', 'This business already has a payroll schedule');
         await this.team.audit(c, businessId, caller.uid, 'schedule.created');
       } else {
         const updated = await c.query(
           `UPDATE payroll_schedules SET frequency = $2, first_pay_date = $3, month_last = $4, timezone = $5, prepare_days = $6, approve_days = $7, ends_on = $8, max_payments = $9,
-                  updated_by = $10, updated_at = to_timestamp($11), interval_count = $12, interval_unit = $13, version = version + 1
-            WHERE business_id = $1 AND version = $14`,
-          [...values, version],
+                  updated_by = $10, updated_at = to_timestamp($11), interval_count = $12, interval_unit = $13, required_approvals = $14, approver_uids = $15, version = version + 1
+            WHERE business_id = $1 AND version = $16`,
+          [...values, approvalCfg.requiredApprovals, approvalCfg.approverUids, version],
         );
         if (!updated.rowCount) throw new BusinessError('STALE_SCHEDULE', 'This schedule changed. Review it again');
         await this.team.audit(c, businessId, caller.uid, 'schedule.updated');
       }
       const prev = version === null ? null : (await c.query('SELECT schedule_hash FROM payroll_schedules WHERE business_id = $1 FOR UPDATE', [businessId])).rows[0]?.schedule_hash as string | null | undefined;
       const hash = lines.rows.length
-        ? scheduleHash({ businessId, rule: r, lines: lines.rows, privacy: lines.privacy, publicConfirmed: lines.publicConfirmed, token: this.token })
+        ? scheduleHash({
+            businessId,
+            rule: r,
+            lines: lines.rows,
+            privacy: lines.privacy,
+            publicConfirmed: lines.publicConfirmed,
+            token: this.token,
+            requiredApprovals: approvalCfg.requiredApprovals,
+            approverUids: approvalCfg.approverUids,
+          })
         : null;
       await c.query(
         `UPDATE payroll_schedules
@@ -261,6 +318,7 @@ export class PayrollSchedules {
         [businessId, lines.privacy, lines.publicConfirmed, hash],
       );
       if (version !== null && prev !== hash) {
+        await c.query('DELETE FROM payroll_schedule_approvals WHERE business_id = $1', [businessId]);
         await this.policy?.cancelUnpaidScheduledLocked?.(c, businessId, caller.uid);
         await c.query('DELETE FROM payroll_schedule_runs WHERE business_id = $1 AND run_id IS NULL AND pay_date >= $2::date', [businessId, this.today(timezone)]);
       }
@@ -270,6 +328,32 @@ export class PayrollSchedules {
       }
       return (await this.view(c, businessId))!;
     });
+  }
+
+  private async checkApprovals(
+    c: PoolClient,
+    businessId: string,
+    input: Pick<ScheduleInput, 'requiredApprovals' | 'approverUids'>,
+  ): Promise<{ requiredApprovals: number; approverUids: string[] }> {
+    const eligible = new Set(await this.team.recipients(c, businessId, APPROVER_ROLES));
+    const rawUids = (input.approverUids ?? []).map((u) => u.trim());
+    if (rawUids.some((u) => !u) || new Set(rawUids).size !== rawUids.length) {
+      throw new BusinessError('INVALID_INPUT', 'Choose each approver once');
+    }
+    if (rawUids.some((u) => !eligible.has(u))) {
+      throw new BusinessError('INVALID_INPUT', 'Only authorized approvers can be selected');
+    }
+    const required = input.requiredApprovals ?? 1;
+    if (!Number.isInteger(required) || required < 1 || required > 10) {
+      throw new BusinessError('INVALID_INPUT', 'Choose how many approvals are required');
+    }
+    if (rawUids.length > 0 && required > rawUids.length) {
+      throw new BusinessError('INVALID_INPUT', 'Select at least as many approvers as required');
+    }
+    if (rawUids.length === 0 && required > Math.max(eligible.size, 1)) {
+      throw new BusinessError('INVALID_INPUT', 'Not enough authorized approvers on your team');
+    }
+    return { requiredApprovals: required, approverUids: rawUids };
   }
 
   private async checkLines(c: PoolClient, businessId: string, input: ScheduleInput): Promise<{ rows: Array<{ employeeId: string; units: string; expectedAccount: string | null }>; privacy: string | null; publicConfirmed: boolean }> {
@@ -315,6 +399,11 @@ export class PayrollSchedules {
       if (lines.some((l) => l.recipient_kind === 'external_wallet' && (!l.expected_account || l.expected_account !== l.wallet))) {
         throw new BusinessError('STALE_REVIEW', 'A recipient changed. Review the schedule again');
       }
+      const requiredApprovals = Number(row.required_approvals ?? 1);
+      const approverUids: string[] = Array.isArray(row.approver_uids) ? (row.approver_uids as string[]) : [];
+      if (approverUids.length > 0 && !approverUids.includes(caller.uid)) {
+        throw new BusinessError('FORBIDDEN', 'You are not listed as an approver for this schedule');
+      }
       const recomputed = scheduleHash({
         businessId,
         rule: rule(row),
@@ -322,12 +411,19 @@ export class PayrollSchedules {
         privacy: (row.privacy as string | null) ?? null,
         publicConfirmed: row.public_confirmed === true,
         token: this.token,
+        requiredApprovals,
+        approverUids,
       });
       if (!row.schedule_hash || recomputed !== row.schedule_hash || reviewedHash !== row.schedule_hash) {
         throw new BusinessError('STALE_SCHEDULE', 'This schedule changed. Review it again');
       }
+      const already = await c.query(
+        'SELECT 1 FROM payroll_schedule_approvals WHERE business_id = $1 AND schedule_hash = $2 AND approver_uid = $3',
+        [businessId, reviewedHash, caller.uid],
+      );
+      if (already.rowCount) throw new BusinessError('ALREADY_APPROVED', 'You already approved this schedule');
       const own = row.updated_by === caller.uid;
-      if (own) {
+      if (own && requiredApprovals === 1 && approverUids.length === 0) {
         const selfApprove = this.policy
           ? (await this.policy.approvalPolicy(c, businessId, row.updated_by)).selfApprove
           : (await c.query('SELECT payroll_approvals FROM businesses WHERE id = $1', [businessId])).rows[0]?.payroll_approvals < 2
@@ -337,12 +433,32 @@ export class PayrollSchedules {
       const hasExternal = lines.some((l) => l.recipient_kind === 'external_wallet');
       if (hasExternal && (!row.public_confirmed || !publicConfirmed)) throw new BusinessError('INVALID_INPUT', 'Confirm the public payroll payouts');
       await c.query(
-        'UPDATE payroll_schedules SET approved_hash = $2, approved_by = $3, approved_at = to_timestamp($4), approved_public = $5, version = version + 1 WHERE business_id = $1 AND version = $6',
-        [businessId, reviewedHash, caller.uid, this.now(), hasExternal && publicConfirmed, version],
+        'INSERT INTO payroll_schedule_approvals (business_id, schedule_hash, approver_uid, approved_public, approved_at) VALUES ($1, $2, $3, $4, to_timestamp($5))',
+        [businessId, reviewedHash, caller.uid, hasExternal && publicConfirmed, this.now()],
       );
-      const auditId = await this.team.audit(c, businessId, caller.uid, 'schedule.approved', reviewedHash);
-      for (const uid of await this.team.recipients(c, businessId, ['admin'])) {
-        await queueEmail(c, emailJob('PAYROLL_DECIDED', { uid }, `confidential:schedule:${auditId}:approved:${uid}`, { businessName: name, runId: businessId, period: 'Standing payroll', decision: 'APPROVED' }), this.now());
+      const eligible = new Set(await this.team.recipients(c, businessId, APPROVER_ROLES));
+      const allowedSet = approverUids.length > 0 ? new Set(approverUids.filter((u) => eligible.has(u))) : eligible;
+      const recorded = (
+        await c.query('SELECT approver_uid FROM payroll_schedule_approvals WHERE business_id = $1 AND schedule_hash = $2', [businessId, reviewedHash])
+      ).rows
+        .map((r) => r.approver_uid as string)
+        .filter((u) => allowedSet.has(u));
+      if (recorded.length >= requiredApprovals) {
+        await c.query(
+          'UPDATE payroll_schedules SET approved_hash = $2, approved_by = $3, approved_at = to_timestamp($4), approved_public = $5, version = version + 1 WHERE business_id = $1 AND version = $6',
+          [businessId, reviewedHash, caller.uid, this.now(), hasExternal && publicConfirmed, version],
+        );
+        const auditId = await this.team.audit(c, businessId, caller.uid, 'schedule.approved', reviewedHash);
+        for (const uid of await this.team.recipients(c, businessId, ['admin'])) {
+          await queueEmail(c, emailJob('PAYROLL_DECIDED', { uid }, `confidential:schedule:${auditId}:approved:${uid}`, { businessName: name, runId: businessId, period: 'Standing payroll', decision: 'APPROVED' }), this.now());
+        }
+      } else {
+        await c.query('UPDATE payroll_schedules SET version = version + 1 WHERE business_id = $1 AND version = $2', [businessId, version]);
+        const auditId = await this.team.audit(c, businessId, caller.uid, 'schedule.approval_recorded', reviewedHash);
+        const done = new Set(recorded);
+        for (const uid of [...allowedSet].filter((u) => !done.has(u))) {
+          await queueEmail(c, emailJob('PAYROLL_APPROVAL_REQUIRED', { uid }, `confidential:schedule:${auditId}:pending:${uid}`, { businessName: name, runId: businessId, period: 'Standing payroll', payees: lines.length }), this.now());
+        }
       }
       return (await this.view(c, businessId))!;
     });
@@ -461,6 +577,8 @@ export class ScheduledPayrolls {
             [row.business_id],
           )
         ).rows;
+        const requiredApprovals = Number(row.required_approvals ?? 1);
+        const approverUids: string[] = Array.isArray(row.approver_uids) ? (row.approver_uids as string[]) : [];
         const recomputed = scheduleHash({
           businessId: row.business_id,
           rule: r,
@@ -468,11 +586,25 @@ export class ScheduledPayrolls {
           privacy: (row.privacy as string | null) ?? null,
           publicConfirmed: row.public_confirmed === true,
           token: this.payroll.token,
+          requiredApprovals,
+          approverUids,
         });
         if (recomputed !== row.approved_hash) {
           await settle('HASH_MISMATCH', null);
           await this.alerts.fire({ rule: 'scheduled_payroll_hash_mismatch', severity: 'page', summary: 'Stored payroll schedule does not match the approved hash', metrics: {}, at: this.now() });
           break;
+        }
+        if (requiredApprovals > 1 || approverUids.length > 0) {
+          const recorded = (
+            await this.db.query('SELECT approver_uid FROM payroll_schedule_approvals WHERE business_id = $1 AND schedule_hash = $2', [row.business_id, row.approved_hash])
+          ).rows.map((x) => x.approver_uid as string);
+          const allowed = approverUids.length > 0 ? new Set(approverUids) : null;
+          const valid = allowed ? recorded.filter((u) => allowed.has(u)) : recorded;
+          if (valid.length < requiredApprovals) {
+            await settle('APPROVAL_INVALID', null);
+            await this.alerts.fire({ rule: 'scheduled_payroll_approval_invalid', severity: 'page', summary: 'Stored payroll schedule does not meet required approvals', metrics: {}, at: this.now() });
+            break;
+          }
         }
         const lines = stored
           .filter((l) => l.state === 'linked')

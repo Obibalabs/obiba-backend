@@ -22,8 +22,8 @@ export type { BusinessContactCategory, BusinessContactInput, BusinessContactView
 export { BusinessTreasuryService, TREASURY_SCHEMA } from './business/treasury';
 export type { BusinessTreasuryView, TreasuryTransferKind, TreasuryTransferView } from './business/treasury';
 export { BusinessError } from './business/errors';
-export type { PayrollLine } from './business/payroll';
-export type { ScheduleInput, ScheduleView } from './business/schedules';
+export type { PayrollApprovalConfig, PayrollLine } from './business/payroll';
+export type { ScheduleApprovalRecord, ScheduleInput, ScheduleView } from './business/schedules';
 export type { VerifiedCaller } from './business/identity';
 export { PersonalAccounts } from './personal/service';
 export { StellarWallets } from './personal/wallet';

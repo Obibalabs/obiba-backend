@@ -1,5 +1,5 @@
-export type Frequency = 'daily' | 'weekly' | 'biweekly' | 'monthly' | 'quarterly' | 'custom';
-export type IntervalUnit = 'day' | 'week' | 'month';
+export type Frequency = 'daily' | 'weekly' | 'biweekly' | 'monthly' | 'quarterly' | 'yearly' | 'custom';
+export type IntervalUnit = 'day' | 'week' | 'month' | 'year';
 
 export interface ScheduleRule {
   frequency: Frequency;
@@ -25,7 +25,7 @@ export type RuleProblem = 'INVALID_DATE' | 'INVALID_LEAD' | 'TOO_SOON' | 'NOT_LA
 
 export const MAX_LEAD_DAYS = 14;
 export const MAX_PAYMENTS = 520;
-export const MAX_INTERVAL: Record<IntervalUnit, number> = { day: 365, week: 52, month: 24 };
+export const MAX_INTERVAL: Record<IntervalUnit, number> = { day: 365, week: 52, month: 24, year: 10 };
 
 const DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
 
@@ -82,8 +82,11 @@ export function cadence(rule: Pick<ScheduleRule, 'frequency' | 'intervalCount' |
       return { months: 1 };
     case 'quarterly':
       return { months: 3 };
+    case 'yearly':
+      return { months: 12 };
     case 'custom': {
       const n = rule.intervalCount ?? 1;
+      if (rule.intervalUnit === 'year') return { months: n * 12 };
       return rule.intervalUnit === 'month' ? { months: n } : { days: rule.intervalUnit === 'week' ? n * 7 : n };
     }
   }

@@ -701,6 +701,22 @@ export class Employee {
 }
 
 @ObjectType()
+export class PayrollApprover {
+  @Field(() => ID) uid!: string;
+  @Field() displayName!: string;
+  @Field(() => String, { nullable: true }) handle!: string | null;
+  @Field() role!: string;
+}
+
+@ObjectType()
+export class PayrollApprovalRecord {
+  @Field(() => ID) uid!: string;
+  @Field(() => String, { nullable: true }) displayName!: string | null;
+  @Field(() => String, { nullable: true }) handle!: string | null;
+  @Field(() => Float) approvedAt!: number;
+}
+
+@ObjectType()
 export class PayrollTerms {
   @Field() privacy!: string;
   @Field(() => String, { nullable: true }) route!: string | null;
@@ -713,6 +729,7 @@ export class PayrollTerms {
   @Field() choosePrivacy!: boolean;
   @Field(() => Int) approvalsRequired!: number;
   @Field() selfApprove!: boolean;
+  @Field(() => [PayrollApprover]) eligibleApprovers!: PayrollApprover[];
 }
 
 @ObjectType()
@@ -799,6 +816,9 @@ export class PayrollSchedule {
   @Field(() => ID, { nullable: true }) approvedBy!: string | null;
   @Field(() => String, { nullable: true }) approvedByName!: string | null;
   @Field(() => Float, { nullable: true }) approvedAt!: number | null;
+  @Field(() => Int) requiredApprovals!: number;
+  @Field(() => [ID]) approverUids!: string[];
+  @Field(() => [PayrollApprovalRecord]) approvals!: PayrollApprovalRecord[];
 }
 
 @ObjectType()
@@ -875,6 +895,8 @@ export class PayrollScheduleInput {
   @Field(() => [PayrollLineInput], { nullable: true }) lines?: PayrollLineInput[] | null;
   @Field(() => String, { nullable: true }) privacy?: string | null;
   @Field(() => Boolean, { nullable: true }) publicConfirmed?: boolean | null;
+  @Field(() => Int, { nullable: true }) requiredApprovals?: number | null;
+  @Field(() => [ID], { nullable: true }) approverUids?: string[] | null;
 }
 
 @ObjectType()
@@ -916,6 +938,11 @@ export class PayrollRun {
   @Field() paymentPrivacy!: string;
   @Field() funding!: string;
   @Field(() => PayrollSummary, { nullable: true }) summary!: PayrollSummary | null;
+  @Field(() => Int) requiredApprovals!: number;
+  @Field(() => [ID]) approverUids!: string[];
+  @Field(() => String, { nullable: true }) prepareOn!: string | null;
+  @Field(() => String, { nullable: true }) approveBy!: string | null;
+  @Field(() => [PayrollApprovalRecord]) approvals!: PayrollApprovalRecord[];
 }
 
 @ObjectType()

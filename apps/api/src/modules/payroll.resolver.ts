@@ -419,8 +419,23 @@ export class PayrollResolver {
     @Args('externalApproved', { defaultValue: false }) externalApproved: boolean,
     @Args('draft', { type: () => PayrollDraftRevision, nullable: true }) draft?: PayrollDraftRevision,
     @Args('privacy', { type: () => PrivacyMode, nullable: true }) privacy?: PrivacyMode | null,
+    @Args('requiredApprovals', { type: () => Int, nullable: true }) requiredApprovals?: number | null,
+    @Args('approverUids', { type: () => [ID], nullable: true }) approverUids?: string[] | null,
+    @Args('prepareDays', { type: () => Int, nullable: true }) prepareDays?: number | null,
+    @Args('approveDays', { type: () => Int, nullable: true }) approveDays?: number | null,
   ): Promise<PreparedPayroll> {
-    return this.run(req, 'prepare', (d, c) => d.prepare(c, businessId, period, lines ? lines.map((l) => ({ employeeId: l.employeeId, units: l.units, expectedAccount: l.expectedAccount })) : null, externalApproved, draft, privacy ?? null) as Promise<PreparedPayroll>);
+    return this.run(req, 'prepare', (d, c) =>
+      d.prepare(
+        c,
+        businessId,
+        period,
+        lines ? lines.map((l) => ({ employeeId: l.employeeId, units: l.units, expectedAccount: l.expectedAccount })) : null,
+        externalApproved,
+        draft,
+        privacy ?? null,
+        { requiredApprovals, approverUids, prepareDays, approveDays },
+      ) as Promise<PreparedPayroll>,
+    );
   }
 
   @Mutation(() => Int)

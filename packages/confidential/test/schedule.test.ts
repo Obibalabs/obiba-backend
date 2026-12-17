@@ -54,7 +54,20 @@ test('quarterly payroll repeats every three months and keeps month-end pay dates
   expect(isOccurrence(r, '2027-03-31')).toBe(false);
 });
 
-test('custom payroll repeats every chosen number of days, weeks or months', () => {
+test('yearly payroll repeats every twelve months and keeps month-end pay dates', () => {
+  const r: ScheduleRule = { ...base, frequency: 'yearly', firstPayDate: '2028-02-29' };
+  expect(upcoming(r, '2028-01-01', 3).map((o) => [o.payDate, o.adjusted])).toEqual([
+    ['2028-02-29', false],
+    ['2029-02-28', true],
+    ['2030-02-28', true],
+  ]);
+  expect(dates({ ...r, monthLast: true }, '2028-01-01', 3)).toEqual(['2028-02-29', '2029-02-28', '2030-02-28']);
+  expect(occurrence({ ...r, monthLast: true }, 1)!.adjusted).toBe(false);
+  expect(isOccurrence(r, '2029-02-28')).toBe(true);
+  expect(isOccurrence(r, '2028-08-29')).toBe(false);
+});
+
+test('custom payroll repeats every chosen number of days, weeks, months or years', () => {
   const days: ScheduleRule = { ...base, frequency: 'custom', intervalCount: 10, intervalUnit: 'day', firstPayDate: '2027-01-01' };
   expect(dates(days, '2027-01-05', 3)).toEqual(['2027-01-11', '2027-01-21', '2027-01-31']);
   const weeks: ScheduleRule = { ...base, frequency: 'custom', intervalCount: 3, intervalUnit: 'week', firstPayDate: '2027-01-01' };
@@ -62,6 +75,8 @@ test('custom payroll repeats every chosen number of days, weeks or months', () =
   const months: ScheduleRule = { ...base, frequency: 'custom', intervalCount: 6, intervalUnit: 'month', firstPayDate: '2027-01-15' };
   expect(dates(months, '2027-01-16', 3)).toEqual(['2027-07-15', '2028-01-15', '2028-07-15']);
   expect(isOccurrence(months, '2027-04-15')).toBe(false);
+  const years: ScheduleRule = { ...base, frequency: 'custom', intervalCount: 2, intervalUnit: 'year', firstPayDate: '2027-06-15' };
+  expect(dates(years, '2027-01-01', 3)).toEqual(['2027-06-15', '2029-06-15', '2031-06-15']);
 });
 
 test('a schedule stops after its end date or its number of payments', () => {
@@ -97,7 +112,10 @@ test('new cadences are checked before a schedule can be saved', () => {
   expect(checkRule({ ...custom, intervalCount: null }, today)).toBe('INVALID_INTERVAL');
   expect(checkRule({ ...custom, intervalCount: 25 }, today)).toBe('INVALID_INTERVAL');
   expect(checkRule({ ...custom, intervalCount: 1.5 }, today)).toBe('INVALID_INTERVAL');
-  expect(checkRule({ ...custom, intervalUnit: 'year' as never }, today)).toBe('INVALID_INTERVAL');
+  expect(checkRule({ ...custom, intervalUnit: 'year', intervalCount: 2 }, today)).toBeNull();
+  expect(checkRule({ ...custom, intervalUnit: 'year', intervalCount: 11 }, today)).toBe('INVALID_INTERVAL');
+  expect(checkRule({ ...custom, intervalUnit: 'decade' as never }, today)).toBe('INVALID_INTERVAL');
+  expect(checkRule({ ...base, frequency: 'yearly', firstPayDate: '2027-02-28', monthLast: true }, today)).toBeNull();
   expect(checkRule({ ...base, firstPayDate: '2027-01-29', intervalCount: 2, intervalUnit: 'day' }, today)).toBe('INVALID_INTERVAL');
   expect(checkRule({ ...base, frequency: 'daily', firstPayDate: '2027-01-31', monthLast: true }, today)).toBe('NOT_LAST_DAY');
   expect(checkRule({ ...custom, intervalUnit: 'week', intervalCount: 2, firstPayDate: '2027-01-31', monthLast: true }, today)).toBe('NOT_LAST_DAY');

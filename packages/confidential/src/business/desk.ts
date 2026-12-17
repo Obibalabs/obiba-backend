@@ -9,7 +9,7 @@ import { parseInvocation } from '../submit';
 import type { Action } from './access';
 import { BusinessError } from './errors';
 import { normalizeEmail, type VerifiedCaller } from './identity';
-import { summarize, type PaymentPrivacy, type Payroll, type PayrollLine, type PayrollSummary } from './payroll';
+import { PAYROLL_APPROVERS, summarize, type PaymentPrivacy, type Payroll, type PayrollApprovalConfig, type PayrollLine, type PayrollSummary } from './payroll';
 import type { PayrollSchedules, ScheduleInput, ScheduleView } from './schedules';
 import type { BusinessContext, Team } from './team';
 
@@ -77,6 +77,11 @@ function runView(r: Record<string, any>) {
     id: r.id, period: r.period, state: r.state, privacy: Number(r.public_payees ?? 0) > 0 ? Number(r.public_payees) === r.payees ? 'public' : 'mixed' : r.privacy, instructionHash: r.instruction_hash, payees: r.payees,
     preparedBy: r.prepared_by, preparedAt: seconds(r.prepared_at)!, payDate: r.pay_day ?? null, scheduled: r.scheduled === true, decidedBy: r.decided_by, decidedAt: seconds(r.decided_at), finishedAt: seconds(r.finished_at), blockedReason: r.blocked_reason, total: null as string | null, items: null as unknown[] | null,
     paymentPrivacy: r.privacy, funding: r.funding ?? 'account', summary: null as PayrollSummary | null,
+    requiredApprovals: Number(r.required_approvals ?? 1),
+    approverUids: Array.isArray(r.approver_uids) ? (r.approver_uids as string[]) : [],
+    prepareOn: (r.prepare_day as string | null) ?? null,
+    approveBy: (r.approve_day as string | null) ?? null,
+    approvals: [] as Array<{ uid: string; displayName: string | null; handle: string | null; approvedAt: number }>,
   };
 }
 
@@ -251,34 +256,75 @@ export class PayrollDesk {
     const ready = terms.choosePrivacy ? 'EXISTS (SELECT 1 FROM business_treasury_accounts t WHERE t.business_id = b.id)' : 'b.treasury_account IS NOT NULL';
     const { rows } = await this.db.query(`SELECT b.privacy_mode, b.timezone, ${ready} AS treasury_ready FROM businesses b WHERE b.id = $1`, [business.id]);
     const policy = await this.payroll.approvalPolicy(this.db, business.id, caller.uid);
+    const bizMembers = await this.team.membersOf(business.canonicalId);
+    const eligibleApprovers = await Promise.all(
+      bizMembers
+        .filter((m) => PAYROLL_APPROVERS.includes(m.role))
+        .map(async (m) => {
+          const prof = await this.team.profile(m.uid).catch(() => null);
+          return {
+            uid: m.uid,
+            displayName: m.displayName || prof?.displayName || m.uid,
+            handle: prof?.handle ?? null,
+            role: m.role,
+          };
+        }),
+    );
     return {
       approvalsRequired: policy.approvalsRequired, selfApprove: policy.selfApprove,
       privacy: rows[0].privacy_mode, route: this.payroll.routeFor(rows[0].privacy_mode), asset: terms.asset, decimals: terms.decimals, maxUnits: terms.maxUnits.toString(),
       treasuryReady: rows[0].treasury_ready, timezone: rows[0].timezone, today: this.payroll.today(rows[0].timezone), choosePrivacy: terms.choosePrivacy,
+      eligibleApprovers,
     };
+  }
+
+  private async runApprovals(runIds: string[]): Promise<Map<string, Array<{ uid: string; displayName: string | null; handle: string | null; approvedAt: number }>>> {
+    const out = new Map<string, Array<{ uid: string; displayName: string | null; handle: string | null; approvedAt: number }>>();
+    if (!runIds.length) return out;
+    const { rows } = await this.db.query(
+      'SELECT run_id, approver_uid, extract(epoch FROM approved_at)::bigint AS approved_at FROM payroll_run_approvals WHERE run_id = ANY($1::uuid[]) ORDER BY approved_at',
+      [runIds],
+    );
+    const profiles = new Map<string, { displayName: string | null; handle: string | null }>();
+    for (const r of rows) {
+      const uid = r.approver_uid as string;
+      if (!profiles.has(uid)) {
+        const prof = await this.team.profile(uid).catch(() => null);
+        profiles.set(uid, { displayName: prof?.displayName ?? null, handle: prof?.handle ?? null });
+      }
+      const p = profiles.get(uid)!;
+      const list = out.get(r.run_id as string) ?? [];
+      list.push({ uid, displayName: p.displayName, handle: p.handle, approvedAt: Number(r.approved_at) });
+      out.set(r.run_id as string, list);
+    }
+    return out;
   }
 
   async runs(caller: VerifiedCaller, businessId: string) {
     const business = await this.view(businessId, caller, 'payroll.view');
     const { rows } = await this.db.query(
-      "SELECT r.*, (SELECT count(*) FROM payroll_items i WHERE i.run_id = r.id AND i.privacy = 'public') AS public_payees, to_char(r.pay_date, 'YYYY-MM-DD') AS pay_day, (SELECT sum(i.units)::text FROM payroll_items i WHERE i.run_id = r.id) AS total, (SELECT count(*)::int FROM payroll_items i WHERE i.run_id = r.id AND i.privacy = 'confidential') AS confidential_payees, (SELECT coalesce(sum(i.units), 0)::text FROM payroll_items i WHERE i.run_id = r.id AND i.privacy = 'confidential') AS confidential_total, (SELECT coalesce(sum(i.units), 0)::text FROM payroll_items i WHERE i.run_id = r.id AND i.privacy = 'public') AS public_total FROM payroll_runs r WHERE r.business_id = $1 ORDER BY coalesce(r.pay_date, r.prepared_at::date) DESC, r.prepared_at DESC LIMIT 50",
+      "SELECT r.*, (SELECT count(*) FROM payroll_items i WHERE i.run_id = r.id AND i.privacy = 'public') AS public_payees, to_char(r.pay_date, 'YYYY-MM-DD') AS pay_day, to_char(r.prepare_on, 'YYYY-MM-DD') AS prepare_day, to_char(r.approve_by, 'YYYY-MM-DD') AS approve_day, (SELECT sum(i.units)::text FROM payroll_items i WHERE i.run_id = r.id) AS total, (SELECT count(*)::int FROM payroll_items i WHERE i.run_id = r.id AND i.privacy = 'confidential') AS confidential_payees, (SELECT coalesce(sum(i.units), 0)::text FROM payroll_items i WHERE i.run_id = r.id AND i.privacy = 'confidential') AS confidential_total, (SELECT coalesce(sum(i.units), 0)::text FROM payroll_items i WHERE i.run_id = r.id AND i.privacy = 'public') AS public_total FROM payroll_runs r WHERE r.business_id = $1 ORDER BY coalesce(r.pay_date, r.prepared_at::date) DESC, r.prepared_at DESC LIMIT 50",
       [business.id],
     );
+    const approvalsByRun = await this.runApprovals(rows.map((r) => r.id as string));
     const visible = seesAmounts(business);
     return rows.map((r) => ({
-      ...runView(r), total: visible ? r.total ?? '0' : null,
+      ...runView(r),
+      approvals: approvalsByRun.get(r.id as string) ?? [],
+      total: visible ? r.total ?? '0' : null,
       summary: visible ? { confidentialPayees: r.confidential_payees, confidentialUnits: r.confidential_total, publicPayees: Number(r.public_payees), publicUnits: r.public_total } : null,
     }));
   }
 
   async run(caller: VerifiedCaller, businessId: string, runId: string) {
     const business = await this.view(businessId, caller, 'payroll.view');
-    const { rows } = await this.db.query("SELECT *, to_char(pay_date, 'YYYY-MM-DD') AS pay_day FROM payroll_runs WHERE business_id = $1 AND id = $2", [business.id, id(runId)]);
+    const { rows } = await this.db.query("SELECT *, to_char(pay_date, 'YYYY-MM-DD') AS pay_day, to_char(prepare_on, 'YYYY-MM-DD') AS prepare_day, to_char(approve_by, 'YYYY-MM-DD') AS approve_day FROM payroll_runs WHERE business_id = $1 AND id = $2", [business.id, id(runId)]);
     if (!rows[0]) return null;
     const items = await this.db.query('SELECT i.employee_id, e.name, i.units::text AS units, i.asset, i.account, i.recipient_kind, i.network, e.handle, i.state, i.privacy, i.route, i.tx_hash, i.stage, i.failure FROM payroll_items i JOIN employees e ON e.id = i.employee_id WHERE i.run_id = $1 ORDER BY e.name', [runId]);
+    const approvals = (await this.runApprovals([runId])).get(runId) ?? [];
     const total = items.rows.reduce((sum, i) => sum + BigInt(i.units), 0n).toString();
     const visible = seesAmounts(business);
-    return { ...runView({ ...rows[0], public_payees: items.rows.filter((i) => i.privacy === 'public').length }), total: visible ? total : null, summary: visible ? summarize(items.rows) : null, items: visible ? items.rows.map((i) => ({ employeeId: i.employee_id, name: i.name, account: i.account, recipientKind: i.recipient_kind, network: i.network, handle: i.handle, units: i.units, asset: i.asset, state: i.state, privacy: i.privacy, route: i.route, txHash: i.tx_hash, stage: i.stage ?? null, failure: i.failure ?? null })) : null };
+    return { ...runView({ ...rows[0], public_payees: items.rows.filter((i) => i.privacy === 'public').length }), approvals, total: visible ? total : null, summary: visible ? summarize(items.rows) : null, items: visible ? items.rows.map((i) => ({ employeeId: i.employee_id, name: i.name, account: i.account, recipientKind: i.recipient_kind, network: i.network, handle: i.handle, units: i.units, asset: i.asset, state: i.state, privacy: i.privacy, route: i.route, txHash: i.tx_hash, stage: i.stage ?? null, failure: i.failure ?? null })) : null };
   }
 
   private async masked(caller: VerifiedCaller, businessId: string, view: ScheduleView): Promise<ScheduleView> {
@@ -483,8 +529,17 @@ export class PayrollDesk {
     return true;
   }
 
-  async prepare(caller: VerifiedCaller, businessId: string, period: string, lines: PayrollLine[] | null, publicConfirmed = false, draft?: { id: string; version: number }, privacy: PaymentPrivacy | null = null) {
-    return this.payroll.prepare(caller, await this.inside(businessId, caller), period, lines, publicConfirmed, draft, privacy);
+  async prepare(
+    caller: VerifiedCaller,
+    businessId: string,
+    period: string,
+    lines: PayrollLine[] | null,
+    publicConfirmed = false,
+    draft?: { id: string; version: number },
+    privacy: PaymentPrivacy | null = null,
+    approvalConfig?: PayrollApprovalConfig,
+  ) {
+    return this.payroll.prepare(caller, await this.inside(businessId, caller), period, lines, publicConfirmed, draft, privacy, approvalConfig);
   }
 
   async cancel(caller: VerifiedCaller, businessId: string, runId: string): Promise<number> {

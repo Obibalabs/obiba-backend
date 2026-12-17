@@ -8,7 +8,7 @@ import type { InvocationRequest } from '../soroban';
 import { BusinessError, suspicious } from './errors';
 import { queueEmail, type Queryable } from './handoff';
 import type { PayrollPayoutState, PayrollRail, VerifiedCaller } from './identity';
-import { isDate, isOccurrence, todayIn } from './schedule';
+import { addDays, isDate, isOccurrence, MAX_LEAD_DAYS, todayIn } from './schedule';
 import { activeRule } from './schedules';
 import type { Team } from './team';
 
@@ -50,7 +50,14 @@ export interface PayrollOptions {
 
 export type PayrollFunding = 'account' | 'treasury';
 
-const PAYROLL_APPROVERS: BusinessRole[] = ['admin', 'payroll_maker', 'payroll_checker'];
+export const PAYROLL_APPROVERS: BusinessRole[] = ['admin', 'payroll_maker', 'payroll_checker'];
+
+export interface PayrollApprovalConfig {
+  requiredApprovals?: number | null;
+  approverUids?: string[] | null;
+  prepareDays?: number | null;
+  approveDays?: number | null;
+}
 
 export const PAYROLL_SCHEMA = `
 ALTER TABLE payroll_runs ADD COLUMN IF NOT EXISTS funding TEXT NOT NULL DEFAULT 'account' CHECK (funding IN ('account', 'treasury'));
@@ -250,12 +257,74 @@ export class Payroll {
     return payDate;
   }
 
-  async prepare(caller: VerifiedCaller, businessId: string, period: string, lines: PayrollLine[] | null = null, publicConfirmed = false, draft?: { id: string; version: number }, privacyChoice: PaymentPrivacy | null = null): Promise<PreparedRun> {
-    return this.prepareRun(caller, businessId, period, lines, publicConfirmed, draft, privacyChoice, null);
+  async prepare(
+    caller: VerifiedCaller,
+    businessId: string,
+    period: string,
+    lines: PayrollLine[] | null = null,
+    publicConfirmed = false,
+    draft?: { id: string; version: number },
+    privacyChoice: PaymentPrivacy | null = null,
+    approvalConfig?: PayrollApprovalConfig,
+  ): Promise<PreparedRun> {
+    return this.prepareRun(caller, businessId, period, lines, publicConfirmed, draft, privacyChoice, null, approvalConfig);
   }
 
-  private async prepareRun(caller: VerifiedCaller, businessId: string, period: string, lines: PayrollLine[] | null, publicConfirmed: boolean, draft: { id: string; version: number } | undefined, privacyChoice: PaymentPrivacy | null, autoApprove: { approverUid: string; publicConfirmed: boolean } | null): Promise<PreparedRun> {
-    if (this.opts.funding === 'treasury') return this.prepareTreasury(caller, businessId, period, lines, publicConfirmed, draft, privacyChoice, autoApprove);
+  private async checkApprovalConfig(
+    c: PoolClient,
+    businessId: string,
+    payDate: string | null,
+    today: string,
+    config?: PayrollApprovalConfig,
+  ): Promise<{ requiredApprovals: number; approverUids: string[]; prepareOn: string | null; approveBy: string | null }> {
+    const eligible = new Set(await this.team.recipients(c, businessId, PAYROLL_APPROVERS));
+    const rawUids = (config?.approverUids ?? []).map((u) => u.trim());
+    if (rawUids.some((u) => !u) || new Set(rawUids).size !== rawUids.length) {
+      throw new BusinessError('INVALID_INPUT', 'Choose each approver once');
+    }
+    if (rawUids.some((u) => !eligible.has(u))) {
+      throw new BusinessError('INVALID_INPUT', 'Only authorized approvers can be selected');
+    }
+    const required = config?.requiredApprovals ?? 1;
+    if (!Number.isInteger(required) || required < 1 || required > 10) {
+      throw new BusinessError('INVALID_INPUT', 'Choose how many approvals are required');
+    }
+    if (rawUids.length > 0 && required > rawUids.length) {
+      throw new BusinessError('INVALID_INPUT', 'Select at least as many approvers as required');
+    }
+    if (rawUids.length === 0 && required > Math.max(eligible.size, 1)) {
+      throw new BusinessError('INVALID_INPUT', 'Not enough authorized approvers on your team');
+    }
+    let prepareOn: string | null = null;
+    let approveBy: string | null = null;
+    if (config?.prepareDays != null || config?.approveDays != null) {
+      const prepareDays = config.prepareDays ?? 0;
+      const approveDays = config.approveDays ?? 0;
+      if (!Number.isInteger(prepareDays) || !Number.isInteger(approveDays) || prepareDays < 0 || prepareDays > MAX_LEAD_DAYS || approveDays < 0 || approveDays > prepareDays) {
+        throw new BusinessError('INVALID_INPUT', 'Choose valid preparation and approval days');
+      }
+      if (payDate) {
+        prepareOn = addDays(payDate, -prepareDays);
+        approveBy = addDays(payDate, -approveDays);
+        if (prepareOn < today) prepareOn = today;
+        if (approveBy < today) approveBy = today;
+      }
+    }
+    return { requiredApprovals: required, approverUids: rawUids, prepareOn, approveBy };
+  }
+
+  private async prepareRun(
+    caller: VerifiedCaller,
+    businessId: string,
+    period: string,
+    lines: PayrollLine[] | null,
+    publicConfirmed: boolean,
+    draft: { id: string; version: number } | undefined,
+    privacyChoice: PaymentPrivacy | null,
+    autoApprove: { approverUid: string; publicConfirmed: boolean } | null,
+    approvalConfig?: PayrollApprovalConfig,
+  ): Promise<PreparedRun> {
+    if (this.opts.funding === 'treasury') return this.prepareTreasury(caller, businessId, period, lines, publicConfirmed, draft, privacyChoice, autoApprove, approvalConfig);
     if (privacyChoice !== null) throw new BusinessError('ROUTE_UNAVAILABLE', 'Choosing payroll privacy is not available yet');
     const payDate = this.checkInput(period, lines);
     return this.team.tx(async (c) => {
@@ -271,7 +340,9 @@ export class Payroll {
       const route = routeFor(privacy);
       if (!route) throw new BusinessError('ROUTE_UNAVAILABLE', 'Public payroll is not available yet');
       if (!treasury) throw new BusinessError('NO_TREASURY', 'Set up the business account first');
-      if (payDate && payDate < todayIn(b.rows[0].timezone, new Date(this.opts.now() * 1000))) throw new BusinessError('INVALID_INPUT', 'Choose a pay date from today', 'payDate');
+      const today = todayIn(b.rows[0].timezone, new Date(this.opts.now() * 1000));
+      if (payDate && payDate < today) throw new BusinessError('INVALID_INPUT', 'Choose a pay date from today', 'payDate');
+      const approvalCfg = autoApprove ? { requiredApprovals: 1, approverUids: [] as string[], prepareOn: null, approveBy: null } : await this.checkApprovalConfig(c, businessId, payDate, today, approvalConfig);
       const { rows } = await c.query(
         `SELECT e.id AS employee_id, e.uid, CASE WHEN e.recipient_kind = 'external_wallet' THEN e.wallet ELSE p.account END AS account, e.recipient_kind, coalesce(e.network, 'stellar-testnet') AS network, comp.units::text AS units, coalesce(comp.currency, 'USDC') AS asset
            FROM employees e LEFT JOIN compensation comp ON comp.employee_id = e.id AND comp.business_id = e.business_id
@@ -307,9 +378,9 @@ export class Payroll {
       const runId = randomUUID();
       const hash = instructionHash({ businessId, period, token: this.opts.token, treasury, privacy }, ready);
       await c.query(
-        `INSERT INTO payroll_runs (id, business_id, period, state, instruction_hash, payees, prepared_by, prepared_at, privacy, pay_date, scheduled, public_confirmed)
-         VALUES ($1, $2, $3, 'pending_approval', $4, $5, $6, to_timestamp($7), $8, $9, $10, $11)`,
-        [runId, businessId, period, hash, ready.length, caller.uid, this.opts.now(), privacy, payDate, scheduled, publicConfirmed],
+        `INSERT INTO payroll_runs (id, business_id, period, state, instruction_hash, payees, prepared_by, prepared_at, privacy, pay_date, scheduled, public_confirmed, required_approvals, approver_uids, prepare_on, approve_by)
+         VALUES ($1, $2, $3, 'pending_approval', $4, $5, $6, to_timestamp($7), $8, $9, $10, $11, $12, $13, $14, $15)`,
+        [runId, businessId, period, hash, ready.length, caller.uid, this.opts.now(), privacy, payDate, scheduled, publicConfirmed, approvalCfg.requiredApprovals, approvalCfg.approverUids, approvalCfg.prepareOn, approvalCfg.approveBy],
       );
       for (const item of ready) {
         const claimed = await c.query(
@@ -326,10 +397,16 @@ export class Payroll {
       await this.team.audit(c, businessId, caller.uid, 'payroll.prepared', runId);
       await this.team.audit(c, businessId, caller.uid, `payroll.route.${route}`, runId);
       if (autoApprove) {
-        await this.approveLocked(c, businessId, runId, autoApprove.approverUid, hash, autoApprove.publicConfirmed, name);
+        await this.approveLocked(c, businessId, runId, autoApprove.approverUid, hash, autoApprove.publicConfirmed, name, true);
       } else {
         const facts = { businessName: name, runId, period: periodLabel(period) };
-        const checkers = (await this.approvalPolicy(c, businessId, caller.uid)).selfApprove ? [] : await this.team.recipients(c, businessId, ['payroll_checker'], [caller.uid]);
+        const checkers = approvalCfg.approverUids.length
+          ? approvalCfg.approverUids.filter((u) => u !== caller.uid)
+          : approvalCfg.requiredApprovals > 1
+            ? await this.team.recipients(c, businessId, PAYROLL_APPROVERS, [caller.uid])
+            : (await this.approvalPolicy(c, businessId, caller.uid)).selfApprove
+              ? []
+              : await this.team.recipients(c, businessId, ['payroll_checker'], [caller.uid]);
         for (const checker of checkers) {
           await queueEmail(c, emailJob('PAYROLL_APPROVAL_REQUIRED', { uid: checker }, `confidential:payroll:${runId}:approval:${checker}`, { ...facts, payees: ready.length }), this.opts.now());
         }
@@ -338,7 +415,17 @@ export class Payroll {
     });
   }
 
-  private async prepareTreasury(caller: VerifiedCaller, businessId: string, period: string, lines: PayrollLine[] | null, publicConfirmed: boolean, draft: { id: string; version: number } | undefined, privacyChoice: PaymentPrivacy | null, autoApprove: { approverUid: string; publicConfirmed: boolean } | null): Promise<PreparedRun> {
+  private async prepareTreasury(
+    caller: VerifiedCaller,
+    businessId: string,
+    period: string,
+    lines: PayrollLine[] | null,
+    publicConfirmed: boolean,
+    draft: { id: string; version: number } | undefined,
+    privacyChoice: PaymentPrivacy | null,
+    autoApprove: { approverUid: string; publicConfirmed: boolean } | null,
+    approvalConfig?: PayrollApprovalConfig,
+  ): Promise<PreparedRun> {
     const payDate = this.checkInput(period, lines);
     if (privacyChoice !== null && !TREASURY_ROUTES[privacyChoice]) throw new BusinessError('INVALID_INPUT', 'Choose public or confidential payroll');
     return this.team.tx(async (c) => {
@@ -352,7 +439,9 @@ export class Payroll {
       const privacy = (privacyChoice ?? b.rows[0]?.privacy_mode) as PaymentPrivacy;
       const route = TREASURY_ROUTES[privacy];
       if (!route) throw new BusinessError('INVALID_INPUT', 'Choose public or confidential payroll');
-      if (payDate && payDate < todayIn(b.rows[0].timezone, new Date(this.opts.now() * 1000))) throw new BusinessError('INVALID_INPUT', 'Choose a pay date from today', 'payDate');
+      const today = todayIn(b.rows[0].timezone, new Date(this.opts.now() * 1000));
+      if (payDate && payDate < today) throw new BusinessError('INVALID_INPUT', 'Choose a pay date from today', 'payDate');
+      const approvalCfg = autoApprove ? { requiredApprovals: 1, approverUids: [] as string[], prepareOn: null, approveBy: null } : await this.checkApprovalConfig(c, businessId, payDate, today, approvalConfig);
       const { rows } = await c.query(
         `SELECT e.id AS employee_id, e.uid, e.wallet, e.recipient_kind, coalesce(e.network, 'stellar-testnet') AS network, comp.units::text AS units, coalesce(e.asset, comp.currency, 'USDC') AS asset
            FROM employees e LEFT JOIN compensation comp ON comp.employee_id = e.id AND comp.business_id = e.business_id
@@ -391,9 +480,9 @@ export class Payroll {
       const runId = randomUUID();
       const hash = instructionHash({ businessId, period, token: this.opts.token, treasury: treasuryRef(businessId), privacy }, ready);
       await c.query(
-        `INSERT INTO payroll_runs (id, business_id, period, state, instruction_hash, payees, prepared_by, prepared_at, privacy, pay_date, scheduled, public_confirmed, funding)
-         VALUES ($1, $2, $3, 'pending_approval', $4, $5, $6, to_timestamp($7), $8, $9, $10, $11, 'treasury')`,
-        [runId, businessId, period, hash, ready.length, caller.uid, this.opts.now(), privacy, payDate, scheduled, publicConfirmed],
+        `INSERT INTO payroll_runs (id, business_id, period, state, instruction_hash, payees, prepared_by, prepared_at, privacy, pay_date, scheduled, public_confirmed, funding, required_approvals, approver_uids, prepare_on, approve_by)
+         VALUES ($1, $2, $3, 'pending_approval', $4, $5, $6, to_timestamp($7), $8, $9, $10, $11, 'treasury', $12, $13, $14, $15)`,
+        [runId, businessId, period, hash, ready.length, caller.uid, this.opts.now(), privacy, payDate, scheduled, publicConfirmed, approvalCfg.requiredApprovals, approvalCfg.approverUids, approvalCfg.prepareOn, approvalCfg.approveBy],
       );
       for (const item of ready) {
         const claimed = await c.query(
@@ -410,10 +499,16 @@ export class Payroll {
       await this.team.audit(c, businessId, caller.uid, 'payroll.prepared', runId);
       await this.team.audit(c, businessId, caller.uid, `payroll.route.treasury_${privacy}`, runId);
       if (autoApprove) {
-        await this.approveLocked(c, businessId, runId, autoApprove.approverUid, hash, autoApprove.publicConfirmed, name);
+        await this.approveLocked(c, businessId, runId, autoApprove.approverUid, hash, autoApprove.publicConfirmed, name, true);
       } else {
         const facts = { businessName: name, runId, period: periodLabel(period) };
-        const checkers = (await this.approvalPolicy(c, businessId, caller.uid)).selfApprove ? [] : await this.team.recipients(c, businessId, ['payroll_checker'], [caller.uid]);
+        const checkers = approvalCfg.approverUids.length
+          ? approvalCfg.approverUids.filter((u) => u !== caller.uid)
+          : approvalCfg.requiredApprovals > 1
+            ? await this.team.recipients(c, businessId, PAYROLL_APPROVERS, [caller.uid])
+            : (await this.approvalPolicy(c, businessId, caller.uid)).selfApprove
+              ? []
+              : await this.team.recipients(c, businessId, ['payroll_checker'], [caller.uid]);
         for (const checker of checkers) {
           await queueEmail(c, emailJob('PAYROLL_APPROVAL_REQUIRED', { uid: checker }, `confidential:payroll:${runId}:approval:${checker}`, { ...facts, payees: ready.length }), this.opts.now());
         }
@@ -427,12 +522,19 @@ export class Payroll {
     return this.prepareRun(caller, businessId, payDate, lines, publicConfirmed, undefined, this.opts.funding === 'treasury' ? privacy : null, { approverUid, publicConfirmed: approvedPublic });
   }
 
-  private async verifyPendingLocked(c: PoolClient, businessId: string, runId: string, actorUid: string, reviewedHash: string) {
+  private async verifyPendingLocked(c: PoolClient, businessId: string, runId: string, actorUid: string, reviewedHash: string, bypassApprovalList = false) {
     const { rows } = await c.query('SELECT r.*, b.treasury_account, b.privacy_mode FROM payroll_runs r JOIN businesses b ON b.id = r.business_id WHERE r.id = $1 AND r.business_id = $2 FOR UPDATE OF r', [runId, businessId]);
     const run = rows[0];
     if (!run || run.state !== 'pending_approval') throw new BusinessError('NOT_PENDING', 'This payroll is not waiting for approval');
+    const requiredApprovals = Number(run.required_approvals ?? 1);
+    const approverUids: string[] = Array.isArray(run.approver_uids) ? (run.approver_uids as string[]) : [];
+    if (!bypassApprovalList && approverUids.length > 0 && !approverUids.includes(actorUid)) {
+      throw new BusinessError('FORBIDDEN', 'You are not listed as an approver for this payroll');
+    }
     const own = run.prepared_by === actorUid;
-    if (own && !(await this.approvalPolicy(c, businessId, actorUid)).selfApprove) throw new BusinessError('SAME_PERSON', 'Someone else must approve a payroll you prepared');
+    if (!bypassApprovalList && own && requiredApprovals === 1 && approverUids.length === 0 && !(await this.approvalPolicy(c, businessId, actorUid)).selfApprove) {
+      throw new BusinessError('SAME_PERSON', 'Someone else must approve a payroll you prepared');
+    }
     const items = await this.items(c, runId);
     const funded = run.funding === 'treasury';
     if (funded ? treasuryConflict(run, items) : privacyConflict(run, items)) {
@@ -447,12 +549,36 @@ export class Payroll {
       throw suspicious(4201);
     }
     if (reviewedHash !== run.instruction_hash) throw new BusinessError('STALE_REVIEW', 'This payroll changed. Review it again');
-    return { run, items, own, funded };
+    return { run, items, own, funded, requiredApprovals, approverUids };
   }
 
-  private async approveLocked(c: PoolClient, businessId: string, runId: string, approverUid: string, reviewedHash: string, publicConfirmed: boolean, name: string): Promise<void> {
-    const { run, items, own, funded } = await this.verifyPendingLocked(c, businessId, runId, approverUid, reviewedHash);
+  private async approveLocked(c: PoolClient, businessId: string, runId: string, approverUid: string, reviewedHash: string, publicConfirmed: boolean, name: string, auto = false): Promise<void> {
+    const { run, items, own, funded, requiredApprovals, approverUids } = await this.verifyPendingLocked(c, businessId, runId, approverUid, reviewedHash, auto);
     if (items.some((i) => i.recipient_kind === 'external_wallet') && (!run.public_confirmed || !publicConfirmed)) throw new BusinessError('INVALID_INPUT', 'Confirm the public payroll payouts');
+    if (!auto) {
+      const dup = await c.query('SELECT 1 FROM payroll_run_approvals WHERE run_id = $1 AND approver_uid = $2', [runId, approverUid]);
+      if (dup.rowCount) throw new BusinessError('ALREADY_APPROVED', 'You already approved this payroll');
+    }
+    await c.query(
+      'INSERT INTO payroll_run_approvals (run_id, approver_uid, approved_public, approved_at) VALUES ($1, $2, $3, to_timestamp($4)) ON CONFLICT DO NOTHING',
+      [runId, approverUid, publicConfirmed, this.opts.now()],
+    );
+    if (!auto && requiredApprovals > 1) {
+      const eligible = new Set(await this.team.recipients(c, businessId, PAYROLL_APPROVERS));
+      const allowedSet = approverUids.length > 0 ? new Set(approverUids.filter((u) => eligible.has(u))) : eligible;
+      const recorded = (await c.query('SELECT approver_uid FROM payroll_run_approvals WHERE run_id = $1', [runId])).rows
+        .map((r) => r.approver_uid as string)
+        .filter((u) => allowedSet.has(u));
+      if (recorded.length < requiredApprovals) {
+        await this.team.audit(c, businessId, approverUid, 'payroll.approval_recorded', runId);
+        const facts = { businessName: name, runId, period: periodLabel(run.period) };
+        const done = new Set(recorded);
+        for (const uid of [...allowedSet].filter((u) => !done.has(u))) {
+          await queueEmail(c, emailJob('PAYROLL_APPROVAL_REQUIRED', { uid }, `confidential:payroll:${runId}:approval:${recorded.length}:${uid}`, { ...facts, payees: items.length }), this.opts.now());
+        }
+        return;
+      }
+    }
     if (funded) await this.reserve(c, businessId, runId, items);
     await c.query("UPDATE payroll_runs SET state = 'approved', decided_by = $2, decided_at = to_timestamp($3), public_approved = $4, self_approved = $5 WHERE id = $1", [runId, approverUid, this.opts.now(), publicConfirmed, own]);
     await this.team.audit(c, businessId, approverUid, 'payroll.approved', runId);
