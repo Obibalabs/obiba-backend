@@ -6,6 +6,7 @@ import type { Pool, PoolClient } from 'pg';
 import { withUserTx } from '@obiba/db';
 import { publishUserEvents } from '@obiba/domain';
 import { isStellarAccount } from '@obiba/confidential';
+import { normalizeStarknetAddress } from '@obiba/intents';
 import { APP_CONFIG, type AppConfig } from '../config';
 import { appError } from '../errors';
 import { PaymentApproval } from '../graphql/types';
@@ -94,6 +95,19 @@ export class PersonalWithdrawalOptions {
   @Field() feeUnits!: string;
   @Field() routeEnabled!: boolean;
   @Field() routeRoomUnits!: string;
+  @Field() starknetEnabled!: boolean;
+  @Field() starknetNetwork!: string;
+  @Field() starknetNetworkName!: string;
+  @Field() starknetRoomUnits!: string;
+  @Field(() => String, { nullable: true }) starknetUsdcContract!: string | null;
+}
+
+@InputType()
+export class PersonalStarknetWithdrawalInput {
+  @Field(() => ID) sourceAccountId!: string;
+  @Field() amount!: string;
+  @Field() clientRef!: string;
+  @Field() destination!: string;
 }
 
 interface Payee {
@@ -159,6 +173,10 @@ export class PersonalMoneyResolver {
 
   private network(): { key: 'stellar-testnet' | 'stellar-mainnet'; name: string } {
     return this.config.NEAR_NETWORK === 'mainnet' ? { key: 'stellar-mainnet', name: 'Stellar' } : { key: 'stellar-testnet', name: 'Stellar Testnet' };
+  }
+
+  private starknetNetwork(): { key: 'starknet-sepolia' | 'starknet'; name: string } {
+    return this.config.NEAR_NETWORK === 'mainnet' ? { key: 'starknet', name: 'Starknet' } : { key: 'starknet-sepolia', name: 'Starknet Sepolia' };
   }
 
   private checkPayment(input: PersonalPaymentInput): void {
@@ -276,11 +294,15 @@ export class PersonalMoneyResolver {
       type Room = { enabled: boolean; min_units: string; max_units: string; daily_left: string; liquidity_left: string };
       const room = (await c.query<Room>("select * from ops.stellar_withdrawal_room('direct')")).rows[0]!;
       const routed = (await c.query<Room>("select * from ops.stellar_withdrawal_room('intents')")).rows[0]!;
+      const snRoom = (await c.query<Room>('select * from ops.starknet_withdrawal_room()').catch(() => ({ rows: [] as Room[] }))).rows[0] ?? null;
       const funder = (await c.query<{ asset: string; route_asset: string | null }>('select asset, route_asset from ops.stellar_funder_status where id = 1')).rows[0] ?? null;
+      const snFunder = (await c.query<{ usdc_contract: string }>('select usdc_contract from ops.starknet_funder_status where id = 1').catch(() => ({ rows: [] as Array<{ usdc_contract: string }> }))).rows[0] ?? null;
       const asset = funder?.asset ?? null;
       const least = (r: Room) => (BigInt(r.daily_left) < BigInt(r.liquidity_left) ? r.daily_left : r.liquidity_left);
       const roomUnits = least(room);
       const routeRoomUnits = least(routed);
+      const starknetRoomUnits = snRoom ? least(snRoom) : '0';
+      const snNet = this.starknetNetwork();
       const paused = await this.paused();
       return {
         enabled: room.enabled && !paused && asset !== null && BigInt(roomUnits) >= BigInt(room.min_units),
@@ -295,6 +317,11 @@ export class PersonalMoneyResolver {
         feeUnits: '0',
         routeEnabled: routed.enabled && !paused && !!funder?.route_asset && !!this.config.STELLAR_ROUTING_USDC_ASSET && BigInt(routeRoomUnits) >= BigInt(routed.min_units),
         routeRoomUnits,
+        starknetEnabled: Boolean(snRoom?.enabled && !paused && snFunder?.usdc_contract && BigInt(starknetRoomUnits) >= BigInt(snRoom.min_units)),
+        starknetNetwork: snNet.key,
+        starknetNetworkName: snNet.name,
+        starknetRoomUnits,
+        starknetUsdcContract: snFunder?.usdc_contract ?? this.config.STARKNET_USDC_CONTRACT ?? null,
       };
     });
   }
@@ -347,6 +374,59 @@ export class PersonalMoneyResolver {
       const row = r.rows[0]!;
       await this.audit.record(
         { actor: uid, action: 'personal_withdrawal.request', target: row.withdrawal?.withdrawalId, outcome: row.status === 'OK' ? 'ALLOWED' : 'DENIED', requestId: req.requestId, details: { status: row.status } },
+        c,
+      );
+      return row;
+    });
+    if (out.status === 'OK' && out.withdrawal) {
+      await publishUserEvents(this.redis, [{ uid, kind: 'withdrawal', id: out.withdrawal.withdrawalId, status: out.withdrawal.state }]);
+    }
+    return { status: out.status, withdrawal: out.withdrawal ? toWithdrawal(out.withdrawal) : null };
+  }
+
+  private checkStarknetWithdrawal(input: PersonalStarknetWithdrawalInput): string {
+    if (!ACCOUNT_ID.test(input.sourceAccountId)) throw appError('BAD_INPUT', 'sourceAccountId');
+    if (!UNITS.test(input.amount)) throw appError('BAD_INPUT', 'amount');
+    if (!CLIENT_REF.test(input.clientRef)) throw appError('BAD_INPUT', 'clientRef');
+    if (/^0x[0-9a-fA-F]{40}$/.test(input.destination.trim())) throw appError('BAD_INPUT', 'destination');
+    const normalized = normalizeStarknetAddress(input.destination);
+    if (!normalized) throw appError('BAD_INPUT', 'destination');
+    return normalized;
+  }
+
+  private starknetWithdrawalBinding(input: PersonalStarknetWithdrawalInput, normalizedDest: string): string {
+    return `personal_starknet_withdrawal:${input.sourceAccountId}:${normalizedDest}:${input.amount}:${input.clientRef}`;
+  }
+
+  @Mutation(() => PaymentApproval)
+  @RateLimit('passkey_approval', 'passkey_options_ip')
+  async beginPersonalStarknetWithdrawalApproval(
+    @Context('req') req: ObibaRequest,
+    @Args('input') input: PersonalStarknetWithdrawalInput,
+  ): Promise<PaymentApproval> {
+    const dest = this.checkStarknetWithdrawal(input);
+    return { optionsJson: await this.approvals.paymentOptions(req, this.starknetWithdrawalBinding(input, dest)) };
+  }
+
+  @Mutation(() => PersonalWithdrawalResult)
+  @RateLimit('money', 'money_daily')
+  @KillSwitch('withdrawals')
+  async requestPersonalStarknetWithdrawal(
+    @Context('req') req: ObibaRequest,
+    @Args('input') input: PersonalStarknetWithdrawalInput,
+    @Args('approvalJson', { type: () => String, nullable: true }) approvalJson: string | null,
+  ): Promise<PersonalWithdrawalResult> {
+    const { uid } = identityOf(req);
+    const dest = this.checkStarknetWithdrawal(input);
+    await this.approvals.requirePayment(req, this.starknetWithdrawalBinding(input, dest), approvalJson ?? null, 'personal_starknet_withdrawal.approve');
+    const out = await withUserTx(this.pool, uid, async (c) => {
+      const r = await c.query<{ status: string; withdrawal: WithdrawalJson | null }>(
+        'select * from ops.request_personal_starknet_withdrawal($1, $2, $3, $4, $5, $6)',
+        [randomUUID(), input.clientRef, input.sourceAccountId, dest, input.amount, this.starknetNetwork().key],
+      );
+      const row = r.rows[0]!;
+      await this.audit.record(
+        { actor: uid, action: 'personal_starknet_withdrawal.request', target: row.withdrawal?.withdrawalId, outcome: row.status === 'OK' ? 'ALLOWED' : 'DENIED', requestId: req.requestId, details: { status: row.status } },
         c,
       );
       return row;

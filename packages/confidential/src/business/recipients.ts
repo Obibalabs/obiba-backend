@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { StrKey } from '@stellar/stellar-sdk';
 import type { PoolClient } from 'pg';
 import { BusinessError } from './errors';
 import { normalizeEmail, type VerifiedCaller } from './identity';
+import { validateExternalPayout } from './payout-networks';
 import type { Team } from './team';
 
 export interface RecipientInput {
@@ -40,7 +40,15 @@ ALTER TABLE employees ADD CONSTRAINT employees_contact_kind_check CHECK (contact
 ALTER TABLE employees DROP CONSTRAINT IF EXISTS employees_check;
 ALTER TABLE employees ADD CONSTRAINT employees_check CHECK (
   (recipient_kind = 'obiba_account' AND ((state = 'linked') = (uid IS NOT NULL)) AND wallet IS NULL)
-  OR (recipient_kind = 'external_wallet' AND uid IS NULL AND contact_kind = 'wallet' AND wallet ~ '^G[A-Z2-7]{55}$' AND network = 'stellar-testnet' AND asset = 'USDC')
+  OR (
+    recipient_kind = 'external_wallet' AND uid IS NULL AND contact_kind = 'wallet' AND asset = 'USDC' AND (
+      (network IN ('stellar-testnet', 'stellar-mainnet') AND wallet ~ '^G[A-Z2-7]{55}$')
+      OR (network IN ('starknet-sepolia', 'starknet') AND wallet ~ '^0x[0-9a-f]{64}$')
+      OR (network IN ('base-sepolia', 'ethereum-sepolia', 'arbitrum-sepolia', 'bsc-testnet', 'aurora-testnet', 'base', 'ethereum', 'arbitrum', 'bsc') AND wallet ~ '^0x[0-9a-fA-F]{40}$')
+      OR (network IN ('solana-devnet', 'solana') AND wallet ~ '^[1-9A-HJ-NP-Za-km-z]{32,44}$')
+      OR (network IN ('near-testnet', 'near') AND wallet ~ '^[a-z0-9._-]{2,64}$')
+    )
+  )
 );
 ALTER TABLE payroll_items ALTER COLUMN uid DROP NOT NULL;
 ALTER TABLE payroll_items ADD COLUMN IF NOT EXISTS network TEXT NOT NULL DEFAULT 'stellar-testnet';
@@ -53,7 +61,9 @@ ALTER TABLE payroll_items ADD CONSTRAINT payroll_items_supported_route CHECK (
   OR (privacy = 'public' AND route = 'stellar_public' AND recipient_kind = 'external_wallet' AND uid IS NULL AND asset = 'USDC' AND network = 'stellar-testnet' AND account ~ '^G[A-Z2-7]{55}$')
   OR (privacy = 'confidential' AND route = 'shield_desk' AND recipient_kind = 'obiba_account' AND uid IS NOT NULL AND asset = 'USDC' AND network = 'stellar-testnet' AND account = 'personal:confidential')
   OR (privacy = 'public' AND route = 'treasury_public' AND recipient_kind = 'obiba_account' AND uid IS NOT NULL AND asset = 'USDC' AND network = 'stellar-testnet' AND account = 'personal:public')
-  OR (privacy = 'public' AND route = 'stellar_withdrawal' AND recipient_kind = 'external_wallet' AND uid IS NULL AND asset = 'USDC' AND network = 'stellar-testnet' AND account ~ '^G[A-Z2-7]{55}$')
+  OR (privacy = 'public' AND route = 'stellar_withdrawal' AND recipient_kind = 'external_wallet' AND uid IS NULL AND asset = 'USDC' AND network IN ('stellar-testnet', 'stellar-mainnet') AND account ~ '^G[A-Z2-7]{55}$')
+  OR (privacy = 'public' AND route = 'starknet_withdrawal' AND recipient_kind = 'external_wallet' AND uid IS NULL AND asset = 'USDC' AND network IN ('starknet-sepolia', 'starknet') AND account ~ '^0x[0-9a-f]{64}$')
+  OR (privacy = 'public' AND route = 'intents_withdrawal' AND recipient_kind = 'external_wallet' AND uid IS NULL AND asset = 'USDC' AND network IN ('base-sepolia', 'ethereum-sepolia', 'arbitrum-sepolia', 'bsc-testnet', 'aurora-testnet', 'solana-devnet', 'near-testnet', 'base', 'ethereum', 'arbitrum', 'bsc', 'solana', 'near'))
 );
 CREATE OR REPLACE FUNCTION payroll_item_run_privacy() RETURNS trigger AS $$
 BEGIN
@@ -194,9 +204,13 @@ export class Recipients {
         row.recipientKind = 'external_wallet';
         row.privacy = 'public';
         row.accountStatus = 'external';
-        if (!row.wallet || !StrKey.isValidEd25519PublicKey(row.wallet)) row.error = 'Enter a valid Stellar wallet address';
-        else if (row.network !== 'stellar-testnet') row.error = 'Unsupported network';
+        const validated = validateExternalPayout(row.network, row.wallet);
+        if (!validated.ok) row.error = validated.error;
         else if (row.asset !== 'USDC') row.error = 'Unsupported asset';
+        else {
+          row.wallet = validated.address;
+          row.network = validated.spec.network;
+        }
         row.payoutReady = row.error === null;
       }
       if (!row.name || !validText(row.name, 80) || !validText(row.payrollId ?? null, 80) || !validText(row.department ?? null, 80)) row.error = 'Enter valid employee details';

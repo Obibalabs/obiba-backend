@@ -6,7 +6,7 @@ import { base58 } from '@scure/base';
 import { createHash } from 'node:crypto';
 import type { states } from '@obiba/domain';
 
-export type OriginChain = 'tron' | 'evm' | 'solana' | 'near' | 'stellar' | 'sui' | 'btc' | 'xrp' | 'zec';
+export type OriginChain = 'tron' | 'evm' | 'solana' | 'near' | 'stellar' | 'starknet' | 'sui' | 'btc' | 'xrp' | 'zec';
 
 export interface OriginAsset {
   key: string;
@@ -292,12 +292,28 @@ export function depositState(oneClickStatus: string): states.DepositState | null
   }
 }
 
+const STARKNET_PRIME = 0x800000000000011000000000000000000000000000000000000000000000001n;
+
 function evmChecksumOk(address: string): boolean {
   if (!/^0x[0-9a-fA-F]{40}$/.test(address)) return false;
+  if (/^0x0{40}$/i.test(address)) return false;
   const body = address.slice(2);
   if (body === body.toLowerCase() || body === body.toUpperCase()) return true;
   const hash = Buffer.from(keccak_256(new TextEncoder().encode(body.toLowerCase()))).toString('hex');
   return [...body].every((ch, i) => (/[a-f]/i.test(ch) ? (parseInt(hash[i]!, 16) >= 8 ? ch === ch.toUpperCase() : ch === ch.toLowerCase()) : true));
+}
+
+export function normalizeStarknetAddress(address: string): string | null {
+  if (typeof address !== 'string') return null;
+  const trimmed = address.trim();
+  if (!/^0x[0-9a-fA-F]{1,64}$/.test(trimmed)) return null;
+  const value = BigInt(trimmed);
+  if (value <= 0n || value >= STARKNET_PRIME) return null;
+  return `0x${value.toString(16).padStart(64, '0')}`;
+}
+
+export function starknetOk(address: string): boolean {
+  return normalizeStarknetAddress(address) !== null;
 }
 
 function tronOk(address: string): boolean {
@@ -392,6 +408,8 @@ export function validRefundAddress(chain: OriginAsset['chain'], address: string)
       return /^(?=.{2,64}$)(([a-z\d]+[-_])*[a-z\d]+\.)*([a-z\d]+[-_])*[a-z\d]+$/.test(address);
     case 'stellar':
       return stellarOk(address);
+    case 'starknet':
+      return starknetOk(address);
     case 'sui':
       return suiOk(address);
     case 'btc':
@@ -403,7 +421,7 @@ export function validRefundAddress(chain: OriginAsset['chain'], address: string)
   }
 }
 
-export type DestinationChain = 'evm' | 'stellar' | 'solana' | 'near';
+export type DestinationChain = 'evm' | 'stellar' | 'starknet' | 'solana' | 'near';
 
 export interface DestinationAsset {
   key: string;
@@ -453,7 +471,7 @@ export function parseDestinations(json: string): DestinationAsset[] {
     const x = d as Partial<DestinationAsset>;
     if (typeof x.key !== 'string' || !/^[A-Z0-9_]{2,32}$/.test(x.key)) throw new Error('invalid destination key');
     if (typeof x.label !== 'string' || x.label.length < 2 || x.label.length > 64) throw new Error('invalid destination label');
-    if (x.chain !== 'evm' && x.chain !== 'stellar' && x.chain !== 'solana' && x.chain !== 'near') throw new Error('unsupported destination chain');
+    if (x.chain !== 'evm' && x.chain !== 'stellar' && x.chain !== 'starknet' && x.chain !== 'solana' && x.chain !== 'near') throw new Error('unsupported destination chain');
     if (typeof x.network !== 'string' || !/^[a-z0-9-]{2,32}$/.test(x.network)) throw new Error('invalid destination network');
     if (typeof x.assetId !== 'string' || !/^nep(141|245):[a-z0-9._:-]{2,128}$/i.test(x.assetId)) throw new Error('invalid destination asset');
     if (x.chain === 'evm' && !x.native) {
@@ -697,6 +715,7 @@ const TESTNET_CHAINS: Record<string, ChainMeta> = {
   bsc: { chain: 'evm', network: 'bsc-testnet', networkName: 'BNB Chain Testnet', suffix: 'BSC_TESTNET', chainId: 97, confirmations: 6, withdrawable: true },
   aurora: { chain: 'evm', network: 'aurora-testnet', networkName: 'Aurora Testnet', suffix: 'AURORA_TESTNET', chainId: 1313161555, confirmations: 6, withdrawable: true },
   stellar: { chain: 'stellar', network: 'stellar-testnet', networkName: 'Stellar Testnet', suffix: 'STELLAR', depositMode: 'MEMO', confirmations: 1, withdrawable: true },
+  starknet: { chain: 'starknet', network: 'starknet-sepolia', networkName: 'Starknet Sepolia', suffix: 'STARKNET_SEPOLIA', confirmations: 1, withdrawable: true },
   sol: { chain: 'solana', network: 'solana-devnet', networkName: 'Solana Devnet', suffix: 'SOL', confirmations: 1, withdrawable: true },
   near: { chain: 'near', network: 'near-testnet', networkName: 'NEAR Testnet', suffix: 'NEAR', confirmations: 1, withdrawable: true },
   sui: { chain: 'sui', network: 'sui-testnet', networkName: 'Sui Testnet', suffix: 'SUI', confirmations: 1, withdrawable: false },
@@ -711,6 +730,7 @@ const MAINNET_CHAINS: Record<string, ChainMeta> = {
   arb: { chain: 'evm', network: 'arbitrum', networkName: 'Arbitrum', suffix: 'ARB', chainId: 42161, confirmations: 10, withdrawable: true },
   bsc: { chain: 'evm', network: 'bsc', networkName: 'BNB Chain', suffix: 'BSC', chainId: 56, confirmations: 10, withdrawable: true },
   stellar: { chain: 'stellar', network: 'stellar', networkName: 'Stellar', suffix: 'STELLAR', depositMode: 'MEMO', confirmations: 1, withdrawable: true },
+  starknet: { chain: 'starknet', network: 'starknet', networkName: 'Starknet', suffix: 'STARKNET', confirmations: 1, withdrawable: true },
   sol: { chain: 'solana', network: 'solana', networkName: 'Solana', suffix: 'SOL', confirmations: 1, withdrawable: true },
   tron: { chain: 'tron', network: 'tron', networkName: 'Tron', suffix: 'TRON', confirmations: 10, withdrawable: false },
   near: { chain: 'near', network: 'near', networkName: 'NEAR', suffix: 'NEAR', confirmations: 1, withdrawable: true },
@@ -896,3 +916,4 @@ export function computeExchangeRate(amountIn: string, inDecimals: number, amount
 
 export * from './settlement';
 export * from './deposit-routes';
+export * from './payout-router';

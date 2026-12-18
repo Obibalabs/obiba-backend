@@ -105,6 +105,7 @@ export interface PayrollPayoutOpen {
   units: string;
   destination: string | null;
   network: string | null;
+  maxFeeUnits?: string;
 }
 
 export interface PayrollPayoutState {
@@ -180,8 +181,8 @@ export class PgLiveDirectory implements LiveDirectory {
 
   async openPayrollPayout(i: PayrollPayoutOpen): Promise<string> {
     const { rows } = await this.live.query<{ s: string }>(
-      'select bridge.open_payroll_payout($1, $2, $3, $4, $5, $6, $7, $8, $9) as s',
-      [i.payoutId, i.businessId, i.runId, i.employeeId, i.recipientUid, i.rail, i.units, i.destination, i.network],
+      'select bridge.open_payroll_payout($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) as s',
+      [i.payoutId, i.businessId, i.runId, i.employeeId, i.recipientUid, i.rail, i.units, i.destination, i.network, i.maxFeeUnits ?? '0'],
     );
     return rows[0]?.s ?? 'FAILED';
   }

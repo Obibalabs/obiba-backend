@@ -28,6 +28,8 @@ import { Keypair, rpc as stellarRpc } from '@stellar/stellar-sdk';
 import { RpcWithdrawalChain, StellarWithdrawals } from './stellar-withdrawals';
 import { DepositRouteRunner } from './deposit-routes';
 import { StarknetWorkerLoop } from './starknet-loop';
+import { DEFAULT_SEPOLIA_USDC, RpcStarknetWithdrawalChain, StarknetWithdrawalWorker } from './starknet-withdrawals';
+import { PayrollIntentsQuoter } from './payroll-intents';
 
 export const REDACT = ['*.signed_delegate', '*.signedDelegate', '*.seed', '*.secret', '*.authorization'];
 
@@ -88,6 +90,8 @@ export class WorkerRuntime {
   private readonly depositRoutes: DepositRouteRunner | null;
   private starknetTimer: NodeJS.Timeout | null = null;
   private readonly starknetLoop: StarknetWorkerLoop | null;
+  private readonly starknetWithdrawals: StarknetWithdrawalWorker | null;
+  private readonly payrollIntentsQuoter: PayrollIntentsQuoter | null;
   private readonly pruner: PayPruner;
 
   constructor(private readonly cfg: WorkerConfig) {
@@ -312,6 +316,44 @@ export class WorkerRuntime {
             this.log,
           )
         : null;
+    this.starknetWithdrawals =
+      this.starknetLoop && cfg.STARKNET_FUNDER_ADDRESS && cfg.STARKNET_RPC_URL
+        ? new StarknetWithdrawalWorker(
+            this.pool,
+            new RpcStarknetWithdrawalChain(
+              this.starknetLoop.chain,
+              cfg.STARKNET_RPC_URL,
+              cfg.STARKNET_FUNDER_ADDRESS,
+              cfg.STARKNET_USDC_CONTRACT ?? DEFAULT_SEPOLIA_USDC,
+              cfg.NEAR_NETWORK === 'mainnet' ? 'starknet' : 'starknet-sepolia',
+            ),
+            this.log,
+            {
+              publisher: this.redis,
+              paused: async () => {
+                try {
+                  return (await this.redis.exists(killSwitchKey('withdrawals'))) > 0;
+                } catch {
+                  return true;
+                }
+              },
+            },
+          )
+        : null;
+    this.payrollIntentsQuoter = cfg.STELLAR_ROUTING_USDC_ASSET
+      ? new PayrollIntentsQuoter(this.pool, oneclick, this.log, {
+          originAsset: cfg.STELLAR_ROUTING_USDC_ASSET,
+          quotePublicKey: cfg.ONECLICK_QUOTE_PUBLIC_KEY,
+          destinations: () => (catalog ? catalog.destinations() : Promise.resolve(destinations)),
+          paused: async () => {
+            try {
+              return (await this.redis.exists(killSwitchKey('withdrawals'), killSwitchKey('stellar_withdrawals'))) > 0;
+            } catch {
+              return true;
+            }
+          },
+        })
+      : null;
   }
 
   private async deliverEmail(job: Job<NotifyEmailJob>): Promise<string> {
@@ -465,7 +507,9 @@ export class WorkerRuntime {
         const leader = await this.redis.set('lock:starknet-loop', process.pid.toString(), 'PX', this.cfg.STARKNET_INTERVAL_MS * 6, 'NX');
         if (leader !== 'OK') return;
         try {
-          await this.starknetLoop!.run();
+          if (this.starknetLoop) await this.starknetLoop.run();
+          if (this.starknetWithdrawals) await this.starknetWithdrawals.run();
+          if (this.payrollIntentsQuoter) await this.payrollIntentsQuoter.run();
         } finally {
           await this.redis.del('lock:starknet-loop');
         }
@@ -473,7 +517,9 @@ export class WorkerRuntime {
         this.log.error({ err: (err as Error).message.slice(0, 120) }, 'starknet loop failed');
       }
     };
-    if (this.starknetLoop) this.starknetTimer = setInterval(() => void starknetTick(), this.cfg.STARKNET_INTERVAL_MS);
+    if (this.starknetLoop || this.starknetWithdrawals || this.payrollIntentsQuoter) {
+      this.starknetTimer = setInterval(() => void starknetTick(), this.cfg.STARKNET_INTERVAL_MS);
+    }
   }
 
   async stop(): Promise<void> {

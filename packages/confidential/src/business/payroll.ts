@@ -8,6 +8,7 @@ import type { InvocationRequest } from '../soroban';
 import { BusinessError, suspicious } from './errors';
 import { queueEmail, type Queryable } from './handoff';
 import type { PayrollPayoutState, PayrollRail, VerifiedCaller } from './identity';
+import { externalNetworkSpec, maxFeeUnits6For, validateExternalPayout } from './payout-networks';
 import { addDays, isDate, isOccurrence, MAX_LEAD_DAYS, todayIn } from './schedule';
 import { activeRule } from './schedules';
 import type { Team } from './team';
@@ -72,8 +73,8 @@ ALTER TABLE payroll_items DROP CONSTRAINT IF EXISTS payroll_items_state_check;
 ALTER TABLE payroll_items ADD CONSTRAINT payroll_items_state_check CHECK (state IN ('pending', 'submitted', 'settled', 'failed', 'cancelled'));
 CREATE OR REPLACE FUNCTION payroll_item_run_funding() RETURNS trigger AS $$
 BEGIN
-  IF (NEW.route IN ('shield_desk', 'treasury_public', 'stellar_withdrawal')) IS DISTINCT FROM ((SELECT funding FROM payroll_runs WHERE id = NEW.run_id) = 'treasury')
-     OR (NEW.route IN ('shield_desk', 'treasury_public', 'stellar_withdrawal')) IS DISTINCT FROM (NEW.payout_id IS NOT NULL) THEN
+  IF (NEW.route IN ('shield_desk', 'treasury_public', 'stellar_withdrawal', 'starknet_withdrawal', 'intents_withdrawal')) IS DISTINCT FROM ((SELECT funding FROM payroll_runs WHERE id = NEW.run_id) = 'treasury')
+     OR (NEW.route IN ('shield_desk', 'treasury_public', 'stellar_withdrawal', 'starknet_withdrawal', 'intents_withdrawal')) IS DISTINCT FROM (NEW.payout_id IS NOT NULL) THEN
     RAISE EXCEPTION 'payroll_items_run_funding';
   END IF;
   RETURN NEW;
@@ -91,7 +92,13 @@ interface Item { employee_id: string; uid: string | null; account: string; units
 const ROUTES: Record<PaymentPrivacy, string | null> = { confidential: 'stellar_confidential', public: null };
 const TREASURY_ROUTES: Record<string, string> = { confidential: 'shield_desk', public: 'treasury_public' };
 const EXTERNAL_ROUTE = 'stellar_withdrawal';
-const RAILS: Record<string, PayrollRail> = { shield_desk: 'CONFIDENTIAL', treasury_public: 'PUBLIC_ACCOUNT', stellar_withdrawal: 'EXTERNAL_WALLET' };
+const RAILS: Record<string, PayrollRail> = {
+  shield_desk: 'CONFIDENTIAL',
+  treasury_public: 'PUBLIC_ACCOUNT',
+  stellar_withdrawal: 'EXTERNAL_WALLET',
+  starknet_withdrawal: 'EXTERNAL_WALLET',
+  intents_withdrawal: 'EXTERNAL_WALLET',
+};
 const FIRST_STAGE: Record<PayrollRail, string> = { CONFIDENTIAL: 'shielding', PUBLIC_ACCOUNT: 'sending', EXTERNAL_WALLET: 'sending' };
 const treasuryRef = (businessId: string) => `treasury:${businessId}`;
 const toTreasuryUnits = (units: string | bigint) => BigInt(units) / 10n;
@@ -158,9 +165,13 @@ export function instructionHash(run: { businessId: string; period: string; token
 
 function treasuryConflict(run: Record<string, any>, items: Item[]): boolean {
   const route = TREASURY_ROUTES[run.privacy];
-  return !route || items.some((i) => i.recipient_kind === 'external_wallet'
-    ? i.privacy !== 'public' || i.route !== EXTERNAL_ROUTE || i.uid !== null || i.network !== 'stellar-testnet' || i.asset !== 'USDC' || !StrKey.isValidEd25519PublicKey(i.account)
-    : i.privacy !== run.privacy || i.route !== route || !i.uid || i.account !== `personal:${run.privacy}`);
+  return !route || items.some((i) => {
+    if (i.recipient_kind === 'external_wallet') {
+      const check = validateExternalPayout(i.network, i.account);
+      return i.privacy !== 'public' || i.uid !== null || i.asset !== 'USDC' || !check.ok || i.route !== check.spec.route;
+    }
+    return i.privacy !== run.privacy || i.route !== route || !i.uid || i.account !== `personal:${run.privacy}`;
+  });
 }
 
 function privacyConflict(run: { privacy: string; privacy_mode: string }, items: Item[]): boolean {
@@ -448,9 +459,23 @@ export class Payroll {
           WHERE e.business_id = $1 AND e.state = 'linked' ORDER BY e.id`,
         [businessId],
       );
-      const toItem = (r: Record<string, any>, units: string): Item => r.recipient_kind === 'external_wallet'
-        ? { employee_id: r.employee_id, uid: null, account: r.wallet ?? '', units, privacy: 'public', route: EXTERNAL_ROUTE, asset: r.asset, recipient_kind: 'external_wallet', network: r.network }
-        : { employee_id: r.employee_id, uid: r.uid, account: `personal:${privacy}`, units, privacy, route, asset: 'USDC', recipient_kind: 'obiba_account', network: 'stellar-testnet' };
+      const toItem = (r: Record<string, any>, units: string): Item => {
+        if (r.recipient_kind === 'external_wallet') {
+          const spec = externalNetworkSpec(r.network);
+          return {
+            employee_id: r.employee_id,
+            uid: null,
+            account: r.wallet ?? '',
+            units,
+            privacy: 'public',
+            route: spec?.route ?? EXTERNAL_ROUTE,
+            asset: r.asset,
+            recipient_kind: 'external_wallet',
+            network: r.network,
+          };
+        }
+        return { employee_id: r.employee_id, uid: r.uid, account: `personal:${privacy}`, units, privacy, route, asset: 'USDC', recipient_kind: 'obiba_account', network: 'stellar-testnet' };
+      };
       const byId = new Map(rows.map((r) => [r.employee_id as string, r]));
       let candidates: Item[];
       if (lines) {
@@ -464,8 +489,18 @@ export class Payroll {
         candidates = rows.filter((r) => r.units).map((r) => toItem(r, r.units));
       }
       if (candidates.some((i) => !UNITS.test(i.units) || BigInt(i.units) % 10n !== 0n || BigInt(i.units) > this.opts.maxUnits)) throw new BusinessError('INVALID_INPUT', 'Enter a valid amount');
-      if (candidates.some((i) => i.recipient_kind === 'external_wallet' && (!StrKey.isValidEd25519PublicKey(i.account) || i.network !== 'stellar-testnet' || i.asset !== 'USDC'))) {
-        throw new BusinessError('RECIPIENT_NOT_READY', 'A wallet on this payroll is not supported');
+      for (const item of candidates) {
+        if (item.recipient_kind !== 'external_wallet') continue;
+        const check = validateExternalPayout(item.network, item.account);
+        if (!check.ok || item.asset !== 'USDC') {
+          throw new BusinessError('RECIPIENT_NOT_READY', check.ok ? 'Unsupported payout asset' : check.error);
+        }
+        if (BigInt(item.units) < check.spec.minUnits7) {
+          throw new BusinessError('INVALID_INPUT', `Minimum payout for ${check.spec.networkName} is $${Number(check.spec.minUnits7) / 10_000_000}`);
+        }
+        item.account = check.address;
+        item.network = check.spec.network;
+        item.route = check.spec.route;
       }
       const entitled = new Set((await c.query('SELECT employee_id FROM payroll_entitlements WHERE business_id = $1 AND period = $2', [businessId, period])).rows.map((r) => r.employee_id as string));
       const alreadyPaid = candidates.filter((i) => entitled.has(i.employee_id)).map((i) => i.employee_id);
@@ -760,7 +795,11 @@ export class Payroll {
   private async reserve(c: PoolClient, businessId: string, runId: string, items: Item[]): Promise<void> {
     const existing = await c.query('SELECT reserved_units::text AS reserved FROM payroll_runs WHERE id = $1 FOR UPDATE', [runId]);
     if (BigInt(existing.rows[0]?.reserved ?? '0') > 0n) throw new BusinessError('ALREADY_RESERVED', 'Funds are already reserved for this payroll');
-    const total = items.reduce((sum, i) => sum + toTreasuryUnits(i.units), 0n);
+    const total = items.reduce((sum, i) => {
+      const base = toTreasuryUnits(i.units);
+      const feeBuf = i.recipient_kind === 'external_wallet' ? maxFeeUnits6For(base, i.network) : 0n;
+      return sum + base + feeBuf;
+    }, 0n);
     const held = await c.query(
       'UPDATE business_treasury_accounts SET available_units = available_units - $2, reserved_units = reserved_units + $2, updated_at = to_timestamp($3) WHERE business_id = $1 AND available_units >= $2',
       [businessId, total.toString(), this.opts.now()],
@@ -856,11 +895,14 @@ export class Payroll {
         if (!rail || !item.payout_id) return this.finishItem(c, run, item.employee_id, 'failed', null, 'route_unknown');
         const external = rail === 'EXTERNAL_WALLET';
         let status: string;
+        const salaryUnits6 = toTreasuryUnits(item.units);
+        const maxFeeUnits = external ? maxFeeUnits6For(salaryUnits6, item.network) : 0n;
         try {
           status = await this.team.funding.openPayrollPayout({
             payoutId: item.payout_id, businessId: run.canonical_id, runId: run.id, employeeId: item.employee_id,
-            recipientUid: external ? null : item.uid, rail, units: toTreasuryUnits(item.units).toString(),
+            recipientUid: external ? null : item.uid, rail, units: salaryUnits6.toString(),
             destination: external ? item.account : null, network: external ? item.network : null,
+            maxFeeUnits: maxFeeUnits.toString(),
           });
         } catch {
           return;
@@ -929,12 +971,14 @@ export class Payroll {
     const stage = state === 'settled' ? 'completed' : state === 'cancelled' ? 'cancelled' : 'action_required';
     const reason = failure && /^[a-z_]{2,48}$/.test(failure) ? failure : state === 'failed' ? 'failed' : null;
     const { rows } = await c.query(
-      "UPDATE payroll_items SET state = $3, tx_hash = $4, failure = $5, stage = $6 WHERE run_id = $1 AND employee_id = $2 AND state IN ('pending', 'submitted') RETURNING uid, units::text AS units",
+      "UPDATE payroll_items SET state = $3, tx_hash = $4, failure = $5, stage = $6 WHERE run_id = $1 AND employee_id = $2 AND state IN ('pending', 'submitted') RETURNING uid, units::text AS units, recipient_kind, network",
       [run.id, employeeId, state, txHash, reason, stage],
     );
     const item = rows[0];
     if (!item) return;
-    await this.release(c, run, toTreasuryUnits(item.units), state === 'settled');
+    const baseUnits = toTreasuryUnits(item.units);
+    const reservedForItem = baseUnits + (item.recipient_kind === 'external_wallet' ? maxFeeUnits6For(baseUnits, item.network) : 0n);
+    await this.release(c, run, reservedForItem, state === 'settled');
     const facts = { businessName: run.name, runId: run.id, period: periodLabel(run.period) };
     if (state === 'settled') {
       if (item.uid) await queueEmail(c, emailJob('PAYROLL_PAID', { uid: item.uid }, `confidential:payroll:${run.id}:paid:${employeeId}`, facts), this.opts.now());

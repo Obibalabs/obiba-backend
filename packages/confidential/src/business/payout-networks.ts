@@ -1,0 +1,103 @@
+import { StrKey } from '@stellar/stellar-sdk';
+
+export type PayoutEnvironment = 'testnet' | 'mainnet';
+export type ExternalPayrollRoute = 'stellar_withdrawal' | 'starknet_withdrawal' | 'intents_withdrawal';
+export type PayoutChain = 'stellar' | 'starknet' | 'evm' | 'solana' | 'near';
+
+export interface ExternalNetworkSpec {
+  network: string;
+  networkName: string;
+  chain: PayoutChain;
+  environment: PayoutEnvironment;
+  route: ExternalPayrollRoute;
+  minUnits7: bigint;
+  maxFeeBps: number;
+  minFeeBufferUnits6: bigint;
+}
+
+const STARKNET_PRIME = 0x800000000000011000000000000000000000000000000000000000000000001n;
+
+const NETWORKS: ExternalNetworkSpec[] = [
+  { network: 'stellar-testnet', networkName: 'Stellar Testnet', chain: 'stellar', environment: 'testnet', route: 'stellar_withdrawal', minUnits7: 100_000n, maxFeeBps: 0, minFeeBufferUnits6: 0n },
+  { network: 'starknet-sepolia', networkName: 'Starknet Sepolia', chain: 'starknet', environment: 'testnet', route: 'starknet_withdrawal', minUnits7: 100_000n, maxFeeBps: 0, minFeeBufferUnits6: 0n },
+  { network: 'base-sepolia', networkName: 'Base Sepolia', chain: 'evm', environment: 'testnet', route: 'intents_withdrawal', minUnits7: 10_000_000n, maxFeeBps: 300, minFeeBufferUnits6: 250_000n },
+  { network: 'ethereum-sepolia', networkName: 'Ethereum Sepolia', chain: 'evm', environment: 'testnet', route: 'intents_withdrawal', minUnits7: 10_000_000n, maxFeeBps: 300, minFeeBufferUnits6: 250_000n },
+  { network: 'arbitrum-sepolia', networkName: 'Arbitrum Sepolia', chain: 'evm', environment: 'testnet', route: 'intents_withdrawal', minUnits7: 10_000_000n, maxFeeBps: 300, minFeeBufferUnits6: 250_000n },
+  { network: 'bsc-testnet', networkName: 'BNB Chain Testnet', chain: 'evm', environment: 'testnet', route: 'intents_withdrawal', minUnits7: 10_000_000n, maxFeeBps: 300, minFeeBufferUnits6: 250_000n },
+  { network: 'aurora-testnet', networkName: 'Aurora Testnet', chain: 'evm', environment: 'testnet', route: 'intents_withdrawal', minUnits7: 10_000_000n, maxFeeBps: 300, minFeeBufferUnits6: 250_000n },
+  { network: 'solana-devnet', networkName: 'Solana Devnet', chain: 'solana', environment: 'testnet', route: 'intents_withdrawal', minUnits7: 10_000_000n, maxFeeBps: 300, minFeeBufferUnits6: 250_000n },
+  { network: 'near-testnet', networkName: 'NEAR Testnet', chain: 'near', environment: 'testnet', route: 'intents_withdrawal', minUnits7: 10_000_000n, maxFeeBps: 300, minFeeBufferUnits6: 250_000n },
+  { network: 'stellar-mainnet', networkName: 'Stellar', chain: 'stellar', environment: 'mainnet', route: 'stellar_withdrawal', minUnits7: 100_000n, maxFeeBps: 0, minFeeBufferUnits6: 0n },
+  { network: 'starknet', networkName: 'Starknet', chain: 'starknet', environment: 'mainnet', route: 'starknet_withdrawal', minUnits7: 100_000n, maxFeeBps: 0, minFeeBufferUnits6: 0n },
+  { network: 'base', networkName: 'Base', chain: 'evm', environment: 'mainnet', route: 'intents_withdrawal', minUnits7: 10_000_000n, maxFeeBps: 300, minFeeBufferUnits6: 250_000n },
+  { network: 'ethereum', networkName: 'Ethereum', chain: 'evm', environment: 'mainnet', route: 'intents_withdrawal', minUnits7: 20_000_000n, maxFeeBps: 300, minFeeBufferUnits6: 500_000n },
+  { network: 'arbitrum', networkName: 'Arbitrum', chain: 'evm', environment: 'mainnet', route: 'intents_withdrawal', minUnits7: 10_000_000n, maxFeeBps: 300, minFeeBufferUnits6: 250_000n },
+  { network: 'bsc', networkName: 'BNB Chain', chain: 'evm', environment: 'mainnet', route: 'intents_withdrawal', minUnits7: 10_000_000n, maxFeeBps: 300, minFeeBufferUnits6: 250_000n },
+  { network: 'solana', networkName: 'Solana', chain: 'solana', environment: 'mainnet', route: 'intents_withdrawal', minUnits7: 10_000_000n, maxFeeBps: 300, minFeeBufferUnits6: 250_000n },
+  { network: 'near', networkName: 'NEAR', chain: 'near', environment: 'mainnet', route: 'intents_withdrawal', minUnits7: 10_000_000n, maxFeeBps: 300, minFeeBufferUnits6: 250_000n },
+];
+
+const BY_NET = new Map(NETWORKS.map((n) => [n.network, n]));
+
+export function activePayoutEnvironment(): PayoutEnvironment {
+  return process.env.NEAR_NETWORK === 'mainnet' || process.env.PRIVATE_BALANCE_NETWORK === 'mainnet' ? 'mainnet' : 'testnet';
+}
+
+export function normalizeStarknetFelt(raw: string): string | null {
+  const v = raw.trim();
+  if (!/^0x[0-9a-fA-F]{1,64}$/.test(v)) return null;
+  const n = BigInt(v);
+  if (n <= 0n || n >= STARKNET_PRIME) return null;
+  return `0x${n.toString(16).padStart(64, '0')}`;
+}
+
+export function externalNetworkSpec(network: string | null | undefined, env: PayoutEnvironment = activePayoutEnvironment()): ExternalNetworkSpec | null {
+  if (!network) return null;
+  const spec = BY_NET.get(network.trim().toLowerCase()) ?? null;
+  if (!spec || spec.environment !== env) return null;
+  return spec;
+}
+
+export function validateExternalPayout(
+  network: string | null | undefined,
+  rawAddress: string | null | undefined,
+  env: PayoutEnvironment = activePayoutEnvironment(),
+): { ok: true; spec: ExternalNetworkSpec; address: string } | { ok: false; error: string } {
+  const key = network?.trim().toLowerCase() ?? '';
+  const anySpec = BY_NET.get(key) ?? null;
+  if (!anySpec) return { ok: false, error: 'Unsupported network' };
+  if (anySpec.environment !== env) return { ok: false, error: `${anySpec.networkName} is not available in this environment` };
+  const addr = rawAddress?.trim() ?? '';
+  if (!addr) return { ok: false, error: `Enter a valid ${anySpec.networkName} wallet address` };
+
+  if (anySpec.chain === 'stellar') {
+    if (!StrKey.isValidEd25519PublicKey(addr)) return { ok: false, error: 'Enter a valid Stellar wallet address' };
+    return { ok: true, spec: anySpec, address: addr };
+  }
+  if (anySpec.chain === 'starknet') {
+    if (/^0x[0-9a-fA-F]{40}$/.test(addr)) return { ok: false, error: 'This looks like an EVM address. Enter a full Starknet address or select an EVM network' };
+    const norm = normalizeStarknetFelt(addr);
+    if (!norm) return { ok: false, error: 'Enter a valid Starknet wallet address' };
+    return { ok: true, spec: anySpec, address: norm };
+  }
+  if (anySpec.chain === 'evm') {
+    if (/^0x[0-9a-fA-F]{41,64}$/.test(addr)) return { ok: false, error: 'This looks like a Starknet address. Select Starknet or enter a 42-character EVM address' };
+    if (!/^0x[0-9a-fA-F]{40}$/.test(addr) || /^0x0{40}$/i.test(addr)) return { ok: false, error: `Enter a valid ${anySpec.networkName} wallet address` };
+    return { ok: true, spec: anySpec, address: addr };
+  }
+  if (anySpec.chain === 'solana') {
+    if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(addr)) return { ok: false, error: `Enter a valid ${anySpec.networkName} wallet address` };
+    return { ok: true, spec: anySpec, address: addr };
+  }
+  if (!/^(?=.{2,64}$)(([a-z\d]+[-_])*[a-z\d]+\.)*([a-z\d]+[-_])*[a-z\d]+$/.test(addr)) {
+    return { ok: false, error: `Enter a valid ${anySpec.networkName} account` };
+  }
+  return { ok: true, spec: anySpec, address: addr };
+}
+
+export function maxFeeUnits6For(salaryUnits6: bigint, network: string | null | undefined, env: PayoutEnvironment = activePayoutEnvironment()): bigint {
+  const spec = externalNetworkSpec(network, env);
+  if (!spec || spec.route !== 'intents_withdrawal' || salaryUnits6 <= 0n) return 0n;
+  const pct = (salaryUnits6 * BigInt(spec.maxFeeBps) + 9_999n) / 10_000n;
+  return pct > spec.minFeeBufferUnits6 ? pct : spec.minFeeBufferUnits6;
+}

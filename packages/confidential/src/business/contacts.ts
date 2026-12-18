@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { StrKey } from '@stellar/stellar-sdk';
 import { BusinessError, forbidden } from './errors';
 import { normalizeEmail, type VerifiedCaller } from './identity';
+import { validateExternalPayout } from './payout-networks';
 import type { Team } from './team';
 
 export type ContactKind = 'obiba_account' | 'external_wallet';
@@ -143,16 +143,14 @@ function validateExternal(walletRaw: string | null | undefined, networkRaw: stri
   const network = (networkRaw?.normalize('NFKC').trim().toLowerCase() || 'stellar-testnet');
   const asset = (assetRaw?.normalize('NFKC').trim().toUpperCase() || 'USDC');
   if (asset !== 'USDC') throw new BusinessError('INVALID_INPUT', 'Only USDC is supported');
-  if (network === 'stellar-testnet') {
-    if (!StrKey.isValidEd25519PublicKey(wallet)) throw new BusinessError('INVALID_INPUT', 'Enter a valid Stellar wallet address');
-    return { wallet, network, asset };
-  }
   if (allowNear && network === 'near') {
     const nearWallet = wallet.toLowerCase();
     if (!NEAR_ACCOUNT.test(nearWallet)) throw new BusinessError('INVALID_INPUT', 'Enter a valid NEAR account address');
     return { wallet: nearWallet, network, asset };
   }
-  throw new BusinessError('INVALID_INPUT', 'Unsupported network');
+  const checked = validateExternalPayout(network, wallet);
+  if (!checked.ok) throw new BusinessError('INVALID_INPUT', checked.error);
+  return { wallet: checked.address, network: checked.spec.network, asset };
 }
 
 const sec = (d: Date): number => d.getTime() / 1000;

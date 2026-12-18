@@ -459,6 +459,7 @@ export class DepositsResolver {
         rpcUrl: config.STARKNET_RPC_URL ?? null,
         usdcContract: config.STARKNET_USDC_CONTRACT ?? null,
         privacyPoolContract: config.STARKNET_PRIVACY_POOL_CONTRACT ?? null,
+        gatewayContract: config.STARKNET_GATEWAY_CONTRACT ?? null,
         routingUsdcAssetId: config.STARKNET_ROUTING_USDC_ASSET ?? null,
       }),
     ]);
@@ -598,6 +599,8 @@ export class DepositsResolver {
         return '0x000000000000000000000000000000000000dEaD';
       case 'stellar':
         return 'GBWLJSU3XF6NKHBY25VSDVVKIYS2ATCHHUVYLNWSARHLOLDDXSP2BA4Z';
+      case 'starknet':
+        return '0x0000000000000000000000000000000000000000000000000000000000000001';
       case 'solana':
         return '11111111111111111111111111111111';
       case 'near':

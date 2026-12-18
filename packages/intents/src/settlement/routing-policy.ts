@@ -8,7 +8,7 @@ import {
 import type { SettlementAdapterRegistry } from './registry';
 
 export const DEFAULT_SETTLEMENT_CHAIN = 'stellar' as const;
-export const SETTLEMENT_CHAIN_PRIORITY = ['stellar', 'near'] as const;
+export const SETTLEMENT_CHAIN_PRIORITY = ['stellar', 'starknet', 'near'] as const;
 
 export interface SettlementRouteRequest {
   asset?: string;

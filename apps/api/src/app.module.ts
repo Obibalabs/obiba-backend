@@ -61,6 +61,7 @@ import { DEPOSIT_ROUTES, ReceiveResolver, buildDepositRoutes } from './modules/r
 import { BusinessPrivacyResolver } from './modules/business-privacy.resolver';
 import { BusinessPrivacyService } from './modules/business-privacy.service';
 import { StarknetBackendService } from './modules/starknet.service';
+import { StarknetResolver } from './modules/starknet.resolver';
 import { OffRampSimulationResolver } from './modules/offramp-simulation.resolver';
 
 export interface AppOptions {
@@ -156,6 +157,7 @@ export class AppModule {
       PrivateBalanceResolver,
       PayrollResolver,
       StarknetBackendService,
+      StarknetResolver,
     ];
     return {
       module: AppModule,
