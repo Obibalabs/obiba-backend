@@ -2,6 +2,7 @@ export * from './types';
 export * from './assets';
 export * from './selectors';
 export * from './rpc';
+export * from './signer';
 export * from './store';
 export * from './accounts';
 export * from './orchestrator';

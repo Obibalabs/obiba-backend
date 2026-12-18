@@ -727,7 +727,8 @@ export class Payroll {
       if (!blocked.rowCount) return;
       if (run.funding === 'treasury') {
         await c.query("UPDATE payroll_items SET stage = 'action_required' WHERE run_id = $1 AND state = 'pending'", [run.id]);
-        await this.release(c, run, BigInt(blocked.rows[0].reserved), false);
+        const reserved = BigInt(blocked.rows[0].reserved);
+        await this.release(c, run, reserved, reserved);
       }
       await c.query('DELETE FROM payroll_entitlements WHERE run_id = $1', [run.id]);
       await this.team.audit(c, run.business_id, null, `payroll.blocked.${reason}`, run.id);
@@ -808,13 +809,14 @@ export class Payroll {
     await c.query('UPDATE payroll_runs SET reserved_units = $2 WHERE id = $1', [runId, total.toString()]);
   }
 
-  private async release(c: PoolClient, run: Record<string, any>, units: bigint, spent: boolean): Promise<void> {
+  private async release(c: PoolClient, run: Record<string, any>, units: bigint, returnUnits: bigint): Promise<void> {
     if (units <= 0n) return;
+    const credit = returnUnits > units ? units : returnUnits < 0n ? 0n : returnUnits;
     const updated = await c.query('UPDATE payroll_runs SET reserved_units = reserved_units - $2 WHERE id = $1 AND reserved_units >= $2', [run.id, units.toString()]);
     if (!updated.rowCount) return;
     await c.query(
       'UPDATE business_treasury_accounts SET reserved_units = reserved_units - $2, available_units = available_units + $3, updated_at = to_timestamp($4) WHERE business_id = $1 AND reserved_units >= $2',
-      [run.business_id, units.toString(), spent ? '0' : units.toString(), this.opts.now()],
+      [run.business_id, units.toString(), credit.toString(), this.opts.now()],
     );
   }
 
@@ -831,7 +833,10 @@ export class Payroll {
       await c.query("UPDATE payroll_runs SET state = 'cancelled', finished_at = to_timestamp($2) WHERE id = $1 AND state = 'approved'", [row.id, this.opts.now()]);
       await c.query("UPDATE payroll_items SET state = 'cancelled', stage = 'cancelled' WHERE run_id = $1 AND state = 'pending'", [row.id]);
       await c.query('DELETE FROM payroll_entitlements WHERE run_id = $1', [row.id]);
-      if (row.funding === 'treasury') await this.release(c, row, BigInt(row.reserved_units), false);
+      if (row.funding === 'treasury') {
+        const reserved = BigInt(row.reserved_units);
+        await this.release(c, row, reserved, reserved);
+      }
       await c.query('DELETE FROM payroll_schedule_runs WHERE business_id = $1 AND pay_date = $2', [businessId, row.pay_date]);
       await this.team.audit(c, businessId, actorUid, 'payroll.cancelled', row.id);
     }
@@ -941,7 +946,8 @@ export class Payroll {
       if (!st) continue;
       if (st.status === 'COMPLETED' || st.status === 'FAILED' || st.status === 'CANCELLED') {
         const state = st.status === 'COMPLETED' ? 'settled' : st.status === 'FAILED' ? 'failed' : 'cancelled';
-        changed += await this.closeItem(run, item.employee_id, state, st.txHash, st.failure);
+        const actualFee = st.actualFeeUnits !== undefined && st.actualFeeUnits !== null ? BigInt(st.actualFeeUnits) : null;
+        changed += await this.closeItem(run, item.employee_id, state, st.txHash, st.failure, actualFee);
         continue;
       }
       const stage = stageOf(st, item.credit ?? undefined);
@@ -958,16 +964,16 @@ export class Payroll {
     return changed;
   }
 
-  private async closeItem(run: Record<string, any>, employeeId: string, state: 'settled' | 'failed' | 'cancelled', txHash: string | null, failure: string | null): Promise<number> {
+  private async closeItem(run: Record<string, any>, employeeId: string, state: 'settled' | 'failed' | 'cancelled', txHash: string | null, failure: string | null, actualFeeUnits: bigint | null = null): Promise<number> {
     return this.team.tx(async (c) => {
       const found = await c.query("SELECT 1 FROM payroll_items WHERE run_id = $1 AND employee_id = $2 AND state IN ('pending', 'submitted') FOR UPDATE", [run.id, employeeId]);
       if (!found.rowCount) return 0;
-      await this.finishItem(c, run, employeeId, state, txHash, failure);
+      await this.finishItem(c, run, employeeId, state, txHash, failure, actualFeeUnits);
       return 1;
     });
   }
 
-  private async finishItem(c: PoolClient, run: Record<string, any>, employeeId: string, state: 'settled' | 'failed' | 'cancelled', txHash: string | null, failure: string | null): Promise<void> {
+  private async finishItem(c: PoolClient, run: Record<string, any>, employeeId: string, state: 'settled' | 'failed' | 'cancelled', txHash: string | null, failure: string | null, actualFeeUnits: bigint | null = null): Promise<void> {
     const stage = state === 'settled' ? 'completed' : state === 'cancelled' ? 'cancelled' : 'action_required';
     const reason = failure && /^[a-z_]{2,48}$/.test(failure) ? failure : state === 'failed' ? 'failed' : null;
     const { rows } = await c.query(
@@ -977,8 +983,14 @@ export class Payroll {
     const item = rows[0];
     if (!item) return;
     const baseUnits = toTreasuryUnits(item.units);
-    const reservedForItem = baseUnits + (item.recipient_kind === 'external_wallet' ? maxFeeUnits6For(baseUnits, item.network) : 0n);
-    await this.release(c, run, reservedForItem, state === 'settled');
+    const feeBuf = item.recipient_kind === 'external_wallet' ? maxFeeUnits6For(baseUnits, item.network) : 0n;
+    const reservedForItem = baseUnits + feeBuf;
+    let returnUnits = reservedForItem;
+    if (state === 'settled') {
+      const spentFee = actualFeeUnits !== null && actualFeeUnits >= 0n && actualFeeUnits <= feeBuf ? actualFeeUnits : feeBuf;
+      returnUnits = feeBuf - spentFee;
+    }
+    await this.release(c, run, reservedForItem, returnUnits);
     const facts = { businessName: run.name, runId: run.id, period: periodLabel(run.period) };
     if (state === 'settled') {
       if (item.uid) await queueEmail(c, emailJob('PAYROLL_PAID', { uid: item.uid }, `confidential:payroll:${run.id}:paid:${employeeId}`, facts), this.opts.now());
@@ -1004,7 +1016,10 @@ export class Payroll {
       await c.query("UPDATE payroll_runs SET state = 'cancelled', finished_at = to_timestamp($2) WHERE id = $1", [runId, this.opts.now()]);
       await c.query("UPDATE payroll_items SET state = 'cancelled', stage = 'cancelled' WHERE run_id = $1 AND state = 'pending'", [runId]);
       await c.query('DELETE FROM payroll_entitlements WHERE run_id = $1', [runId]);
-      if (row.state === 'approved' && row.funding === 'treasury') await this.release(c, row, BigInt(row.reserved_units), false);
+      if (row.state === 'approved' && row.funding === 'treasury') {
+        const reserved = BigInt(row.reserved_units);
+        await this.release(c, row, reserved, reserved);
+      }
       await this.team.audit(c, businessId, caller.uid, 'payroll.cancelled', runId);
       return null;
     });

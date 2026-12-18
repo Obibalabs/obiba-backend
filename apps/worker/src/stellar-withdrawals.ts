@@ -133,7 +133,7 @@ interface DueRow {
   memo: string | null;
   route: WithdrawalRoute;
   memo_id: string | null;
-  target: { decimals?: number } | null;
+  target: { decimals?: number; network?: string } | null;
   updated_at: Date;
   amount: string;
   network: string;
@@ -158,7 +158,7 @@ export interface StellarWithdrawalOptions {
 
 export interface IntentsStatus {
   status: string;
-  swapDetails?: { destinationChainTxHashes?: Array<{ hash: string }>; amountOut?: string; refundedAmount?: string };
+  swapDetails?: { destinationChainTxHashes?: Array<{ hash: string; explorerUrl?: string }>; amountOut?: string; refundedAmount?: string };
 }
 
 function decimalOf(raw: string | undefined, decimals: number | undefined): string | null {
@@ -192,19 +192,33 @@ export class StellarWithdrawals {
     return { direct: usable(direct), intents: routed };
   }
 
+  private matchesEnvironment(row: DueRow): boolean {
+    if (row.network === this.opts.network) return true;
+    if (row.route !== 'intents') return false;
+    const isMainnet = this.opts.network === 'stellar-mainnet';
+    const allowed = isMainnet
+      ? new Set(['base', 'ethereum', 'arbitrum', 'bsc', 'solana', 'near'])
+      : new Set(['base-sepolia', 'ethereum-sepolia', 'arbitrum-sepolia', 'bsc-testnet', 'aurora-testnet', 'solana-devnet', 'near-testnet']);
+    return allowed.has(row.network);
+  }
+
   async run(limit = 10): Promise<number> {
     const float = await this.refreshFunder();
     const paused = await this.opts.paused();
     const { rows } = await this.pool.query<DueRow>('select * from ops.stellar_withdrawals_due($1)', [limit]);
     let moved = 0;
+    let inFlight = rows.some((r) => this.matchesEnvironment(r) && (r.state === 'SIGNED' || r.state === 'SUBMITTED'));
     for (const row of rows) {
-      if (row.network !== this.opts.network) continue;
+      if (!this.matchesEnvironment(row)) continue;
       try {
         if (row.state === 'QUEUED') {
-          if (paused) continue;
+          if (paused || inFlight) continue;
           const stroops = BigInt(row.amount) * 10n;
           const result = await this.start(row, stroops, float[row.route]);
-          if (result === 'started') float[row.route] -= stroops;
+          if (result === 'started') {
+            float[row.route] -= stroops;
+            inFlight = true;
+          }
           if (result !== 'waiting') moved++;
         } else if (await this.follow(row)) {
           moved++;
@@ -216,7 +230,7 @@ export class StellarWithdrawals {
     if (this.opts.intents) {
       const routing = await this.pool.query<DueRow>('select * from ops.route_withdrawals_due($1)', [limit]);
       for (const row of routing.rows) {
-        if (row.network !== this.opts.network) continue;
+        if (!this.matchesEnvironment(row)) continue;
         try {
           if (await this.followRoute(row)) moved++;
         } catch (err) {
@@ -227,12 +241,37 @@ export class StellarWithdrawals {
     return moved;
   }
 
+  private pickDestinationTx(hashes: Array<{ hash?: string; explorerUrl?: string }> | undefined, targetNetwork: string): string | null {
+    if (!hashes?.length) return null;
+    const net = targetNetwork.toLowerCase();
+    const isEvm = ['base-sepolia', 'ethereum-sepolia', 'arbitrum-sepolia', 'bsc-testnet', 'aurora-testnet', 'base', 'ethereum', 'arbitrum', 'bsc'].includes(net);
+    if (isEvm) {
+      const evm = hashes.find((h) => typeof h.hash === 'string' && /^0x[0-9a-fA-F]{64}$/.test(h.hash));
+      if (evm?.hash) return evm.hash;
+    }
+    if (net.startsWith('near')) {
+      const near = hashes.find((h) => typeof h.explorerUrl === 'string' && h.explorerUrl.includes('nearblocks'));
+      if (near?.hash) return near.hash;
+    }
+    const nonInfra = hashes.find((h) => typeof h.explorerUrl === 'string' && !h.explorerUrl.includes('nearblocks') && !h.explorerUrl.includes('stellar.expert'));
+    return nonInfra?.hash ?? hashes[0]?.hash ?? null;
+  }
+
   private async followRoute(row: DueRow): Promise<boolean> {
     const st = await this.opts.intents!.status(row.destination, row.memo_id);
     const status = st.status.toUpperCase();
       if (status === 'SUCCESS') {
-        const tx = st.swapDetails?.destinationChainTxHashes?.[0]?.hash ?? null;
-        await this.pool.query("select ops.settle_route_withdrawal($1, 'SUCCESS', $2, $3, null)", [row.withdrawal_id, tx, decimalOf(st.swapDetails?.amountOut, row.target?.decimals)]);
+        const targetNet = row.target?.network ?? row.network;
+        const tx = this.pickDestinationTx(st.swapDetails?.destinationChainTxHashes, targetNet);
+        const settled = await this.pool.query<{ s: string }>("select ops.settle_route_withdrawal($1, 'SUCCESS', $2, $3, null) as s", [
+          row.withdrawal_id,
+          tx,
+          decimalOf(st.swapDetails?.amountOut, row.target?.decimals),
+        ]);
+        if (settled.rows[0]?.s !== 'OK') {
+          this.log.error({ withdrawalId: row.withdrawal_id, result: settled.rows[0]?.s ?? 'UNKNOWN' }, 'routed withdrawal settlement rejected');
+          return false;
+        }
         await this.recordNote(row, 'WITHDRAWAL_COMPLETED', 'Withdrawal completed', 'Your withdrawal has been delivered.');
         await this.notify(row, 'COMPLETED');
         this.log.info({ withdrawalId: row.withdrawal_id }, 'routed withdrawal settled');
@@ -246,7 +285,14 @@ export class StellarWithdrawals {
           await this.notify(row, 'REVIEW_REQUIRED');
           return true;
         }
-        await this.pool.query("select ops.settle_route_withdrawal($1, 'REFUNDED', null, null, $2)", [row.withdrawal_id, (BigInt(refunded) / 10n).toString()]);
+        const settled = await this.pool.query<{ s: string }>("select ops.settle_route_withdrawal($1, 'REFUNDED', null, null, $2) as s", [
+          row.withdrawal_id,
+          (BigInt(refunded) / 10n).toString(),
+        ]);
+        if (settled.rows[0]?.s !== 'OK') {
+          this.log.error({ withdrawalId: row.withdrawal_id, result: settled.rows[0]?.s ?? 'UNKNOWN' }, 'routed withdrawal refund rejected');
+          return false;
+        }
         await this.recordNote(row, 'WITHDRAWAL_REFUNDED', 'Withdrawal refunded', 'Your withdrawal was refunded back to your balance.');
         await this.notify(row, 'REFUNDED');
         this.log.warn({ withdrawalId: row.withdrawal_id }, 'routed withdrawal refunded and returned');

@@ -27,11 +27,17 @@ import { PayPruner } from './prune';
 import { Keypair, rpc as stellarRpc } from '@stellar/stellar-sdk';
 import { RpcWithdrawalChain, StellarWithdrawals } from './stellar-withdrawals';
 import { DepositRouteRunner } from './deposit-routes';
+import {
+  AccountRelayerSubmitter,
+  STARKNET_SEPOLIA_CHAIN_ID,
+  loadStarknetRelayerKey,
+  starknetNetworkForChainId,
+} from '@obiba/starknet-service';
 import { StarknetWorkerLoop } from './starknet-loop';
 import { DEFAULT_SEPOLIA_USDC, RpcStarknetWithdrawalChain, StarknetWithdrawalWorker } from './starknet-withdrawals';
 import { PayrollIntentsQuoter } from './payroll-intents';
 
-export const REDACT = ['*.signed_delegate', '*.signedDelegate', '*.seed', '*.secret', '*.authorization'];
+export const REDACT = ['*.signed_delegate', '*.signedDelegate', '*.seed', '*.secret', '*.authorization', '*.privateKey', '*.private_key'];
 
 const SOURCE_CONFIRMATIONS: Record<string, number> = { ethereum: 3, base: 10, arbitrum: 20, 'ethereum-sepolia': 3, 'base-sepolia': 10, 'arbitrum-sepolia': 20 };
 
@@ -89,6 +95,7 @@ export class WorkerRuntime {
   private depositRouteTimer: NodeJS.Timeout | null = null;
   private readonly depositRoutes: DepositRouteRunner | null;
   private starknetTimer: NodeJS.Timeout | null = null;
+  private readonly starknetSubmitter: AccountRelayerSubmitter | null;
   private readonly starknetLoop: StarknetWorkerLoop | null;
   private readonly starknetWithdrawals: StarknetWithdrawalWorker | null;
   private readonly payrollIntentsQuoter: PayrollIntentsQuoter | null;
@@ -292,6 +299,35 @@ export class WorkerRuntime {
       cfg.ACCOUNT_WATCH === 'on' && indexUrl
         ? new AccountWatcher(this.pool, new FastNearTxIndex(indexUrl), this.queues[INGEST_QUEUE]!, this.redis, budget, { batch: cfg.WATCH_BATCH, maxCallsPerMinute: cfg.WATCH_MAX_CALLS_PER_MINUTE }, this.log)
         : null;
+    const starknetChainId = cfg.STARKNET_CHAIN_ID ?? STARKNET_SEPOLIA_CHAIN_ID;
+    const starknetNetwork = starknetNetworkForChainId(starknetChainId);
+    const starknetRelayerAddress = cfg.STARKNET_RELAYER_ADDRESS ?? cfg.STARKNET_FUNDER_ADDRESS;
+    const starknetKey = loadStarknetRelayerKey({
+      keyFile: cfg.STARKNET_RELAYER_KEY_FILE,
+      credentialName: cfg.STARKNET_RELAYER_CREDENTIAL_NAME,
+      privateKeyEnv: cfg.STARKNET_RELAYER_PRIVATE_KEY,
+      nodeEnv: cfg.NODE_ENV,
+    });
+    this.starknetSubmitter =
+      cfg.STARKNET_RPC_URL && starknetRelayerAddress && starknetKey
+        ? new AccountRelayerSubmitter({
+            rpcUrl: cfg.STARKNET_RPC_URL,
+            chainId: starknetChainId,
+            relayerAddress: starknetRelayerAddress,
+            privateKey: starknetKey.privateKey,
+          })
+        : null;
+    if (this.starknetSubmitter && starknetKey) {
+      this.log.info(
+        {
+          relayerAddress: this.starknetSubmitter.address,
+          publicKey: this.starknetSubmitter.publicKey,
+          network: starknetNetwork,
+          keySource: starknetKey.source,
+        },
+        'starknet relayer signer configured',
+      );
+    }
     this.starknetLoop =
       cfg.STARKNET_RPC_URL &&
       cfg.STARKNET_GATEWAY_CONTRACT &&
@@ -302,7 +338,7 @@ export class WorkerRuntime {
             this.pool,
             {
               rpcUrl: cfg.STARKNET_RPC_URL,
-              chainId: cfg.STARKNET_CHAIN_ID,
+              chainId: starknetChainId,
               assetAddress: cfg.STARKNET_USDC_CONTRACT,
               assetDecimals: cfg.STARKNET_ASSET_DECIMALS,
               tongoRate: cfg.STARKNET_TONGO_RATE,
@@ -314,6 +350,7 @@ export class WorkerRuntime {
               workerId: `worker-${process.pid}`,
             },
             this.log,
+            this.starknetSubmitter ?? undefined,
           )
         : null;
     this.starknetWithdrawals =
@@ -325,11 +362,13 @@ export class WorkerRuntime {
               cfg.STARKNET_RPC_URL,
               cfg.STARKNET_FUNDER_ADDRESS,
               cfg.STARKNET_USDC_CONTRACT ?? DEFAULT_SEPOLIA_USDC,
-              cfg.NEAR_NETWORK === 'mainnet' ? 'starknet' : 'starknet-sepolia',
+              starknetNetwork,
+              this.starknetSubmitter ?? undefined,
             ),
             this.log,
             {
               publisher: this.redis,
+              requireDeployedRecipient: true,
               paused: async () => {
                 try {
                   return (await this.redis.exists(killSwitchKey('withdrawals'))) > 0;
@@ -518,6 +557,12 @@ export class WorkerRuntime {
       }
     };
     if (this.starknetLoop || this.starknetWithdrawals || this.payrollIntentsQuoter) {
+      if (this.starknetSubmitter) {
+        void this.starknetSubmitter
+          .verifyBinding()
+          .then((binding) => this.log.info(binding, 'starknet relayer binding verified'))
+          .catch((err) => this.log.error({ err: (err as Error).message.slice(0, 140) }, 'starknet relayer binding verification failed'));
+      }
       this.starknetTimer = setInterval(() => void starknetTick(), this.cfg.STARKNET_INTERVAL_MS);
     }
   }

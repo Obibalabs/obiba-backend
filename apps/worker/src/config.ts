@@ -86,6 +86,10 @@ const Schema = z
     STARKNET_PRIVACY_POOL_CONTRACT: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
     STARKNET_COMPLIANCE_REGISTRY_CONTRACT: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
     STARKNET_FUNDER_ADDRESS: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
+    STARKNET_RELAYER_ADDRESS: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
+    STARKNET_RELAYER_KEY_FILE: z.string().min(1).optional(),
+    STARKNET_RELAYER_CREDENTIAL_NAME: z.string().regex(/^[a-zA-Z0-9._-]{1,64}$/).default('starknet_relayer_key'),
+    STARKNET_RELAYER_PRIVATE_KEY: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
     STARKNET_INTERVAL_MS: z.coerce.number().int().min(2_000).max(300_000).default(8_000),
     STELLAR_ROUTING_USDC_ASSET: z.string().min(4).max(200).optional(),
     ONECLICK_QUOTE_PUBLIC_KEY: z.string().min(10).optional(),
@@ -131,6 +135,9 @@ const Schema = z
     if (c.STELLAR_DEPOSIT_ROUTES !== 'off' && (!c.STELLAR_HORIZON_URL || !c.STELLAR_SETTLEMENT_CUSTODY_ADDRESS || !c.STELLAR_USDC_ISSUER)) fail('Stellar deposit routes need STELLAR_HORIZON_URL, STELLAR_SETTLEMENT_CUSTODY_ADDRESS and STELLAR_USDC_ISSUER');
     if (c.STELLAR_DEPOSIT_ROUTES === 'mainnet' && c.NEAR_NETWORK !== 'mainnet') fail('Stellar mainnet deposit routes need a mainnet deployment');
     if (c.STELLAR_DEPOSIT_ROUTES !== 'off' && c.NODE_ENV === 'production' && !c.STELLAR_HORIZON_URL!.startsWith('https://')) fail('STELLAR_HORIZON_URL must be https');
+    if (c.NODE_ENV === 'production' && c.STARKNET_RELAYER_PRIVATE_KEY && !c.STARKNET_RELAYER_KEY_FILE) fail('production Starknet relayer must load its key from a credential or key file');
+    if (c.STARKNET_RPC_URL && c.NODE_ENV === 'production' && !c.STARKNET_RPC_URL.startsWith('https://')) fail('STARKNET_RPC_URL must be https');
+    if (c.STARKNET_CHAIN_ID && c.STARKNET_CHAIN_ID.toLowerCase() === '0x534e5f4d41494e' && c.NEAR_NETWORK !== 'mainnet') fail('Starknet mainnet chain ID needs a mainnet deployment');
   })
   .transform((c) => ({ ...c, DEPOSIT_NETWORKS: c.DEPOSIT_NETWORKS ?? defaultNetworkSet(c.NEAR_NETWORK) }));
 

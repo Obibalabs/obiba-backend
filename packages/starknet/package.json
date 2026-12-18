@@ -31,6 +31,9 @@
         }
       ]
     },
+    "transformIgnorePatterns": [
+      "/node_modules/\\.pnpm/(?!(starknet@|@noble\\+|@scure\\+|micro-packed@|uint8array-extras@))"
+    ],
     "moduleFileExtensions": [
       "ts",
       "js",
@@ -39,7 +42,8 @@
     ]
   },
   "dependencies": {
-    "pg": "^8.23.1"
+    "pg": "^8.23.1",
+    "starknet": "11.10.5"
   },
   "devDependencies": {
     "@types/jest": "^30.0.0",

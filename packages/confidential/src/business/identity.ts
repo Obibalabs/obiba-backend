@@ -117,6 +117,8 @@ export interface PayrollPayoutState {
   failure: string | null;
   txHash: string | null;
   withdrawalState: string | null;
+  maxFeeUnits?: string | null;
+  actualFeeUnits?: string | null;
 }
 
 interface ProfileRow { uid: string; handle: string | null; display_name: string; active: boolean }
@@ -192,6 +194,7 @@ export class PgLiveDirectory implements LiveDirectory {
     return rows.map((r) => ({
       payoutId: r.payout_id, employeeId: r.employee_id, rail: r.rail, status: r.status, waitReason: r.wait_reason,
       failure: r.failure, txHash: r.tx_hash, withdrawalState: r.withdrawal_state,
+      maxFeeUnits: r.max_fee_units ?? null, actualFeeUnits: r.actual_fee_units ?? null,
     }));
   }
 
