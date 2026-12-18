@@ -1,0 +1,235 @@
+import { hexEquals, normalizeHex } from './assets';
+import { EVENT_KEYS, selectorFor } from './selectors';
+import type {
+  StarknetCallPayload,
+  StarknetChainClient,
+  StarknetEmittedEvent,
+  StarknetOperationType,
+  StarknetTxReceipt,
+} from './types';
+
+export interface RelayerSubmitter {
+  submit(input: {
+    actorAddress: string;
+    calls: StarknetCallPayload[];
+    opId: string;
+    outsideNonce: string | null;
+  }): Promise<{ txHash: string }>;
+}
+
+export class RpcStarknetClient implements StarknetChainClient {
+  private reqId = 1;
+
+  constructor(
+    private readonly rpcUrl: string,
+    private readonly submitter?: RelayerSubmitter,
+    private readonly timeoutMs = 15_000,
+  ) {}
+
+  private async rpc<T>(method: string, params: unknown): Promise<T> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      const res = await fetch(this.rpcUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: this.reqId++, method, params }),
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        throw new Error('RPC request failed');
+      }
+      const json = (await res.json()) as { result?: T; error?: { code?: number; message?: string } };
+      if (json.error) {
+        throw new Error(json.error.message || 'RPC error');
+      }
+      return json.result as T;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async getChainId(): Promise<string> {
+    return this.rpc<string>('starknet_chainId', []);
+  }
+
+  async getBlockNumber(): Promise<number> {
+    return this.rpc<number>('starknet_blockNumber', []);
+  }
+
+  async callContract(
+    contractAddress: string,
+    entrypoint: string,
+    calldata: string[],
+  ): Promise<string[]> {
+    return this.rpc<string[]>('starknet_call', [
+      {
+        contract_address: normalizeHex(contractAddress),
+        entry_point_selector: selectorFor(entrypoint),
+        calldata: calldata.map(normalizeHex),
+      },
+      'latest',
+    ]);
+  }
+
+  async getTransactionReceipt(txHash: string): Promise<StarknetTxReceipt | null> {
+    try {
+      const raw = await this.rpc<{
+        transaction_hash: string;
+        block_number?: number;
+        finality_status: StarknetTxReceipt['finalityStatus'];
+        execution_status: StarknetTxReceipt['executionStatus'];
+        revert_reason?: string;
+        events?: Array<{ from_address: string; keys: string[]; data: string[] }>;
+      }>('starknet_getTransactionReceipt', [normalizeHex(txHash)]);
+      return {
+        transactionHash: normalizeHex(raw.transaction_hash),
+        blockNumber: typeof raw.block_number === 'number' ? raw.block_number : null,
+        finalityStatus: raw.finality_status,
+        executionStatus: raw.execution_status,
+        revertReason: raw.revert_reason,
+        events: (raw.events ?? []).map((e) => ({
+          fromAddress: normalizeHex(e.from_address),
+          keys: e.keys.map(normalizeHex),
+          data: e.data.map(normalizeHex),
+        })),
+      };
+    } catch (e) {
+      const msg = String(e);
+      if (/transaction hash not found|not found/i.test(msg)) return null;
+      throw e;
+    }
+  }
+
+  async getEvents(filter: {
+    address: string;
+    fromBlock: number;
+    toBlock: number | 'latest';
+    keys?: string[][];
+  }): Promise<StarknetEmittedEvent[]> {
+    const out: StarknetEmittedEvent[] = [];
+    let continuationToken: string | undefined;
+    for (let page = 0; page < 20; page++) {
+      const res = await this.rpc<{
+        events: Array<{
+          transaction_hash: string;
+          block_number?: number;
+          from_address: string;
+          keys: string[];
+          data: string[];
+        }>;
+        continuation_token?: string;
+      }>('starknet_getEvents', [
+        {
+          address: normalizeHex(filter.address),
+          from_block: { block_number: filter.fromBlock },
+          to_block: filter.toBlock === 'latest' ? 'latest' : { block_number: filter.toBlock },
+          keys: filter.keys,
+          chunk_size: 200,
+          ...(continuationToken ? { continuation_token: continuationToken } : {}),
+        },
+      ]);
+      for (let i = 0; i < res.events.length; i++) {
+        const e = res.events[i]!;
+        if (typeof e.block_number !== 'number') continue;
+        out.push({
+          transactionHash: normalizeHex(e.transaction_hash),
+          blockNumber: e.block_number,
+          fromAddress: normalizeHex(e.from_address),
+          keys: e.keys.map(normalizeHex),
+          data: e.data.map(normalizeHex),
+          eventIndex: out.length,
+        });
+      }
+      if (!res.continuation_token) break;
+      continuationToken = res.continuation_token;
+    }
+    return out;
+  }
+
+  async submitRelayedCalls(input: {
+    actorAddress: string;
+    calls: StarknetCallPayload[];
+    opId: string;
+    outsideNonce: string | null;
+  }): Promise<{ txHash: string }> {
+    if (!this.submitter) {
+      throw new Error('Relayer signer not configured');
+    }
+    return this.submitter.submit(input);
+  }
+}
+
+export function expectedEventForOperation(
+  opType: StarknetOperationType,
+  contracts: {
+    gatewayAddress: string;
+    shieldedPoolAddress?: string;
+    businessAccountAddress?: string;
+  },
+): { contractAddress: string; eventKey: string } | null {
+  switch (opType) {
+    case 'DEPOSIT_SHIELD':
+      return { contractAddress: contracts.gatewayAddress, eventKey: EVENT_KEYS.PublicToConfidential };
+    case 'CONFIDENTIAL_TRANSFER':
+      return { contractAddress: contracts.gatewayAddress, eventKey: EVENT_KEYS.ConfidentialTransferRouted };
+    case 'CONFIDENTIAL_ROLLOVER':
+      return { contractAddress: contracts.gatewayAddress, eventKey: EVENT_KEYS.ConfidentialRolloverRouted };
+    case 'CONFIDENTIAL_WITHDRAW':
+    case 'CONFIDENTIAL_RAGEQUIT':
+      return { contractAddress: contracts.gatewayAddress, eventKey: EVENT_KEYS.ConfidentialToPublic };
+    case 'PUBLIC_TRANSFER':
+      return { contractAddress: contracts.gatewayAddress, eventKey: EVENT_KEYS.PublicTransferExternal };
+    case 'KEY_REGISTER':
+      return { contractAddress: contracts.gatewayAddress, eventKey: EVENT_KEYS.KeyRegistered };
+    case 'KEY_ROTATE':
+      return { contractAddress: contracts.gatewayAddress, eventKey: EVENT_KEYS.KeyRotated };
+    case 'SHIELDED_POOL_FUND':
+      return contracts.shieldedPoolAddress
+        ? { contractAddress: contracts.shieldedPoolAddress, eventKey: EVENT_KEYS.Funded }
+        : null;
+    case 'SHIELDED_POOL_CLAIM':
+      return contracts.shieldedPoolAddress
+        ? { contractAddress: contracts.shieldedPoolAddress, eventKey: EVENT_KEYS.Claimed }
+        : null;
+    case 'SHIELDED_POOL_REFUND':
+      return contracts.shieldedPoolAddress
+        ? { contractAddress: contracts.shieldedPoolAddress, eventKey: EVENT_KEYS.Refunded }
+        : null;
+    case 'SHIELDED_POOL_RECLAIM':
+      return contracts.shieldedPoolAddress
+        ? { contractAddress: contracts.shieldedPoolAddress, eventKey: EVENT_KEYS.Reclaimed }
+        : null;
+    case 'BUSINESS_PROPOSAL_EXECUTE':
+      return contracts.businessAccountAddress
+        ? { contractAddress: contracts.businessAccountAddress, eventKey: EVENT_KEYS.ProposalExecuted }
+        : null;
+  }
+}
+
+export function verifyReceiptConfirmed(
+  receipt: StarknetTxReceipt,
+  expected: { contractAddress: string; eventKey: string } | null,
+): { confirmed: boolean; reverted: boolean; reason?: string } {
+  if (receipt.finalityStatus === 'REJECTED' || receipt.executionStatus === 'REVERTED') {
+    return { confirmed: false, reverted: true, reason: receipt.revertReason || 'REVERTED' };
+  }
+  const final =
+    receipt.finalityStatus === 'ACCEPTED_ON_L2' || receipt.finalityStatus === 'ACCEPTED_ON_L1';
+  if (!final || receipt.executionStatus !== 'SUCCEEDED') {
+    return { confirmed: false, reverted: false };
+  }
+  if (!expected) {
+    return { confirmed: true, reverted: false };
+  }
+  const matched = receipt.events.some(
+    (ev) =>
+      hexEquals(ev.fromAddress, expected.contractAddress) &&
+      ev.keys.length > 0 &&
+      hexEquals(ev.keys[0]!, expected.eventKey),
+  );
+  if (!matched) {
+    return { confirmed: false, reverted: false, reason: 'EXPECTED_EVENT_MISSING' };
+  }
+  return { confirmed: true, reverted: false };
+}

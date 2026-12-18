@@ -59,6 +59,7 @@
     "@obiba/domain": "workspace:*",
     "@obiba/intents": "workspace:*",
     "@obiba/near": "workspace:*",
+    "@obiba/starknet-service": "workspace:*",
     "@simplewebauthn/server": "13.3.3",
     "firebase-admin": "^14.5.0",
     "google-auth-library": "^10.5.0",

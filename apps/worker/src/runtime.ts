@@ -27,6 +27,7 @@ import { PayPruner } from './prune';
 import { Keypair, rpc as stellarRpc } from '@stellar/stellar-sdk';
 import { RpcWithdrawalChain, StellarWithdrawals } from './stellar-withdrawals';
 import { DepositRouteRunner } from './deposit-routes';
+import { StarknetWorkerLoop } from './starknet-loop';
 
 export const REDACT = ['*.signed_delegate', '*.signedDelegate', '*.seed', '*.secret', '*.authorization'];
 
@@ -85,6 +86,8 @@ export class WorkerRuntime {
   private readonly stellarWithdrawals: StellarWithdrawals | null;
   private depositRouteTimer: NodeJS.Timeout | null = null;
   private readonly depositRoutes: DepositRouteRunner | null;
+  private starknetTimer: NodeJS.Timeout | null = null;
+  private readonly starknetLoop: StarknetWorkerLoop | null;
   private readonly pruner: PayPruner;
 
   constructor(private readonly cfg: WorkerConfig) {
@@ -285,6 +288,30 @@ export class WorkerRuntime {
       cfg.ACCOUNT_WATCH === 'on' && indexUrl
         ? new AccountWatcher(this.pool, new FastNearTxIndex(indexUrl), this.queues[INGEST_QUEUE]!, this.redis, budget, { batch: cfg.WATCH_BATCH, maxCallsPerMinute: cfg.WATCH_MAX_CALLS_PER_MINUTE }, this.log)
         : null;
+    this.starknetLoop =
+      cfg.STARKNET_RPC_URL &&
+      cfg.STARKNET_GATEWAY_CONTRACT &&
+      cfg.STARKNET_LEDGER_CONTRACT &&
+      cfg.STARKNET_VAULT_CONTRACT &&
+      cfg.STARKNET_COMPLIANCE_REGISTRY_CONTRACT
+        ? new StarknetWorkerLoop(
+            this.pool,
+            {
+              rpcUrl: cfg.STARKNET_RPC_URL,
+              chainId: cfg.STARKNET_CHAIN_ID,
+              assetAddress: cfg.STARKNET_USDC_CONTRACT,
+              assetDecimals: cfg.STARKNET_ASSET_DECIMALS,
+              tongoRate: cfg.STARKNET_TONGO_RATE,
+              gatewayAddress: cfg.STARKNET_GATEWAY_CONTRACT,
+              ledgerAddress: cfg.STARKNET_LEDGER_CONTRACT,
+              vaultAddress: cfg.STARKNET_VAULT_CONTRACT,
+              shieldedPoolAddress: cfg.STARKNET_PRIVACY_POOL_CONTRACT,
+              complianceRegistryAddress: cfg.STARKNET_COMPLIANCE_REGISTRY_CONTRACT,
+              workerId: `worker-${process.pid}`,
+            },
+            this.log,
+          )
+        : null;
   }
 
   private async deliverEmail(job: Job<NotifyEmailJob>): Promise<string> {
@@ -433,6 +460,20 @@ export class WorkerRuntime {
       }
     };
     if (this.depositRoutes) this.depositRouteTimer = setInterval(() => void depositRoutes(), this.cfg.STELLAR_DEPOSIT_ROUTES_INTERVAL_MS);
+    const starknetTick = async () => {
+      try {
+        const leader = await this.redis.set('lock:starknet-loop', process.pid.toString(), 'PX', this.cfg.STARKNET_INTERVAL_MS * 6, 'NX');
+        if (leader !== 'OK') return;
+        try {
+          await this.starknetLoop!.run();
+        } finally {
+          await this.redis.del('lock:starknet-loop');
+        }
+      } catch (err) {
+        this.log.error({ err: (err as Error).message.slice(0, 120) }, 'starknet loop failed');
+      }
+    };
+    if (this.starknetLoop) this.starknetTimer = setInterval(() => void starknetTick(), this.cfg.STARKNET_INTERVAL_MS);
   }
 
   async stop(): Promise<void> {
@@ -445,6 +486,7 @@ export class WorkerRuntime {
     if (this.pruneTimer) clearInterval(this.pruneTimer);
     if (this.stellarWithdrawTimer) clearInterval(this.stellarWithdrawTimer);
     if (this.depositRouteTimer) clearInterval(this.depositRouteTimer);
+    if (this.starknetTimer) clearInterval(this.starknetTimer);
     await Promise.allSettled([this.worker?.close(), this.mailWorker?.close()]);
     this.mailConnection?.disconnect();
     await Promise.allSettled(Object.values(this.queues).map((q) => q.close()));

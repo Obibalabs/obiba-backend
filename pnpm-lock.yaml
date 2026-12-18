@@ -133,6 +133,9 @@ importers:
       '@obiba/near':
         specifier: workspace:*
         version: link:../../packages/near
+      '@obiba/starknet-service':
+        specifier: workspace:*
+        version: link:../../packages/starknet
       '@simplewebauthn/server':
         specifier: 13.3.3
         version: 13.3.3
@@ -461,6 +464,9 @@ importers:
       '@obiba/near':
         specifier: workspace:*
         version: link:../../packages/near
+      '@obiba/starknet-service':
+        specifier: workspace:*
+        version: link:../../packages/starknet
       '@scure/base':
         specifier: ^1.2.6
         version: 1.2.6
@@ -719,6 +725,31 @@ importers:
       '@types/node':
         specifier: ^22.20.5
         version: 22.20.5
+      jest:
+        specifier: ^30.5.2
+        version: 30.5.2(@types/node@22.20.5)
+      ts-jest:
+        specifier: ^29.4.14
+        version: 29.4.14(@babel/core@7.29.7)(@jest/transform@30.5.2)(@jest/types@30.5.1)(babel-jest@30.5.2(@babel/core@7.29.7))(jest-util@30.5.1)(jest@30.5.2(@types/node@22.20.5))(typescript@5.9.3)
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+
+  packages/starknet:
+    dependencies:
+      pg:
+        specifier: ^8.23.1
+        version: 8.23.1
+    devDependencies:
+      '@types/jest':
+        specifier: ^30.0.0
+        version: 30.0.0
+      '@types/node':
+        specifier: ^22.20.5
+        version: 22.20.5
+      '@types/pg':
+        specifier: ^8.23.1
+        version: 8.23.1
       jest:
         specifier: ^30.5.2
         version: 30.5.2(@types/node@22.20.5)

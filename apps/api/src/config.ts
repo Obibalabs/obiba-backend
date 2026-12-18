@@ -91,8 +91,18 @@ const Schema = z
     STELLAR_SETTLEMENT_CUSTODY_ADDRESS: z.string().regex(/^G[A-Z2-7]{55}$/).optional(),
     PRIVATE_MOVES_ENABLED: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
     STARKNET_RPC_URL: z.string().url().optional(),
+    STARKNET_CHAIN_ID: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
     STARKNET_USDC_CONTRACT: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
+    STARKNET_ASSET_DECIMALS: z.coerce.number().int().min(6).max(18).optional(),
+    STARKNET_TONGO_RATE: z.string().regex(/^[1-9]\d{0,30}$/).transform(BigInt).optional(),
+    STARKNET_GATEWAY_CONTRACT: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
+    STARKNET_LEDGER_CONTRACT: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
+    STARKNET_VAULT_CONTRACT: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
     STARKNET_PRIVACY_POOL_CONTRACT: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
+    STARKNET_COMPLIANCE_REGISTRY_CONTRACT: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
+    STARKNET_PERSONAL_CLASS_HASH: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
+    STARKNET_BUSINESS_CLASS_HASH: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
+    STARKNET_REQUIRE_LOCKED_LEDGER: bool.optional(),
     STARKNET_ROUTING_USDC_ASSET: z.string().min(4).max(200).optional(),
   })
   .superRefine((c, ctx) => {
