@@ -43,7 +43,7 @@ describePg('Starknet account provisioning on PostgreSQL', () => {
     await admin.end();
   });
 
-  it('backfills waiting profiles, sponsors one deployment under concurrency, and links a deployment whose response was lost', async () => {
+  it.each([false, true])('links a new sponsored account after a lost response (automatic admission: %s)', async (automaticAdmission) => {
     const uid = 'test-' + randomUUID();
     const waitingUid = 'test-' + randomUUID();
     const disabledUid = 'test-' + randomUUID();
@@ -70,6 +70,9 @@ describePg('Starknet account provisioning on PostgreSQL', () => {
     );
 
     let deployed: string | null = null;
+    let admitted = false;
+    const admissionContract = '0x2010';
+    const admission = { address: admissionContract, sponsor: '0x2011' };
     let currentTime = new Date();
     const chain = new RpcStarknetClient(config.rpcUrl);
     jest.spyOn(chain, 'getChainId').mockResolvedValue(config.chainId);
@@ -84,12 +87,13 @@ describePg('Starknet account provisioning on PostgreSQL', () => {
         case 'get_passkey_rp_id_hash': return splitU256(rpIdHash);
         case 'get_recovery_state': return ['0x0', '0x0', '0x0', '0x0', '0x0'];
         case 'get_policy': return [config.gatewayAddress, config.ledgerAddress];
-        case 'get_account_status': return ['0x0', '0x0', '0x0', '0x0', '0x0', '0x0'];
+        case 'get_admission_config': return [config.gatewayAddress, admission.sponsor, classHash];
+        case 'get_account_status': return admitted ? ['0x1', '0x1', '0x1', '0x0', '0x0', '0x0'] : ['0x0', '0x0', '0x0', '0x0', '0x0', '0x0'];
         default: throw new Error('Unexpected account RPC');
       }
     });
     const submitted = jest.spyOn(chain, 'submitRelayedCalls').mockImplementation(async (request) => {
-      expect(request.calls).toHaveLength(1);
+      expect(request.calls).toHaveLength(automaticAdmission ? 2 : 1);
       const call = request.calls[0]!;
       expect(call.contractAddress).toBe(constants.UDC.ADDRESS);
       expect(call.entrypoint).toBe(constants.UDC.ENTRYPOINT);
@@ -97,11 +101,17 @@ describePg('Starknet account provisioning on PostgreSQL', () => {
       expect([deployedClass, uniqueness, Number(size)]).toEqual([classHash, '0x0', 12]);
       expect(constructor.slice(0, 6)).toEqual(['0x0', '0x0', '0x0', config.gatewayAddress, config.ledgerAddress, '0x0']);
       deployed = normalizeHex(hash.calculateContractAddressFromHash(salt!, classHash, constructor, '0x0'));
+      if (automaticAdmission) {
+        expect(request.calls[1]).toEqual({ contractAddress: admissionContract, entrypoint: 'admit_provisioned_account', calldata: [deployed] });
+        expect(request.outsideNonce).toBeNull();
+        admitted = true;
+      }
       throw new Error('RPC response lost');
     });
     const store = new PgStarknetStore(worker);
     const accounts = new StarknetAccountService(store, chain, config);
-    const provisioner = new StarknetAccountProvisioning(worker, store, accounts, chain, config, classHash, appOrigin, () => currentTime);
+    const provisioner = new StarknetAccountProvisioning(worker, store, accounts, chain, config, classHash, appOrigin,
+      () => currentTime, automaticAdmission ? admission : undefined);
     await Promise.all([provisioner.run(), provisioner.run()]);
     expect(submitted).toHaveBeenCalledTimes(1);
     expect(await store.listAccountsByOwner(uid)).toHaveLength(0);
@@ -118,22 +128,44 @@ describePg('Starknet account provisioning on PostgreSQL', () => {
     await expect(provisioner.run()).resolves.toEqual({ linked: 0, failed: 0 });
     expect(submitted).toHaveBeenCalledTimes(1);
     expect(await store.listAccountsByOwner(uid)).toMatchObject([
-      { ownerUid: uid, smartAccountAddress: deployed, starkPublicKey: '0x0', passkeyEnabled: true, status: 'PROVISIONING' },
+      { ownerUid: uid, smartAccountAddress: deployed, starkPublicKey: '0x0', passkeyEnabled: true,
+        gatewayAdmitted: automaticAdmission, canReceive: automaticAdmission, status: automaticAdmission ? 'ACTIVE' : 'PROVISIONING' },
     ]);
     const jobs = await admin.query(
-      'select owner_uid, account_id from starknet.account_provisioning where owner_uid = any($1)',
+      'select owner_uid, account_id, admission_completed_at from starknet.account_provisioning where owner_uid = any($1)',
       [[uid, waitingUid, disabledUid]],
     );
     expect(jobs.rows).toHaveLength(2);
     expect(jobs.rows).toEqual(expect.arrayContaining([
-      { owner_uid: uid, account_id: expect.any(String) },
-      { owner_uid: waitingUid, account_id: null },
+      { owner_uid: uid, account_id: expect.any(String), admission_completed_at: automaticAdmission ? expect.any(Date) : null },
+      { owner_uid: waitingUid, account_id: null, admission_completed_at: null },
     ]));
+    const accountId = (await store.listAccountsByOwner(uid))[0]!.id;
+    if (!automaticAdmission) {
+      submitted.mockImplementationOnce(async (request) => {
+        expect(request.outsideNonce).toBeNull();
+        expect(request.calls).toEqual([{ contractAddress: admissionContract, entrypoint: 'admit_provisioned_account', calldata: [deployed] }]);
+        return { txHash: '0x5001' };
+      });
+      jest.spyOn(chain, 'getTransactionReceipt').mockResolvedValue(null);
+      const backfill = new StarknetAccountProvisioning(worker, store, accounts, chain, config, classHash, appOrigin,
+        () => currentTime, admission);
+      await Promise.all([backfill.run(), backfill.run()]);
+      currentTime = new Date(currentTime.getTime() + 8_000);
+      await backfill.run();
+      expect(submitted).toHaveBeenCalledTimes(2);
+      admitted = true;
+      currentTime = new Date(currentTime.getTime() + 8_000);
+      await backfill.run();
+      expect((await admin.query('select admission_completed_at from starknet.account_provisioning where account_id = $1', [accountId])).rows)
+        .toEqual([{ admission_completed_at: currentTime }]);
+      expect(await store.listAccountsByOwner(uid)).toMatchObject([{ id: accountId, status: 'ACTIVE', gatewayAdmitted: true, canReceive: true }]);
+      expect(submitted).toHaveBeenCalledTimes(2);
+    }
     const queueAccess = await admin.query<{ allowed: boolean }>(
       "select has_table_privilege('obiba_app', 'starknet.account_provisioning', 'SELECT, INSERT, UPDATE') as allowed",
     );
     expect(queueAccess.rows[0]?.allowed).toBe(false);
-    const accountId = (await store.listAccountsByOwner(uid))[0]!.id;
     const session = await app.connect();
     try {
       await session.query('begin');

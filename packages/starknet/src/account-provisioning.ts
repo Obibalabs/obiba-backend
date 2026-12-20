@@ -6,11 +6,12 @@ import type { StarknetAccountService } from './accounts';
 import { hexEquals, normalizeHex, splitU256, STARKNET_SEPOLIA_CHAIN_ID } from './assets';
 import type { RpcStarknetClient } from './rpc';
 import type { PgStarknetStore } from './store';
-import type { StarknetDeploymentConfig } from './types';
+import type { StarknetAccountRecord, StarknetCallPayload, StarknetDeploymentConfig } from './types';
 
 const WAITING_FOR_PASSKEY_MS = 15 * 60_000;
 const DEPLOYMENT_RETRY_MS = 5 * 60_000;
 const RPC_RETRY_MS = 60_000;
+const CONFIRMATION_POLL_MS = 8_000;
 
 interface Job {
   owner_uid: string;
@@ -19,11 +20,19 @@ interface Job {
   deployment_address: string | null;
   deployment_tx_hash: string | null;
   deployment_retry_at: Date | null;
+  account_id: string | null;
+  admission_tx_hash: string | null;
+  admission_retry_at: Date | null;
 }
 
 interface Credential {
   id: string;
   public_key: string;
+}
+
+interface Admission {
+  address: string;
+  sponsor: string;
 }
 
 function readPasskey(credential: Credential, rpIdHash: string) {
@@ -66,10 +75,14 @@ export class StarknetAccountProvisioning {
     classHash: string,
     appOrigin: string,
     private readonly now: () => Date = () => new Date(),
+    private readonly admission?: Admission,
   ) {
     if (!hexEquals(config.chainId, this.chainId)) throw new Error('Starknet provisioning requires Sepolia');
     this.classHash = normalizeHex(classHash);
     if (this.classHash === '0x0') throw new Error('Starknet provisioning requires an account class');
+    if (this.admission && (hexEquals(this.admission.address, '0x0') || hexEquals(this.admission.sponsor, '0x0'))) {
+      throw new Error('Starknet admission requires a contract and a sponsor');
+    }
     this.asset = normalizeHex(config.asset.address);
     this.rpIdHash = '0x' + createHash('sha256').update(new URL(appOrigin).hostname).digest('hex');
   }
@@ -100,15 +113,16 @@ export class StarknetAccountProvisioning {
       const jobs = await db.query<Job>(
         `select p.* from starknet.account_provisioning p
          join identity.users u on u.uid = p.owner_uid and u.status = 'active'
-         where p.chain_id = $1 and p.asset_contract = $2 and p.account_id is null and p.next_attempt_at <= $3
+         where p.chain_id = $1 and p.asset_contract = $2 and p.next_attempt_at <= $3
+           and (p.account_id is null or ($4 and p.deployment_address is not null and p.admission_completed_at is null))
            and (exists (select 1 from identity.passkeys k
                   join identity.devices d on d.public_key = k.device_public_key and d.uid = k.uid and d.status = 'active'
                   where k.uid = p.owner_uid and k.status = 'active'
                   and (k.usable_at is null or k.usable_at <= $3) and (p.passkey_id is null or k.id = p.passkey_id))
-                or exists (select 1 from starknet.accounts a where a.owner_uid = p.owner_uid
-                  and a.account_class = 'PERSONAL' and a.asset_contract = p.asset_contract))
+                or (p.account_id is null and exists (select 1 from starknet.accounts a where a.owner_uid = p.owner_uid
+                  and a.account_class = 'PERSONAL' and a.asset_contract = p.asset_contract)))
          order by p.next_attempt_at, p.owner_uid limit 5`,
-        [this.chainId, this.asset, this.now()],
+        [this.chainId, this.asset, this.now(), Boolean(this.admission)],
       );
       let linked = 0;
       let failed = 0;
@@ -135,7 +149,10 @@ export class StarknetAccountProvisioning {
   private async process(db: PoolClient, job: Job): Promise<boolean> {
     const args = [job.owner_uid, this.chainId, this.asset];
     const existing = await this.store.listAccountsByOwner(job.owner_uid, 'PERSONAL', db);
-    let account = existing.find((record) => hexEquals(record.assetContract, this.asset));
+    let account = existing.find((record) => hexEquals(record.assetContract, this.asset) &&
+      (!job.account_id || job.account_id === record.id));
+    let provisionedAddress = job.deployment_address;
+    if (job.account_id && !account) throw new Error('Starknet provisioned account missing');
     if (!account) {
       const credentials = await db.query<Credential>(
         `select k.id, k.public_key from identity.passkeys k
@@ -167,6 +184,7 @@ export class StarknetAccountProvisioning {
           [...args, passkey.id, address],
         );
       }
+      provisionedAddress = address;
       const deployedClass = await this.chain.getClassHashAt(address);
       if (!deployedClass) {
         if (job.deployment_tx_hash) {
@@ -180,6 +198,12 @@ export class StarknetAccountProvisioning {
           await this.delay(db, job, RPC_RETRY_MS);
           return false;
         }
+        const calls: StarknetCallPayload[] = [{
+          contractAddress: constants.UDC.ADDRESS,
+          entrypoint: constants.UDC.ENTRYPOINT,
+          calldata: [this.classHash, salt, '0x0', '0x' + calldata.length.toString(16), ...calldata],
+        }];
+        if (this.admission) calls.push(await this.admissionCall(this.admission, address));
         await db.query(
           `update starknet.account_provisioning set deployment_retry_at = $4, next_attempt_at = $5
            where owner_uid = $1 and chain_id = $2 and asset_contract = $3`,
@@ -187,18 +211,14 @@ export class StarknetAccountProvisioning {
         );
         const { txHash } = await this.chain.submitRelayedCalls({
           actorAddress: address,
-          calls: [{
-            contractAddress: constants.UDC.ADDRESS,
-            entrypoint: constants.UDC.ENTRYPOINT,
-            calldata: [this.classHash, salt, '0x0', '0x' + calldata.length.toString(16), ...calldata],
-          }],
+          calls,
           opId: salt,
           outsideNonce: null,
         });
         await db.query(
           `update starknet.account_provisioning set deployment_tx_hash = $4, next_attempt_at = $5
            where owner_uid = $1 and chain_id = $2 and asset_contract = $3`,
-          [...args, normalizeHex(txHash), new Date(this.now().getTime() + 8_000)],
+          [...args, normalizeHex(txHash), new Date(this.now().getTime() + CONFIRMATION_POLL_MS)],
         );
         return false;
       }
@@ -211,12 +231,75 @@ export class StarknetAccountProvisioning {
         passkey: { x, y, rpIdHash },
       }, true);
     }
+    if (!job.account_id) {
+      await db.query(
+        `update starknet.account_provisioning set account_id = $4
+         where owner_uid = $1 and chain_id = $2 and asset_contract = $3`,
+        [...args, account.id],
+      );
+    }
+    if (this.admission && provisionedAddress && hexEquals(provisionedAddress, account.smartAccountAddress)) {
+      await this.admit(db, job, account, this.admission);
+    }
+    return !job.account_id;
+  }
+
+  private async admit(db: PoolClient, job: Job, account: StarknetAccountRecord, admission: Admission) {
+    const args = [job.owner_uid, this.chainId, this.asset];
+    const address = account.smartAccountAddress;
+    const [accountClass, , canReceive, blocked] = await this.chain.callContract(this.config.gatewayAddress, 'get_account_status', [address]);
+    if (hexEquals(accountClass ?? '0x0', '0x1') && hexEquals(canReceive ?? '0x0', '0x1') && hexEquals(blocked ?? '0x1', '0x0')) {
+      if (!account.gatewayAdmitted || !account.canReceive || account.frozen) await this.accounts.syncAccountFromChain(account.id);
+      await db.query(
+        `update starknet.account_provisioning set admission_completed_at = $4
+         where owner_uid = $1 and chain_id = $2 and asset_contract = $3`,
+        [...args, this.now()],
+      );
+      return;
+    }
+    if (!accountClass || !blocked || !hexEquals(accountClass, '0x0') || !hexEquals(blocked, '0x0') ||
+        account.frozen || account.status === 'ARCHIVED' || account.status === 'RECOVERY_PENDING') {
+      await this.delay(db, job, WAITING_FOR_PASSKEY_MS);
+      return;
+    }
+    if (job.admission_tx_hash) {
+      const receipt = await this.chain.getTransactionReceipt(job.admission_tx_hash);
+      if (receipt && receipt.executionStatus !== 'REVERTED' && receipt.finalityStatus !== 'REJECTED') {
+        await this.delay(db, job, CONFIRMATION_POLL_MS);
+        return;
+      }
+    }
+    if (job.admission_retry_at && job.admission_retry_at > this.now()) {
+      await this.delay(db, job, CONFIRMATION_POLL_MS);
+      return;
+    }
+    const call = await this.admissionCall(admission, address);
+    const now = this.now().getTime();
     await db.query(
-      `update starknet.account_provisioning set account_id = $4
+      `update starknet.account_provisioning set admission_retry_at = $4, next_attempt_at = $5
        where owner_uid = $1 and chain_id = $2 and asset_contract = $3`,
-      [...args, account.id],
+      [...args, new Date(now + DEPLOYMENT_RETRY_MS), new Date(now + CONFIRMATION_POLL_MS)],
     );
-    return true;
+    const { txHash } = await this.chain.submitRelayedCalls({
+      actorAddress: address,
+      calls: [call],
+      opId: '0x' + job.salt.replaceAll('-', ''),
+      outsideNonce: null,
+    });
+    await db.query(
+      `update starknet.account_provisioning set admission_tx_hash = $4
+       where owner_uid = $1 and chain_id = $2 and asset_contract = $3`,
+      [...args, normalizeHex(txHash)],
+    );
+  }
+
+  private async admissionCall(admission: Admission, address: string) {
+    const [gateway, sponsor, classHash] = await this.chain.callContract(admission.address, 'get_admission_config', []);
+    if (!gateway || !sponsor || !classHash || !hexEquals(gateway, this.config.gatewayAddress) ||
+        !hexEquals(sponsor, admission.sponsor) || !hexEquals(classHash, this.classHash)) {
+      throw new Error('Starknet admission contract binding mismatch');
+    }
+    return { contractAddress: admission.address, entrypoint: 'admit_provisioned_account', calldata: [address] };
   }
 
   private async delay(db: PoolClient, job: Job, ms: number) {

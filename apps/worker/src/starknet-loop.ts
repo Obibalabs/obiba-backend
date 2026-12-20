@@ -28,7 +28,7 @@ export interface StarknetLoopConfig {
   requireLockedLedger?: boolean;
   workerId: string;
   depositScanFromBlock?: number;
-  provisioning?: { classHash: string; appOrigin: string };
+  provisioning?: { classHash: string; appOrigin: string; admission?: { address: string; sponsor: string } };
 }
 
 export class StarknetWorkerLoop {
@@ -46,6 +46,7 @@ export class StarknetWorkerLoop {
     cfg: StarknetLoopConfig,
     private readonly log: Logger,
     submitter?: RelayerSubmitter,
+    provisioningSubmitter?: RelayerSubmitter,
   ) {
     const rate = cfg.tongoRate ?? CIRCLE_SEPOLIA_USDC.tongoRate;
     const deployment: StarknetDeploymentConfig = {
@@ -70,9 +71,11 @@ export class StarknetWorkerLoop {
     this.store = new PgStarknetStore(pool);
     this.chain = new RpcStarknetClient(deployment.rpcUrl, submitter);
     this.accounts = new StarknetAccountService(this.store, this.chain, deployment);
-    this.provisioning = cfg.provisioning && submitter
-      ? new StarknetAccountProvisioning(pool, this.store, this.accounts, this.chain, deployment,
-          cfg.provisioning.classHash, cfg.provisioning.appOrigin)
+    const provisioningSigner = cfg.provisioning?.admission ? provisioningSubmitter : submitter;
+    this.provisioning = cfg.provisioning && provisioningSigner
+      ? new StarknetAccountProvisioning(pool, this.store, this.accounts,
+          new RpcStarknetClient(deployment.rpcUrl, provisioningSigner), deployment,
+          cfg.provisioning.classHash, cfg.provisioning.appOrigin, undefined, cfg.provisioning.admission)
       : null;
     this.relayer = new StarknetRelayerService(this.store, this.chain, deployment, cfg.workerId);
     this.deposits = new StarknetDepositTracking(pool, this.store, this.chain, deployment, cfg.depositScanFromBlock);

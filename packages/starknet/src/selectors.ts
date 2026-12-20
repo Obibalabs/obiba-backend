@@ -16,6 +16,7 @@ export const SELECTORS: Record<string, string> = {
   is_paused: '0x238d7ea31550fece8f0a8a601e3ae1a7c59cb3b6cc976ceb721e31ebd9c36f9',
   has_role: '0x30559321b47d576b645ed7bd24089943dd5fd3a359ecdd6fa8f05c1bab67d6b',
   get_account_status: '0x395c94ddd2938d875ece4f34c5353dfc3f3f0e16b1ce2d210d338b6c054d8d0',
+  get_admission_config: '0x1776e05582d98a43b2a359d0fb5a04f2d01717cbc3cdeafebd57b8fe2272006',
   get_account_key: '0x384f724020bdc19d5fbf57f2bebe90f133ba2018938fce4e6076749d9ed9cc4',
   account_owner: '0x2100cda93ee4a56dab74be6e150f4669fbbf7cfdd1397bb0e8d9b2e303d3712',
   account_owner_raw: '0x1e8bbc724243ee79783dc4d6d4fc57c100e28e4c779976c48ae14b732e7ecb7',

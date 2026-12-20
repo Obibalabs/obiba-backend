@@ -331,6 +331,24 @@ export class WorkerRuntime {
         'starknet relayer signer configured',
       );
     }
+    const admission = cfg.STARKNET_ADMISSION_CONTRACT && cfg.STARKNET_ADMISSION_SPONSOR_ADDRESS
+      ? { address: cfg.STARKNET_ADMISSION_CONTRACT, sponsor: cfg.STARKNET_ADMISSION_SPONSOR_ADDRESS }
+      : undefined;
+    const admissionKey = admission && loadStarknetRelayerKey({
+      keyFile: cfg.STARKNET_ADMISSION_SPONSOR_KEY_FILE,
+      nodeEnv: cfg.NODE_ENV,
+    });
+    if (admission && starknetRelayerAddress && BigInt(admission.sponsor) === BigInt(starknetRelayerAddress)) {
+      throw new Error('Starknet admission sponsor must be separate from the relayer');
+    }
+    const provisioningSigner = admission && admissionKey && cfg.STARKNET_RPC_URL
+      ? new AccountRelayerSubmitter({
+          rpcUrl: cfg.STARKNET_RPC_URL,
+          chainId: starknetChainId,
+          relayerAddress: admission.sponsor,
+          privateKey: admissionKey.privateKey,
+        })
+      : undefined;
     this.starknetLoop =
       cfg.STARKNET_RPC_URL &&
       cfg.STARKNET_GATEWAY_CONTRACT &&
@@ -353,11 +371,12 @@ export class WorkerRuntime {
               workerId: `worker-${process.pid}`,
               depositScanFromBlock: cfg.STARKNET_DEPOSIT_SCAN_FROM_BLOCK,
               provisioning: cfg.STARKNET_PROVISIONING_CLASS_HASH
-                ? { classHash: cfg.STARKNET_PROVISIONING_CLASS_HASH, appOrigin: cfg.APP_ORIGIN }
+                ? { classHash: cfg.STARKNET_PROVISIONING_CLASS_HASH, appOrigin: cfg.APP_ORIGIN, admission }
                 : undefined,
             },
             this.log,
             this.starknetSubmitter ?? undefined,
+            provisioningSigner,
           )
         : null;
     if (cfg.STARKNET_PROVISIONING_CLASS_HASH && !this.starknetLoop?.provisioning) {

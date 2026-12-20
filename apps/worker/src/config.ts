@@ -92,6 +92,9 @@ const Schema = z
     STARKNET_RELAYER_PRIVATE_KEY: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
     STARKNET_DEPOSIT_SCAN_FROM_BLOCK: z.coerce.number().int().nonnegative().optional(),
     STARKNET_PROVISIONING_CLASS_HASH: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
+    STARKNET_ADMISSION_CONTRACT: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
+    STARKNET_ADMISSION_SPONSOR_ADDRESS: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
+    STARKNET_ADMISSION_SPONSOR_KEY_FILE: z.string().min(1).optional(),
     STARKNET_INTERVAL_MS: z.coerce.number().int().min(2_000).max(300_000).default(8_000),
     STELLAR_ROUTING_USDC_ASSET: z.string().min(4).max(200).optional(),
     ONECLICK_QUOTE_PUBLIC_KEY: z.string().min(10).optional(),
@@ -144,6 +147,10 @@ const Schema = z
       c.NEAR_NETWORK !== 'testnet' || (c.STARKNET_CHAIN_ID && c.STARKNET_CHAIN_ID.toLowerCase() !== '0x534e5f5345504f4c4941') ||
       !c.APP_ORIGIN.startsWith('https://') || new URL(c.APP_ORIGIN).hostname.endsWith('.example')
     )) fail('Starknet provisioning requires testnet and the passkey origin');
+    if (c.STARKNET_ADMISSION_CONTRACT && (!c.STARKNET_PROVISIONING_CLASS_HASH ||
+      !c.STARKNET_ADMISSION_SPONSOR_ADDRESS || !c.STARKNET_ADMISSION_SPONSOR_KEY_FILE)) {
+      fail('Starknet admission requires account provisioning and a dedicated sponsor');
+    }
   })
   .transform((c) => ({ ...c, DEPOSIT_NETWORKS: c.DEPOSIT_NETWORKS ?? defaultNetworkSet(c.NEAR_NETWORK) }));
 
