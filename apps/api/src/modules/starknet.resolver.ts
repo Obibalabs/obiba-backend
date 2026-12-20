@@ -456,7 +456,7 @@ export class StarknetResolver {
     const length = '0x' + signature.length.toString(16);
     const valid = await s.chain.callContract(
       account.smartAccountAddress, 'is_valid_signature', [signed.digest, length, ...signature],
-    ).catch(() => []);
+    ).catch(() => { throw appError('SERVICE_PAUSED'); });
     if (!valid[0] || BigInt(valid[0]) !== BigInt('0x56414c4944')) throw appError('BAD_INPUT', 'signature');
     const [x, y] = signed.calldata.slice(-5);
     return withUserTx(this.pool, uid, async (client) => {
