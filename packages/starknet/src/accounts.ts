@@ -69,7 +69,7 @@ export class StarknetAccountService {
     passkey?: { x: string; y: string; rpIdHash?: string | null };
     guardianAddress?: string | null;
     recoveryDelaySec?: number;
-  }): Promise<StarknetAccountRecord> {
+  }, sponsoredPasskey = false): Promise<StarknetAccountRecord> {
     if (!input.ownerUid || input.ownerUid.trim().length < 2) {
       throw new Error('Invalid owner');
     }
@@ -93,6 +93,18 @@ export class StarknetAccountService {
       if (!hexEquals(personal.publicKey, input.starkPublicKey)) {
         throw new Error('Public key mismatch');
       }
+      if (hexEquals(personal.publicKey, '0x0') !== sponsoredPasskey) {
+        throw new Error('Account registration mode mismatch');
+      }
+      if (sponsoredPasskey) {
+        const rp = await this.chain.callContract(addr, 'get_passkey_rp_id_hash', []);
+        if (!input.passkey?.rpIdHash || !personal.passkeyEnabled ||
+            !hexEquals(personal.passkeyX, input.passkey.x) || !hexEquals(personal.passkeyY, input.passkey.y) ||
+            unpackU256(rp, 0) !== BigInt(input.passkey.rpIdHash) ||
+            !hexEquals(personal.guardian, '0x0') || personal.recoveryDelay !== 0) {
+          throw new Error('Account signer mismatch');
+        }
+      }
       if (
         !hexEquals(personal.boundGateway, this.config.gatewayAddress) ||
         !hexEquals(personal.boundLedger, this.config.ledgerAddress)
@@ -101,11 +113,11 @@ export class StarknetAccountService {
       }
     }
 
-    const [gwStatus, balRes, blockNumber] = await Promise.all([
+    const [gwStatus, publicBalance] = await Promise.all([
       this.readGatewayStatus(addr),
-      this.chain.callContract(this.config.asset.address, 'balance_of', [addr]),
-      this.chain.getBlockNumber(),
+      this.readPublicSnapshot(this.config.asset.address, addr),
     ]);
+    const { units, blockNumber } = publicBalance;
     if (gwStatus.accountClass !== 0 && gwStatus.accountClass !== expectedClassNum) {
       throw new Error('Gateway class mismatch');
     }
@@ -153,7 +165,7 @@ export class StarknetAccountService {
       assetContract: normalizeHex(this.config.asset.address),
       gatewayContract: normalizeHex(this.config.gatewayAddress),
       ledgerContract: normalizeHex(this.config.ledgerAddress),
-      publicBalanceUnits: unpackU256(balRes, 0),
+      publicBalanceUnits: units,
       tongoNonce,
       lastSyncedBlock: blockNumber,
       status: gwStatus.frozen ? 'FROZEN' : gwStatus.accountClass === expectedClassNum ? 'ACTIVE' : 'PROVISIONING',
@@ -189,15 +201,23 @@ export class StarknetAccountService {
     return created;
   }
 
+  private async readPublicSnapshot(asset: string, address: string) {
+    const blockNumber = await this.chain.getBlockNumber();
+    const balance = this.chain.callContractAt
+      ? await this.chain.callContractAt(asset, 'balance_of', [address], blockNumber)
+      : await this.chain.callContract(asset, 'balance_of', [address]);
+    return { units: unpackU256(balance, 0), blockNumber };
+  }
+
   async syncAccountFromChain(accountId: string, txHash?: string): Promise<StarknetAccountRecord> {
     const existing = await this.store.getAccountById(accountId);
     if (!existing) throw new Error('Account not found');
 
-    const [gwStatus, balRes, blockNumber] = await Promise.all([
+    const [gwStatus, publicBalance] = await Promise.all([
       this.readGatewayStatus(existing.smartAccountAddress),
-      this.chain.callContract(existing.assetContract, 'balance_of', [existing.smartAccountAddress]),
-      this.chain.getBlockNumber(),
+      this.readPublicSnapshot(existing.assetContract, existing.smartAccountAddress),
     ]);
+    const { units, blockNumber } = publicBalance;
 
     const ts = this.now();
     const updated: StarknetAccountRecord = {
@@ -208,7 +228,7 @@ export class StarknetAccountService {
       canReceive: gwStatus.canReceive,
       frozen: gwStatus.frozen,
       tongoKeyNonce: gwStatus.keyNonce,
-      publicBalanceUnits: unpackU256(balRes, 0),
+      publicBalanceUnits: existing.lastSyncedBlock > blockNumber ? existing.publicBalanceUnits : units,
       lastSyncedBlock: Math.max(existing.lastSyncedBlock, blockNumber),
       updatedAt: ts,
     };

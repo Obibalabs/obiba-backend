@@ -8,6 +8,12 @@ import type {
   StarknetTxReceipt,
 } from './types';
 
+class StarknetRpcError extends Error {
+  constructor(message: string, readonly code?: number) {
+    super(message);
+  }
+}
+
 export interface RelayerSubmitter {
   submit(input: {
     actorAddress: string;
@@ -41,7 +47,7 @@ export class RpcStarknetClient implements StarknetChainClient {
       }
       const json = (await res.json()) as { result?: T; error?: { code?: number; message?: string } };
       if (json.error) {
-        throw new Error(json.error.message || 'RPC error');
+        throw new StarknetRpcError(json.error.message || 'RPC error', json.error.code);
       }
       return json.result as T;
     } finally {
@@ -57,18 +63,31 @@ export class RpcStarknetClient implements StarknetChainClient {
     return this.rpc<number>('starknet_blockNumber', []);
   }
 
+  async getClassHashAt(address: string): Promise<string | null> {
+    try {
+      return normalizeHex(await this.rpc<string>('starknet_getClassHashAt', ['latest', normalizeHex(address)]));
+    } catch (error) {
+      if (error instanceof StarknetRpcError && error.code === 20) return null;
+      throw error;
+    }
+  }
+
   async callContract(
     contractAddress: string,
     entrypoint: string,
     calldata: string[],
   ): Promise<string[]> {
+    return this.callContractAt(contractAddress, entrypoint, calldata, 'latest');
+  }
+
+  async callContractAt(contractAddress: string, entrypoint: string, calldata: string[], block: number | 'latest'): Promise<string[]> {
     return this.rpc<string[]>('starknet_call', [
       {
         contract_address: normalizeHex(contractAddress),
         entry_point_selector: selectorFor(entrypoint),
         calldata: calldata.map(normalizeHex),
       },
-      'latest',
+      block === 'latest' ? block : { block_number: block },
     ]);
   }
 
@@ -96,7 +115,7 @@ export class RpcStarknetClient implements StarknetChainClient {
       };
     } catch (e) {
       const msg = String(e);
-      if (/transaction hash not found|not found/i.test(msg)) return null;
+      if (/transaction hash not found/i.test(msg)) return null;
       throw e;
     }
   }
@@ -141,9 +160,10 @@ export class RpcStarknetClient implements StarknetChainClient {
           eventIndex: out.length,
         });
       }
-      if (!res.continuation_token) break;
       continuationToken = res.continuation_token;
+      if (!continuationToken) break;
     }
+    if (continuationToken) throw new Error('Starknet event page limit reached');
     return out;
   }
 

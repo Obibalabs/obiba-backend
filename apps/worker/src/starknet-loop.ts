@@ -5,7 +5,9 @@ import {
   PgStarknetStore,
   RpcStarknetClient,
   STARKNET_SEPOLIA_CHAIN_ID,
+  StarknetAccountProvisioning,
   StarknetAccountService,
+  StarknetDepositTracking,
   StarknetReconciler,
   StarknetRelayerService,
   type RelayerSubmitter,
@@ -25,6 +27,8 @@ export interface StarknetLoopConfig {
   complianceRegistryAddress: string;
   requireLockedLedger?: boolean;
   workerId: string;
+  depositScanFromBlock?: number;
+  provisioning?: { classHash: string; appOrigin: string };
 }
 
 export class StarknetWorkerLoop {
@@ -32,6 +36,8 @@ export class StarknetWorkerLoop {
   readonly chain: RpcStarknetClient;
   readonly accounts: StarknetAccountService;
   readonly relayer: StarknetRelayerService;
+  readonly deposits: StarknetDepositTracking;
+  readonly provisioning: StarknetAccountProvisioning | null;
   readonly reconciler: StarknetReconciler;
   private tickCount = 0;
 
@@ -64,7 +70,12 @@ export class StarknetWorkerLoop {
     this.store = new PgStarknetStore(pool);
     this.chain = new RpcStarknetClient(deployment.rpcUrl, submitter);
     this.accounts = new StarknetAccountService(this.store, this.chain, deployment);
+    this.provisioning = cfg.provisioning && submitter
+      ? new StarknetAccountProvisioning(pool, this.store, this.accounts, this.chain, deployment,
+          cfg.provisioning.classHash, cfg.provisioning.appOrigin)
+      : null;
     this.relayer = new StarknetRelayerService(this.store, this.chain, deployment, cfg.workerId);
+    this.deposits = new StarknetDepositTracking(pool, this.store, this.chain, deployment, cfg.depositScanFromBlock);
     this.reconciler = new StarknetReconciler(this.store, this.chain, this.accounts, deployment);
   }
 

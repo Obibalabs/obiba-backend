@@ -90,6 +90,8 @@ const Schema = z
     STARKNET_RELAYER_KEY_FILE: z.string().min(1).optional(),
     STARKNET_RELAYER_CREDENTIAL_NAME: z.string().regex(/^[a-zA-Z0-9._-]{1,64}$/).default('starknet_relayer_key'),
     STARKNET_RELAYER_PRIVATE_KEY: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
+    STARKNET_DEPOSIT_SCAN_FROM_BLOCK: z.coerce.number().int().nonnegative().optional(),
+    STARKNET_PROVISIONING_CLASS_HASH: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
     STARKNET_INTERVAL_MS: z.coerce.number().int().min(2_000).max(300_000).default(8_000),
     STELLAR_ROUTING_USDC_ASSET: z.string().min(4).max(200).optional(),
     ONECLICK_QUOTE_PUBLIC_KEY: z.string().min(10).optional(),
@@ -138,6 +140,10 @@ const Schema = z
     if (c.NODE_ENV === 'production' && c.STARKNET_RELAYER_PRIVATE_KEY && !c.STARKNET_RELAYER_KEY_FILE) fail('production Starknet relayer must load its key from a credential or key file');
     if (c.STARKNET_RPC_URL && c.NODE_ENV === 'production' && !c.STARKNET_RPC_URL.startsWith('https://')) fail('STARKNET_RPC_URL must be https');
     if (c.STARKNET_CHAIN_ID && c.STARKNET_CHAIN_ID.toLowerCase() === '0x534e5f4d41494e' && c.NEAR_NETWORK !== 'mainnet') fail('Starknet mainnet chain ID needs a mainnet deployment');
+    if (c.STARKNET_PROVISIONING_CLASS_HASH && (
+      c.NEAR_NETWORK !== 'testnet' || (c.STARKNET_CHAIN_ID && c.STARKNET_CHAIN_ID.toLowerCase() !== '0x534e5f5345504f4c4941') ||
+      !c.APP_ORIGIN.startsWith('https://') || new URL(c.APP_ORIGIN).hostname.endsWith('.example')
+    )) fail('Starknet provisioning requires testnet and the passkey origin');
   })
   .transform((c) => ({ ...c, DEPOSIT_NETWORKS: c.DEPOSIT_NETWORKS ?? defaultNetworkSet(c.NEAR_NETWORK) }));
 

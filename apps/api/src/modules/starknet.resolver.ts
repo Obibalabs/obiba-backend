@@ -1,11 +1,15 @@
 import { Inject } from '@nestjs/common';
+import { randomBytes } from 'node:crypto';
 import { Args, Context, Field, ID, InputType, Int, Mutation, ObjectType, Query, Resolver } from '@nestjs/graphql';
 import type { Pool } from 'pg';
 import { withUserTx } from '@obiba/db';
 import {
+  hexEquals, savingsKeyAuthorization, savingsWebAuthnSignature, STARKNET_SEPOLIA_CHAIN_ID, validateAssetAmount,
+  type TrackedDeposit,
+} from '@obiba/starknet-service';
+import {
   normalizeStarknetAddress,
   supportedPayoutNetworks,
-  StarknetPrivacySettlementAdapter,
   type PayoutEnvironment,
 } from '@obiba/intents';
 import { APP_CONFIG, type AppConfig } from '../config';
@@ -43,6 +47,7 @@ export class StarknetAccountView {
   @Field() smartAccountAddress!: string;
   @Field() publicBalanceUnits!: string;
   @Field() gatewayAdmitted!: boolean;
+  @Field() depositSetupPending!: boolean;
   @Field() canReceive!: boolean;
   @Field() frozen!: boolean;
   @Field() status!: string;
@@ -99,12 +104,73 @@ export class RecordStarknetDepositInput {
 }
 
 @ObjectType()
+export class StarknetSavingsSetupView {
+  @Field() credentialId!: string;
+  @Field() prfSalt!: string;
+  @Field() accountAddress!: string;
+  @Field() gatewayAddress!: string;
+  @Field() chainId!: string;
+  @Field() keyNonce!: string;
+  @Field(() => String, { nullable: true }) wrappedKey!: string | null;
+  @Field(() => String, { nullable: true }) wrapIv!: string | null;
+}
+
+@InputType()
+export class StarknetSavingsProofInput {
+  @Field(() => ID) accountId!: string;
+  @Field(() => [String]) proof!: string[];
+}
+
+@ObjectType()
+export class StarknetSavingsChallengeView {
+  @Field() nonce!: string;
+  @Field(() => Int) expires!: number;
+  @Field() digest!: string;
+}
+
+@InputType()
+export class ActivateStarknetSavingsInput {
+  @Field(() => ID) accountId!: string;
+  @Field(() => [String]) proof!: string[];
+  @Field() nonce!: string;
+  @Field(() => Int) expires!: number;
+  @Field(() => [String]) signature!: string[];
+  @Field() wrappedKey!: string;
+  @Field() wrapIv!: string;
+}
+
+@ObjectType()
 export class StarknetDepositResult {
   @Field(() => ID) depositId!: string;
   @Field() status!: string;
   @Field() amountUnits!: string;
   @Field() txHash!: string;
   @Field() inserted!: boolean;
+  @Field() shieldingMode!: string;
+  @Field() detectedAt!: string;
+  @Field(() => String, { nullable: true }) submittedAt!: string | null;
+  @Field(() => String, { nullable: true }) acceptedAt!: string | null;
+  @Field(() => String, { nullable: true }) processingAt!: string | null;
+  @Field(() => String, { nullable: true }) completedAt!: string | null;
+  @Field(() => String, { nullable: true }) balanceSyncedAt!: string | null;
+  @Field(() => String, { nullable: true }) finalityStatus!: string | null;
+  @Field(() => String, { nullable: true }) executionStatus!: string | null;
+  @Field(() => [Int], { nullable: true }) verifiedEventIndices!: number[] | null;
+  @Field(() => String, { nullable: true }) failureCode!: string | null;
+}
+
+function depositView(row: TrackedDeposit, inserted = false): StarknetDepositResult {
+  return {
+    depositId: row.id, status: row.status, amountUnits: row.amount_units, txHash: row.tx_hash,
+    inserted, shieldingMode: row.mode, detectedAt: row.detected_at.toISOString(),
+    submittedAt: row.submitted_at?.toISOString() ?? null,
+    acceptedAt: row.accepted_at?.toISOString() ?? null,
+    processingAt: row.processing_at?.toISOString() ?? null,
+    completedAt: row.completed_at?.toISOString() ?? null,
+    balanceSyncedAt: row.balance_synced_at?.toISOString() ?? null,
+    finalityStatus: row.finality_status, executionStatus: row.execution_status,
+    verifiedEventIndices: row.event_indices, failureCode: row.failure_code,
+  };
 }
 
 @Resolver()
@@ -206,18 +272,22 @@ export class StarknetResolver {
   async starknetAccounts(
     @Context('req') req: ObibaRequest,
     @Args('accountClass', { type: () => String, nullable: true }) accountClass?: string | null,
+    @Args('includePendingSetup', { type: () => Boolean, nullable: true }) includePendingSetup?: boolean | null,
   ): Promise<StarknetAccountView[]> {
     const { uid } = identityOf(req);
     if (!this.starknet.enabled || !this.starknet.store) return [];
     const cls = accountClass === 'BUSINESS' ? 'BUSINESS' : accountClass === 'PERSONAL' ? 'PERSONAL' : undefined;
-    const rows = await this.starknet.store.listAccountsByOwner(uid, cls);
-    return rows.map((r) => ({
+    const store = this.starknet.store;
+    const rows = await withUserTx(this.pool, uid, (client) => store.listAccountsByOwner(uid, cls, client));
+    const views = rows.map((r) => ({
       id: r.id,
       accountClass: r.accountClass,
       businessId: r.businessId,
       smartAccountAddress: r.smartAccountAddress,
       publicBalanceUnits: r.publicBalanceUnits.toString(),
       gatewayAdmitted: r.gatewayAdmitted,
+      depositSetupPending: r.starkPublicKey === '0x0' &&
+        (!r.gatewayAdmitted || !r.canReceive || !r.tongoPubX || !r.tongoPubY),
       canReceive: r.canReceive,
       frozen: r.frozen,
       status: r.status,
@@ -226,6 +296,7 @@ export class StarknetResolver {
       lastSyncedBlock: r.lastSyncedBlock,
       createdAt: r.createdAt.toISOString(),
     }));
+    return includePendingSetup ? views : views.filter((account) => !account.depositSetupPending);
   }
 
   @Query(() => [StarknetOperationView])
@@ -236,9 +307,12 @@ export class StarknetResolver {
   ): Promise<StarknetOperationView[]> {
     const { uid } = identityOf(req);
     if (!this.starknet.enabled || !this.starknet.store) return [];
-    const acc = await this.starknet.store.getAccountById(accountId);
-    if (!acc || acc.ownerUid !== uid) throw appError('NOT_FOUND', 'accountId');
-    const ops = await this.starknet.store.listOperationsByAccount(accountId);
+    const store = this.starknet.store;
+    const ops = await withUserTx(this.pool, uid, async (client) => {
+      const acc = await store.getAccountById(accountId, client);
+      if (!acc || acc.ownerUid !== uid) throw appError('NOT_FOUND', 'accountId');
+      return store.listOperationsByAccount(accountId, client);
+    });
     return ops.slice(0, Math.max(1, Math.min(first, 100))).map((o) => ({
       id: o.id,
       accountId: o.accountId,
@@ -291,6 +365,7 @@ export class StarknetResolver {
       smartAccountAddress: r.smartAccountAddress,
       publicBalanceUnits: r.publicBalanceUnits.toString(),
       gatewayAdmitted: r.gatewayAdmitted,
+      depositSetupPending: false,
       canReceive: r.canReceive,
       frozen: r.frozen,
       status: r.status,
@@ -301,6 +376,121 @@ export class StarknetResolver {
     };
   }
 
+  private async savingsSetup(uid: string, accountId: string, mayBeRegistered = false) {
+    const s = this.starknet.requireEnabled();
+    if (!hexEquals(s.config.chainId, STARKNET_SEPOLIA_CHAIN_ID)) throw appError('NOT_FOUND', 'accountId');
+    const setup = await withUserTx(this.pool, uid, async (client) => {
+      const account = await s.store.getAccountById(accountId, client);
+      if (!account || account.ownerUid !== uid) throw appError('NOT_FOUND', 'accountId');
+      const [passkey] = (await client.query<{
+        credential_id: string; prf_salt: string; wrapped_key: string | null; wrap_iv: string | null;
+      }>('select * from starknet.savings_passkey($1)', [accountId])).rows;
+      if (!passkey) throw appError('NOT_FOUND', 'passkey');
+      return { account, passkey };
+    });
+    const gatewayStatus = await s.accounts.readGatewayStatus(setup.account.smartAccountAddress);
+    if (gatewayStatus.accountClass !== 1 || !gatewayStatus.canReceive || gatewayStatus.frozen ||
+      (!mayBeRegistered && gatewayStatus.registered)) {
+      throw appError('BAD_INPUT', 'accountId');
+    }
+    return { s, ...setup, gatewayStatus };
+  }
+
+  @Query(() => StarknetSavingsSetupView)
+  @RateLimit('money')
+  async starknetSavingsSetup(
+    @Context('req') req: ObibaRequest,
+    @Args('accountId', { type: () => ID }) accountId: string,
+  ): Promise<StarknetSavingsSetupView> {
+    const { s, account, passkey, gatewayStatus } = await this.savingsSetup(identityOf(req).uid, accountId, true);
+    return {
+      credentialId: passkey.credential_id, prfSalt: passkey.prf_salt, wrappedKey: passkey.wrapped_key,
+      wrapIv: passkey.wrap_iv, accountAddress: account.smartAccountAddress, gatewayAddress: s.config.gatewayAddress,
+      chainId: s.config.chainId, keyNonce: String(gatewayStatus.keyNonce),
+    };
+  }
+
+  @Mutation(() => StarknetSavingsChallengeView)
+  @RateLimit('money')
+  async prepareStarknetSavings(
+    @Context('req') req: ObibaRequest,
+    @Args('input') input: StarknetSavingsProofInput,
+  ): Promise<StarknetSavingsChallengeView> {
+    const { s, account } = await this.savingsSetup(identityOf(req).uid, input.accountId);
+    const expires = Math.floor(Date.now() / 1000) + 300;
+    const nonce = '0x' + randomBytes(16).toString('hex');
+    try {
+      const { digest, nonce: canonicalNonce } = savingsKeyAuthorization({
+        account: account.smartAccountAddress, gateway: s.config.gatewayAddress, proof: input.proof, nonce, expires,
+      });
+      return { nonce: canonicalNonce, expires, digest };
+    } catch {
+      throw appError('BAD_INPUT', 'proof');
+    }
+  }
+
+  @Mutation(() => String)
+  @RateLimit('money')
+  async activateStarknetSavings(
+    @Context('req') req: ObibaRequest,
+    @Args('input') input: ActivateStarknetSavingsInput,
+  ): Promise<string> {
+    const { uid } = identityOf(req);
+    const { s, account } = await this.savingsSetup(uid, input.accountId);
+    const now = Math.floor(Date.now() / 1000);
+    if (input.expires <= now || input.expires > now + 300 ||
+      !/^[A-Za-z0-9+/]{64}$/.test(input.wrappedKey) || !/^[A-Za-z0-9+/]{16}$/.test(input.wrapIv)) {
+      throw appError('BAD_INPUT', 'input');
+    }
+    let signed: ReturnType<typeof savingsKeyAuthorization>;
+    let signature: string[];
+    try {
+      signed = savingsKeyAuthorization({
+        account: account.smartAccountAddress, gateway: s.config.gatewayAddress, proof: input.proof,
+        nonce: input.nonce, expires: input.expires,
+      });
+      signature = savingsWebAuthnSignature(input.signature);
+    } catch {
+      throw appError('BAD_INPUT', 'input');
+    }
+    const length = '0x' + signature.length.toString(16);
+    const valid = await s.chain.callContract(
+      account.smartAccountAddress, 'is_valid_signature', [signed.digest, length, ...signature],
+    ).catch(() => []);
+    if (!valid[0] || BigInt(valid[0]) !== BigInt('0x56414c4944')) throw appError('BAD_INPUT', 'signature');
+    const [x, y] = signed.calldata.slice(-5);
+    return withUserTx(this.pool, uid, async (client) => {
+      const saved = await client.query<{ saved: boolean }>(
+        'select starknet.save_savings_key_backup($1, $2, $3, $4, $5) as saved',
+        [account.id, x, y, input.wrappedKey, input.wrapIv],
+      );
+      if (saved.rows[0]?.saved !== true) throw appError('BAD_INPUT', 'wrappedKey');
+      const result = await s.orchestrator.enqueueOperation({
+        accountId: account.id, operationType: 'KEY_REGISTER', idempotencyKey: 'savings-key:' + signed.nonce,
+        publicAmountUnits: null, destinationAddress: null, outsideNonce: signed.nonce,
+        callPayload: [{
+          contractAddress: account.smartAccountAddress, entrypoint: 'execute_from_outside',
+          calldata: [...signed.calldata, length, ...signature],
+        }],
+      }, client);
+      return result.operation.status;
+    });
+  }
+
+  @Query(() => [StarknetDepositResult])
+  async starknetDeposits(
+    @Context('req') req: ObibaRequest,
+    @Args('accountId', { type: () => ID }) accountId: string,
+  ): Promise<StarknetDepositResult[]> {
+    const { uid } = identityOf(req);
+    const s = this.starknet.requireEnabled();
+    return withUserTx(this.pool, uid, async (client) => {
+      const account = await s.store.getAccountById(accountId, client);
+      if (!account || account.ownerUid !== uid) throw appError('NOT_FOUND', 'accountId');
+      return (await s.deposits.list(account.id, 50, client)).map((row) => depositView(row));
+    });
+  }
+
   @Mutation(() => StarknetDepositResult)
   @RateLimit('money')
   async recordStarknetDeposit(
@@ -309,57 +499,26 @@ export class StarknetResolver {
   ): Promise<StarknetDepositResult> {
     const { uid } = identityOf(req);
     const s = this.starknet.requireEnabled();
-    const acc = await s.store.getAccountById(input.accountId);
-    if (!acc || acc.ownerUid !== uid) throw appError('NOT_FOUND', 'accountId');
-    if (!/^[1-9]\d{0,18}$/.test(input.amountUnits)) throw appError('BAD_INPUT', 'amountUnits');
+    if (!/^[1-9]\d{0,38}$/.test(input.amountUnits)) throw appError('BAD_INPUT', 'amountUnits');
     const sender = normalizeStarknetAddress(input.senderAddress);
     const txHash = normalizeStarknetAddress(input.txHash);
-    if (!sender || !txHash) throw appError('BAD_INPUT', 'txHash');
-    const adapter = new StarknetPrivacySettlementAdapter({
-      network: this.env() === 'mainnet' ? 'mainnet' : 'sepolia',
-      rpcUrl: s.config.rpcUrl,
-      usdcContract: s.config.asset.address,
-      privacyPoolContract: s.config.shieldedPoolAddress ?? null,
-      gatewayContract: s.config.gatewayAddress,
-    });
-    const desc = adapter.describeDestinations({ uid, privacyMode: 'confidential', starknetAccount: acc.smartAccountAddress })[0]!;
-    const verified = await adapter.verifyDestinationSettlement({
-      destination: desc,
-      txHash,
-      recipient: acc.smartAccountAddress,
-      minAmount: BigInt(input.amountUnits),
-    });
-    if (!verified.verified) {
-      throw appError('BAD_INPUT', verified.reason);
+    if (!sender || !txHash || BigInt(sender) === 0n || BigInt(txHash) === 0n) throw appError('BAD_INPUT', 'txHash');
+    const mode = input.shieldingMode;
+    if (mode !== 'PUBLIC_ONLY' && mode !== 'DIRECT_GATEWAY') throw appError('BAD_INPUT', 'shieldingMode');
+    const amount = BigInt(input.amountUnits);
+    if (mode === 'DIRECT_GATEWAY') {
+      try {
+        validateAssetAmount(s.config.asset, amount, true);
+      } catch {
+        throw appError('BAD_INPUT', 'amountUnits');
+      }
     }
-    const mode =
-      input.shieldingMode === 'SHIELDED_POOL' || input.shieldingMode === 'PUBLIC_ONLY'
-        ? input.shieldingMode
-        : 'DIRECT_GATEWAY';
-    const ingested = await s.orchestrator.ingestDepositEvent({
-      recipientAccountAddress: acc.smartAccountAddress,
-      assetContract: s.config.asset.address,
-      amountUnits: BigInt(verified.settledAmount),
-      sourceTxHash: verified.txHash,
-      sourceEventIndex: input.eventIndex,
-      sourceBlockNumber: Number(verified.blockOrLedger) || 0,
-      senderAddress: sender,
-      shieldingMode: mode,
+    const row = await withUserTx(this.pool, uid, async (client) => {
+      const account = await s.store.getAccountById(input.accountId, client);
+      if (!account || account.ownerUid !== uid) throw appError('NOT_FOUND', 'accountId');
+      if (!hexEquals(account.assetContract, s.config.asset.address)) throw appError('BAD_INPUT', 'accountId');
+      return s.deposits.record(account.id, txHash, sender, mode, amount, true, client);
     });
-    await this.audit.record({
-      actor: uid,
-      action: 'starknet.deposit_record',
-      target: ingested.deposit.id,
-      outcome: 'ALLOWED',
-      requestId: req.requestId,
-      details: { inserted: !ingested.duplicate, status: ingested.deposit.status },
-    });
-    return {
-      depositId: ingested.deposit.id,
-      status: ingested.deposit.status,
-      amountUnits: ingested.deposit.amountUnits.toString(),
-      txHash: ingested.deposit.sourceTxHash,
-      inserted: !ingested.duplicate,
-    };
+    return depositView(row, row.inserted);
   }
 }

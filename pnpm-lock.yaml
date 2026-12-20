@@ -737,6 +737,9 @@ importers:
 
   packages/starknet:
     dependencies:
+      '@simplewebauthn/server':
+        specifier: 13.3.3
+        version: 13.3.3
       pg:
         specifier: ^8.23.1
         version: 8.23.1

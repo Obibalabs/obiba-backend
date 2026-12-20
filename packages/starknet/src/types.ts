@@ -288,6 +288,7 @@ export interface StarknetChainClient {
   getChainId(): Promise<string>;
   getBlockNumber(): Promise<number>;
   callContract(contractAddress: string, entrypoint: string, calldata: string[]): Promise<string[]>;
+  callContractAt?(contractAddress: string, entrypoint: string, calldata: string[], block: number): Promise<string[]>;
   getTransactionReceipt(txHash: string): Promise<StarknetTxReceipt | null>;
   getEvents(filter: {
     address: string;

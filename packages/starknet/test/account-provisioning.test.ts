@@ -1,0 +1,167 @@
+import { createHash, generateKeyPairSync, randomInt, randomUUID } from 'node:crypto';
+import { isoCBOR } from '@simplewebauthn/server/helpers';
+import { Pool } from 'pg';
+import { constants, hash } from 'starknet';
+import {
+  CIRCLE_SEPOLIA_USDC,
+  PgStarknetStore,
+  RpcStarknetClient,
+  STARKNET_SEPOLIA_CHAIN_ID,
+  StarknetAccountProvisioning,
+  StarknetAccountService,
+  StarknetPaymentOrchestrator,
+  normalizeHex,
+  splitU256,
+  type StarknetDeploymentConfig,
+} from '../src';
+
+const connectionString = process.env.STARKNET_PROVISIONING_PG_TEST_URL;
+const describePg = connectionString ? describe : describe.skip;
+const classHash = '0x2003';
+const appOrigin = 'https://app.obiba.test';
+const config: StarknetDeploymentConfig = {
+  chainId: STARKNET_SEPOLIA_CHAIN_ID,
+  rpcUrl: 'https://starknet-sepolia.invalid',
+  asset: CIRCLE_SEPOLIA_USDC,
+  gatewayAddress: '0x1001',
+  ledgerAddress: '0x1002',
+  vaultAddress: '0x1003',
+  complianceRegistryAddress: '0x1005',
+  personalAccountClassHash: classHash,
+  businessAccountClassHash: '0x2002',
+  requireLockedLedger: true,
+};
+
+describePg('Starknet account provisioning on PostgreSQL', () => {
+  const admin = new Pool({ connectionString });
+  const worker = new Pool({ connectionString, options: '-c role=obiba_worker' });
+  const app = new Pool({ connectionString, options: '-c role=obiba_app' });
+
+  afterAll(async () => {
+    await app.end();
+    await worker.end();
+    await admin.end();
+  });
+
+  it('backfills waiting profiles, sponsors one deployment under concurrency, and links a deployment whose response was lost', async () => {
+    const uid = 'test-' + randomUUID();
+    const waitingUid = 'test-' + randomUUID();
+    const disabledUid = 'test-' + randomUUID();
+    const phone = randomInt(1_000_000, 9_999_997);
+    for (const [index, user] of [uid, waitingUid, disabledUid].entries()) {
+      await admin.query(
+        `insert into identity.users (uid, display_name, email, phone_e164, status)
+         values ($1, $2, $3, $4, $5)`,
+        [user, 'Test user', user + '@example.test', '+23320' + (phone + index), user === disabledUid ? 'disabled' : 'active'],
+      );
+    }
+    const { publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    const { x, y } = publicKey.export({ format: 'jwk' });
+    const xBytes = Buffer.from(x!, 'base64url');
+    const yBytes = Buffer.from(y!, 'base64url');
+    const point = new Map<number, number | Uint8Array>([[1, 2], [3, -7], [-1, 1], [-2, xBytes], [-3, yBytes]]);
+    const rpIdHash = BigInt('0x' + createHash('sha256').update(new URL(appOrigin).hostname).digest('hex'));
+    const signer = 'ed25519:' + ('a'.repeat(11) + randomUUID().replaceAll('-', '').replaceAll('0', '1'));
+    await admin.query("insert into identity.devices (uid, public_key, status) values ($1, $2, 'active')", [uid, signer]);
+    await admin.query(
+      `insert into identity.passkeys (uid, credential_id, public_key, device_public_key, status, wrapped_key, wrap_iv, prf_salt)
+       values ($1, $2, $3, $4, 'active', $5, $6, $7)`,
+      [uid, randomUUID(), Buffer.from(isoCBOR.encode(point)).toString('base64url'), signer, 'a'.repeat(64), 'a'.repeat(16), 'a'.repeat(43)],
+    );
+
+    let deployed: string | null = null;
+    let currentTime = new Date();
+    const chain = new RpcStarknetClient(config.rpcUrl);
+    jest.spyOn(chain, 'getChainId').mockResolvedValue(config.chainId);
+    jest.spyOn(chain, 'getBlockNumber').mockResolvedValue(42);
+    jest.spyOn(chain, 'getClassHashAt').mockImplementation(async (address) => address === deployed ? classHash : null);
+    jest.spyOn(chain, 'callContractAt').mockResolvedValue(['0x0', '0x0']);
+    jest.spyOn(chain, 'callContract').mockImplementation(async (_address, entrypoint) => {
+      switch (entrypoint) {
+        case 'account_class': return ['0x1'];
+        case 'get_public_key': return ['0x0'];
+        case 'get_passkey': return ['0x1', ...splitU256(BigInt('0x' + xBytes.toString('hex'))), ...splitU256(BigInt('0x' + yBytes.toString('hex')))];
+        case 'get_passkey_rp_id_hash': return splitU256(rpIdHash);
+        case 'get_recovery_state': return ['0x0', '0x0', '0x0', '0x0', '0x0'];
+        case 'get_policy': return [config.gatewayAddress, config.ledgerAddress];
+        case 'get_account_status': return ['0x0', '0x0', '0x0', '0x0', '0x0', '0x0'];
+        default: throw new Error('Unexpected account RPC');
+      }
+    });
+    const submitted = jest.spyOn(chain, 'submitRelayedCalls').mockImplementation(async (request) => {
+      expect(request.calls).toHaveLength(1);
+      const call = request.calls[0]!;
+      expect(call.contractAddress).toBe(constants.UDC.ADDRESS);
+      expect(call.entrypoint).toBe(constants.UDC.ENTRYPOINT);
+      const [deployedClass, salt, uniqueness, size, ...constructor] = call.calldata;
+      expect([deployedClass, uniqueness, Number(size)]).toEqual([classHash, '0x0', 12]);
+      expect(constructor.slice(0, 6)).toEqual(['0x0', '0x0', '0x0', config.gatewayAddress, config.ledgerAddress, '0x0']);
+      deployed = normalizeHex(hash.calculateContractAddressFromHash(salt!, classHash, constructor, '0x0'));
+      throw new Error('RPC response lost');
+    });
+    const store = new PgStarknetStore(worker);
+    const accounts = new StarknetAccountService(store, chain, config);
+    const provisioner = new StarknetAccountProvisioning(worker, store, accounts, chain, config, classHash, appOrigin, () => currentTime);
+    await Promise.all([provisioner.run(), provisioner.run()]);
+    expect(submitted).toHaveBeenCalledTimes(1);
+    expect(await store.listAccountsByOwner(uid)).toHaveLength(0);
+
+    await expect(accounts.registerAccount({
+      ownerUid: waitingUid,
+      accountClass: 'PERSONAL',
+      smartAccountAddress: deployed!,
+      starkPublicKey: '0x0',
+    })).rejects.toThrow('Account registration mode mismatch');
+
+    currentTime = new Date(currentTime.getTime() + 61_000);
+    await expect(provisioner.run()).resolves.toEqual({ linked: 1, failed: 0 });
+    await expect(provisioner.run()).resolves.toEqual({ linked: 0, failed: 0 });
+    expect(submitted).toHaveBeenCalledTimes(1);
+    expect(await store.listAccountsByOwner(uid)).toMatchObject([
+      { ownerUid: uid, smartAccountAddress: deployed, starkPublicKey: '0x0', passkeyEnabled: true, status: 'PROVISIONING' },
+    ]);
+    const jobs = await admin.query(
+      'select owner_uid, account_id from starknet.account_provisioning where owner_uid = any($1)',
+      [[uid, waitingUid, disabledUid]],
+    );
+    expect(jobs.rows).toHaveLength(2);
+    expect(jobs.rows).toEqual(expect.arrayContaining([
+      { owner_uid: uid, account_id: expect.any(String) },
+      { owner_uid: waitingUid, account_id: null },
+    ]));
+    const queueAccess = await admin.query<{ allowed: boolean }>(
+      "select has_table_privilege('obiba_app', 'starknet.account_provisioning', 'SELECT, INSERT, UPDATE') as allowed",
+    );
+    expect(queueAccess.rows[0]?.allowed).toBe(false);
+    const accountId = (await store.listAccountsByOwner(uid))[0]!.id;
+    const session = await app.connect();
+    try {
+      await session.query('begin');
+      await session.query("select set_config('obiba.uid', $1, true)", [waitingUid]);
+      expect((await session.query('select * from starknet.savings_passkey($1)', [accountId])).rows).toEqual([]);
+      const backup = [accountId, '0xa', '0xb', 'a'.repeat(64), 'b'.repeat(16)];
+      const storeBackup = 'select starknet.save_savings_key_backup($1,$2,$3,$4,$5) as stored';
+      expect((await session.query(storeBackup, backup)).rows).toEqual([{ stored: false }]);
+      await session.query("select set_config('obiba.uid', $1, true)", [uid]);
+      expect((await session.query(storeBackup, backup)).rows).toEqual([{ stored: true }]);
+      expect((await session.query(storeBackup, [accountId, '0xc', '0xd', ...backup.slice(3)])).rows).toEqual([{ stored: false }]);
+      expect((await session.query('select wrapped_key, wrap_iv from starknet.savings_passkey($1)', [accountId])).rows)
+        .toEqual([{ wrapped_key: backup[3], wrap_iv: backup[4] }]);
+      const appStore = new PgStarknetStore(app);
+      const orchestrator = new StarknetPaymentOrchestrator(appStore, config);
+      const operation = {
+        accountId, operationType: 'KEY_REGISTER' as const, idempotencyKey: 'test-savings-key', outsideNonce: '0x1',
+        publicAmountUnits: null, destinationAddress: null,
+        callPayload: [{ contractAddress: deployed!, entrypoint: 'execute_from_outside', calldata: ['0x1'] }],
+      };
+      expect((await orchestrator.enqueueOperation(operation, session)).created).toBe(true);
+      expect((await orchestrator.enqueueOperation(operation, session)).created).toBe(false);
+      expect(await appStore.listOperationsByAccount(accountId, session)).toHaveLength(1);
+      await session.query("select set_config('obiba.uid', $1, true)", [waitingUid]);
+      expect(await appStore.listOperationsByAccount(accountId, session)).toHaveLength(0);
+    } finally {
+      await session.query('rollback');
+      session.release();
+    }
+  });
+});

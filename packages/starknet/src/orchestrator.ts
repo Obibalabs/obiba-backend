@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import type { PoolClient } from 'pg';
 import { hexEquals, normalizeHex, splitU256, validateAssetAmount } from './assets';
 import type { StarknetStore } from './store';
 import type {
@@ -310,14 +311,14 @@ export class StarknetPaymentOrchestrator {
     destinationAddress: string | null;
     callPayload: StarknetCallPayload[];
     outsideNonce: string | null;
-  }): Promise<{ operation: OperationRecord; created: boolean }> {
+  }, db?: PoolClient): Promise<{ operation: OperationRecord; created: boolean }> {
     if (!input.idempotencyKey || input.idempotencyKey.trim().length < 4) {
       throw new Error('Invalid idempotency key');
     }
     if (input.callPayload.length === 0) {
       throw new Error('Empty call payload');
     }
-    const account = await this.store.getAccountById(input.accountId);
+    const account = await this.store.getAccountById(input.accountId, db);
     if (!account) throw new Error('Account not found');
 
     for (const c of input.callPayload) {
@@ -356,7 +357,7 @@ export class StarknetPaymentOrchestrator {
       updatedAt: ts,
       confirmedAt: null,
     };
-    const res = await this.store.insertOperationIdempotent(op);
+    const res = await this.store.insertOperationIdempotent(op, db);
     return { operation: res.record, created: res.created };
   }
 }

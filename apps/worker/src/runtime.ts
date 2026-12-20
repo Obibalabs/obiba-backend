@@ -1,5 +1,5 @@
 import { DepositReconciler } from './deposit-reconcile';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { KeyManagementServiceClient } from '@google-cloud/kms';
 import { DelayedError, Queue, Worker, type ConnectionOptions, UnrecoverableError, type Job } from 'bullmq';
@@ -94,6 +94,9 @@ export class WorkerRuntime {
   private readonly stellarWithdrawals: StellarWithdrawals | null;
   private depositRouteTimer: NodeJS.Timeout | null = null;
   private readonly depositRoutes: DepositRouteRunner | null;
+  private starknetDepositTimer: NodeJS.Timeout | null = null;
+  private starknetDepositRecoveryTimer: NodeJS.Timeout | null = null;
+  private starknetProvisioningTimer: NodeJS.Timeout | null = null;
   private starknetTimer: NodeJS.Timeout | null = null;
   private readonly starknetSubmitter: AccountRelayerSubmitter | null;
   private readonly starknetLoop: StarknetWorkerLoop | null;
@@ -348,11 +351,18 @@ export class WorkerRuntime {
               shieldedPoolAddress: cfg.STARKNET_PRIVACY_POOL_CONTRACT,
               complianceRegistryAddress: cfg.STARKNET_COMPLIANCE_REGISTRY_CONTRACT,
               workerId: `worker-${process.pid}`,
+              depositScanFromBlock: cfg.STARKNET_DEPOSIT_SCAN_FROM_BLOCK,
+              provisioning: cfg.STARKNET_PROVISIONING_CLASS_HASH
+                ? { classHash: cfg.STARKNET_PROVISIONING_CLASS_HASH, appOrigin: cfg.APP_ORIGIN }
+                : undefined,
             },
             this.log,
             this.starknetSubmitter ?? undefined,
           )
         : null;
+    if (cfg.STARKNET_PROVISIONING_CLASS_HASH && !this.starknetLoop?.provisioning) {
+      throw new Error('Starknet provisioning requires a funded relayer and chain configuration');
+    }
     this.starknetWithdrawals =
       this.starknetLoop && cfg.STARKNET_FUNDER_ADDRESS && cfg.STARKNET_RPC_URL
         ? new StarknetWithdrawalWorker(
@@ -541,6 +551,41 @@ export class WorkerRuntime {
       }
     };
     if (this.depositRoutes) this.depositRouteTimer = setInterval(() => void depositRoutes(), this.cfg.STELLAR_DEPOSIT_ROUTES_INTERVAL_MS);
+    if (this.starknetLoop) {
+      const deposits = this.starknetLoop.deposits;
+      const runDepositCheck = async (key: string, work: () => Promise<void>) => {
+        const token = randomUUID();
+        try {
+          if (await this.redis.set(key, token, 'PX', 120_000, 'NX') !== 'OK') return;
+          try {
+            await work();
+          } finally {
+            await this.redis.eval("if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end", 1, key, token);
+          }
+        } catch {
+          this.log.warn({ task: key }, 'Starknet deposit check will retry');
+        }
+      };
+      const check = () => void runDepositCheck('lock:starknet-deposits', () => deposits.runPending());
+      const recover = () => void runDepositCheck('lock:starknet-deposit-recovery', () => deposits.recoverMissed());
+      this.starknetDepositTimer = setInterval(check, 2_000);
+      this.starknetDepositRecoveryTimer = setInterval(recover, 30_000);
+      check();
+      recover();
+    }
+    const provisioning = this.starknetLoop?.provisioning;
+    if (provisioning) {
+      const tick = async () => {
+        try {
+          const result = await provisioning.run();
+          if (result.linked || result.failed) this.log.info(result, 'Starknet account provisioning');
+        } catch {
+          this.log.warn('Starknet account provisioning will retry');
+        }
+      };
+      this.starknetProvisioningTimer = setInterval(() => void tick(), this.cfg.STARKNET_INTERVAL_MS);
+      void tick();
+    }
     const starknetTick = async () => {
       try {
         const leader = await this.redis.set('lock:starknet-loop', process.pid.toString(), 'PX', this.cfg.STARKNET_INTERVAL_MS * 6, 'NX');
@@ -578,6 +623,9 @@ export class WorkerRuntime {
     if (this.stellarWithdrawTimer) clearInterval(this.stellarWithdrawTimer);
     if (this.depositRouteTimer) clearInterval(this.depositRouteTimer);
     if (this.starknetTimer) clearInterval(this.starknetTimer);
+    if (this.starknetDepositTimer) clearInterval(this.starknetDepositTimer);
+    if (this.starknetDepositRecoveryTimer) clearInterval(this.starknetDepositRecoveryTimer);
+    if (this.starknetProvisioningTimer) clearInterval(this.starknetProvisioningTimer);
     await Promise.allSettled([this.worker?.close(), this.mailWorker?.close()]);
     this.mailConnection?.disconnect();
     await Promise.allSettled(Object.values(this.queues).map((q) => q.close()));

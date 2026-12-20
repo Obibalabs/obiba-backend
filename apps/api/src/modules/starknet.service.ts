@@ -9,6 +9,7 @@ import {
   StarknetComplianceService,
   StarknetPaymentOrchestrator,
   StarknetReconciler,
+  StarknetDepositTracking,
   verifyOnChainAssetAndLedger,
   type StarknetDeploymentConfig,
 } from '@obiba/starknet-service';
@@ -24,6 +25,7 @@ export class StarknetBackendService {
   readonly chain: RpcStarknetClient | null;
   readonly accounts: StarknetAccountService | null;
   readonly orchestrator: StarknetPaymentOrchestrator | null;
+  readonly deposits: StarknetDepositTracking | null;
   readonly reconciler: StarknetReconciler | null;
   readonly compliance: StarknetComplianceService | null;
 
@@ -69,6 +71,7 @@ export class StarknetBackendService {
       this.chain = chain;
       this.accounts = accounts;
       this.orchestrator = new StarknetPaymentOrchestrator(store, cfg);
+      this.deposits = new StarknetDepositTracking(pool, store, chain, cfg);
       this.reconciler = new StarknetReconciler(store, chain, accounts, cfg);
       this.compliance = new StarknetComplianceService(store, chain, cfg);
     } else {
@@ -78,6 +81,7 @@ export class StarknetBackendService {
       this.chain = null;
       this.accounts = null;
       this.orchestrator = null;
+      this.deposits = null;
       this.reconciler = null;
       this.compliance = null;
     }
@@ -89,6 +93,7 @@ export class StarknetBackendService {
     chain: RpcStarknetClient;
     accounts: StarknetAccountService;
     orchestrator: StarknetPaymentOrchestrator;
+    deposits: StarknetDepositTracking;
     reconciler: StarknetReconciler;
     compliance: StarknetComplianceService;
   } {
@@ -99,6 +104,7 @@ export class StarknetBackendService {
       !this.chain ||
       !this.accounts ||
       !this.orchestrator ||
+      !this.deposits ||
       !this.reconciler ||
       !this.compliance
     ) {
@@ -110,6 +116,7 @@ export class StarknetBackendService {
       chain: this.chain,
       accounts: this.accounts,
       orchestrator: this.orchestrator,
+      deposits: this.deposits,
       reconciler: this.reconciler,
       compliance: this.compliance,
     };

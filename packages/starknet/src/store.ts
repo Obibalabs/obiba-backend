@@ -1,4 +1,4 @@
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import { hexEquals, normalizeHex } from './assets';
 import type {
   DepositRecord,
@@ -13,7 +13,7 @@ import type {
 
 export interface StarknetStore {
   createAccount(account: StarknetAccountRecord): Promise<StarknetAccountRecord>;
-  getAccountById(id: string): Promise<StarknetAccountRecord | null>;
+  getAccountById(id: string, db?: PoolClient): Promise<StarknetAccountRecord | null>;
   getAccountByAddress(address: string): Promise<StarknetAccountRecord | null>;
   listAccountsByOwner(ownerUid: string, accountClass?: StarknetAccountClass): Promise<StarknetAccountRecord[]>;
   listActiveAccounts(): Promise<StarknetAccountRecord[]>;
@@ -26,7 +26,7 @@ export interface StarknetStore {
   updateDeposit(deposit: DepositRecord): Promise<DepositRecord>;
   listDepositsByAccount(accountId: string): Promise<DepositRecord[]>;
 
-  insertOperationIdempotent(op: OperationRecord): Promise<{ record: OperationRecord; created: boolean }>;
+  insertOperationIdempotent(op: OperationRecord, db?: PoolClient): Promise<{ record: OperationRecord; created: boolean }>;
   getOperationById(id: string): Promise<OperationRecord | null>;
   claimDueOperations(workerId: string, now: Date, limit: number, leaseMs: number): Promise<OperationRecord[]>;
   listSubmittedOperations(limit: number): Promise<OperationRecord[]>;
@@ -403,8 +403,8 @@ export class PgStarknetStore implements StarknetStore {
     return this.mapAccount(res.rows[0]);
   }
 
-  async getAccountById(id: string): Promise<StarknetAccountRecord | null> {
-    const res = await this.pool.query('select * from starknet.accounts where id = $1', [id]);
+  async getAccountById(id: string, db: Pool | PoolClient = this.pool): Promise<StarknetAccountRecord | null> {
+    const res = await db.query('select * from starknet.accounts where id = $1', [id]);
     return res.rows[0] ? this.mapAccount(res.rows[0]) : null;
   }
 
@@ -418,13 +418,14 @@ export class PgStarknetStore implements StarknetStore {
   async listAccountsByOwner(
     ownerUid: string,
     accountClass?: StarknetAccountClass,
+    db: Pool | PoolClient = this.pool,
   ): Promise<StarknetAccountRecord[]> {
     const res = accountClass
-      ? await this.pool.query(
+      ? await db.query(
           'select * from starknet.accounts where owner_uid = $1 and account_class = $2 order by created_at desc',
           [ownerUid, accountClass],
         )
-      : await this.pool.query('select * from starknet.accounts where owner_uid = $1 order by created_at desc', [
+      : await db.query('select * from starknet.accounts where owner_uid = $1 order by created_at desc', [
           ownerUid,
         ]);
     return res.rows.map((r) => this.mapAccount(r));
@@ -442,7 +443,8 @@ export class PgStarknetStore implements StarknetStore {
         guardian_address = $7, recovery_delay_sec = $8, pending_recovery_key = $9, recovery_eta = $10,
         recovery_expires_at = $11, tongo_pub_x = $12, tongo_pub_y = $13, tongo_key_nonce = $14,
         retired_tongo_keys = $15::jsonb, gateway_admitted = $16, can_shielded_fund = $17, can_receive = $18,
-        frozen = $19, public_balance_units = $20, tongo_nonce = $21, last_synced_block = $22, status = $23,
+        frozen = $19, public_balance_units = case when last_synced_block <= $22 then $20 else public_balance_units end,
+        tongo_nonce = $21, last_synced_block = greatest(last_synced_block, $22), status = $23,
         updated_at = to_timestamp($24)
       where id = $1 returning *`,
       [
@@ -535,8 +537,9 @@ export class PgStarknetStore implements StarknetStore {
 
   async insertOperationIdempotent(
     op: OperationRecord,
+    db: Pool | PoolClient = this.pool,
   ): Promise<{ record: OperationRecord; created: boolean }> {
-    const res = await this.pool.query(
+    const res = await db.query(
       `insert into starknet.operations (
         id, account_id, owner_uid, account_class, idempotency_key, onchain_op_id, operation_type,
         asset_contract, public_amount_units, destination_address, call_payload, outside_nonce,
@@ -559,7 +562,7 @@ export class PgStarknetStore implements StarknetStore {
       ],
     );
     if (res.rows[0]) return { record: this.mapOp(res.rows[0]), created: true };
-    const existing = await this.pool.query(
+    const existing = await db.query(
       'select * from starknet.operations where account_id = $1 and idempotency_key = $2',
       [op.accountId, op.idempotencyKey],
     );
@@ -623,8 +626,8 @@ export class PgStarknetStore implements StarknetStore {
     return this.mapOp(res.rows[0]);
   }
 
-  async listOperationsByAccount(accountId: string): Promise<OperationRecord[]> {
-    const res = await this.pool.query(
+  async listOperationsByAccount(accountId: string, db: Pool | PoolClient = this.pool): Promise<OperationRecord[]> {
+    const res = await db.query(
       'select * from starknet.operations where account_id = $1 order by created_at desc',
       [accountId],
     );
