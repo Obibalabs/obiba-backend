@@ -30,6 +30,7 @@ import { identityOf, type ObibaRequest } from '../security/request';
 import { ONECLICK } from './deposits.resolver';
 import { activeAccount, nowNs, storePreparedOp } from './payments.resolver';
 import { amount } from './validation';
+import { readSpendingPlan } from './network-draws.resolver';
 import { PersonalWithdrawalResult, toWithdrawal, type WithdrawalJson } from './personal-money.resolver';
 import { QuoteFees, QuoteView, feesOf, quoteView } from './quotes';
 
@@ -385,6 +386,8 @@ export class WithdrawalsResolver {
   ): Promise<PersonalWithdrawalResult> {
     const { uid } = identityOf(req);
     const { dest, units, originAsset, body } = await this.routeBody(uid, input, false);
+    const plan = await withUserTx(this.pool, uid, (c) => readSpendingPlan(c, input.sourceAccountId, units.toString()));
+    if (plan.status === 'DRAW_REQUIRED') return { status: 'DRAW_REQUIRED', withdrawal: null };
     await this.approvals.requirePayment(req, this.routeBinding(input), approvalJson ?? null, 'personal_withdrawal.approve');
     const res = await this.fetchQuote(body);
     const check = checkSignedQuote(res, body, { signedAssetIds: [originAsset] }, this.config.ONECLICK_QUOTE_PUBLIC_KEY);

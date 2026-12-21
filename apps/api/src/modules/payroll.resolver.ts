@@ -1,8 +1,10 @@
 import { Inject } from '@nestjs/common';
 import { Args, Context, ID, Int, Mutation, Query, Resolver } from '@nestjs/graphql';
 import { GraphQLError } from 'graphql';
+import type Redis from 'ioredis';
 import type { Pool } from 'pg';
 import { withUserTx } from '@obiba/db';
+import { publishUserEvents } from '@obiba/domain';
 import { BusinessError, RelayRejected, type PayrollDesk, type VerifiedCaller } from '@obiba/confidential';
 import {
   BusinessContact, BusinessContactInput, PaymentApproval, BusinessTreasury, MyPayroll, PayrollDraft, PayrollDraftLine, PayrollDraftRevision, PersonalContact, PersonalContactInput, RecipientInput, RecipientPreview, AcceptResult, AuditEntry, Decision, Employee, InvitationIssued, PayrollLineInput, PayrollRun, PayrollSchedule, PayrollScheduleInput, PayrollTerms,
@@ -10,7 +12,7 @@ import {
 } from '../graphql/types';
 import { appError } from '../errors';
 import { AuditService } from '../infra/audit';
-import { PG_POOL, PRIVATE_BALANCES } from '../infra/tokens';
+import { PG_POOL, PRIVATE_BALANCES, REDIS } from '../infra/tokens';
 import { Approvals } from '../security/approvals';
 import { RateLimit } from '../security/decorators';
 import { identityOf, type ObibaRequest } from '../security/request';
@@ -21,6 +23,7 @@ export class PayrollResolver {
   constructor(
     @Inject(PRIVATE_BALANCES) private readonly balances: PrivateBalances,
     @Inject(PG_POOL) private readonly pool: Pool,
+    @Inject(REDIS) private readonly redis: Redis,
     private readonly audit: AuditService,
     private readonly approvals: Approvals,
   ) {}
@@ -379,7 +382,12 @@ export class PayrollResolver {
   @Mutation(() => AcceptResult)
   @RateLimit('quote')
   async acceptInvitation(@Context('req') req: ObibaRequest, @Args('token') token: string): Promise<AcceptResult> {
-    return this.run(req, 'accept', (d, c) => d.accept(c, token));
+    const result = await this.run(req, 'accept', (d, c) => d.accept(c, token));
+    if (result.status === 'LINKED') {
+      const { uid } = identityOf(req);
+      await publishUserEvents(this.redis, [{ uid, kind: 'account', id: result.businessId ?? 'payroll', status: 'LINKED' }]);
+    }
+    return result;
   }
 
   @Mutation(() => Boolean)

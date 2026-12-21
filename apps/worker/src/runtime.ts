@@ -7,7 +7,7 @@ import Redis from 'ioredis';
 import pino, { type Logger } from 'pino';
 import type { Pool } from 'pg';
 import { createPool } from '@obiba/db';
-import { INGEST_QUEUE, MAIL_QUEUE, MAIN_QUEUE, TOPICS, killSwitchKey, UNCAPPED_USD, type KillSwitchName, type AccountCallJob, type NotifyEmailJob, type ProvisionJob, type RecoveryJob, type RelayJob } from '@obiba/domain';
+import { INGEST_QUEUE, MAIL_QUEUE, MAIN_QUEUE, TOPICS, killSwitchKey, publishUserEvents, UNCAPPED_USD, type KillSwitchName, type AccountCallJob, type NotifyEmailJob, type ProvisionJob, type RecoveryJob, type RelayJob } from '@obiba/domain';
 import { FastNearTxIndex, KmsSigner, LocalSigner, NearRpc, RedisNonceSource, StorageSponsor, TX_INDEX_URLS, type ExpectedCode, type Signer } from '@obiba/near';
 import { base58 } from '@scure/base';
 import type { WorkerConfig } from './config';
@@ -33,7 +33,8 @@ import {
   loadStarknetRelayerKey,
   starknetNetworkForChainId,
 } from '@obiba/starknet-service';
-import { StarknetWorkerLoop } from './starknet-loop';
+import { StarknetWorkerLoop, type SettledDraw } from './starknet-loop';
+import type { SettledDeposit } from '@obiba/starknet-service';
 import { Strk20WorkerLoop } from './strk20-loop';
 import { DEFAULT_SEPOLIA_USDC, RpcStarknetWithdrawalChain, StarknetWithdrawalWorker } from './starknet-withdrawals';
 import { PayrollIntentsQuoter } from './payroll-intents';
@@ -380,6 +381,8 @@ export class WorkerRuntime {
             this.log,
             this.starknetSubmitter ?? undefined,
             provisioningSigner,
+            (settled) => this.announceStarknetDeposit(settled),
+            (settled) => this.announceNetworkDraw(settled),
           )
         : null;
     if (cfg.STARKNET_PROVISIONING_CLASS_HASH && !this.starknetLoop?.provisioning) {
@@ -446,6 +449,53 @@ export class WorkerRuntime {
           },
         })
       : null;
+  }
+
+  private async announceStarknetDeposit(settled: SettledDeposit): Promise<void> {
+    const scope = settled.businessId ? 'business' : 'personal';
+    try {
+      if (settled.status === 'COMPLETED') {
+        await this.pool.query(
+          "select ops.record_notification($1, 'DEPOSIT_CONFIRMED', $2, 'Deposit completed', 'Your funds have been added to your account.', '/activity', 'deposit', $3)",
+          [settled.ownerUid, settled.depositId, scope],
+        );
+      } else {
+        await this.pool.query(
+          "select ops.record_notification($1, 'DEPOSIT_FAILED', $2, 'Deposit failed', 'Your deposit could not be completed.', '/activity', 'deposit', $3)",
+          [settled.ownerUid, settled.depositId, scope],
+        );
+      }
+      await publishUserEvents(this.redis, [
+        { uid: settled.ownerUid, kind: 'deposit', id: settled.depositId, status: settled.status },
+        { uid: settled.ownerUid, kind: 'balance', id: settled.accountId, status: settled.status },
+        {
+          uid: settled.ownerUid,
+          kind: 'notification',
+          id: settled.depositId,
+          status: settled.status === 'COMPLETED' ? 'DEPOSIT_CONFIRMED' : 'DEPOSIT_FAILED',
+        },
+      ]);
+    } catch {
+      this.log.warn({ deposit: settled.depositId }, 'Starknet deposit notice failed');
+    }
+  }
+
+  private async announceNetworkDraw(settled: SettledDraw): Promise<void> {
+    const scope = settled.businessId ? 'business' : 'personal';
+    try {
+      if (settled.state === 'FAILED') {
+        await this.pool.query(
+          "select ops.record_notification($1, 'FUNDS_UNAVAILABLE', $2, 'We could not move your money', 'Nothing left your account. Try again.', '/activity', 'deposit', $3)",
+          [settled.uid, settled.drawId, scope],
+        );
+      }
+      await publishUserEvents(this.redis, [
+        { uid: settled.uid, kind: 'balance', id: settled.drawId, status: settled.state },
+        { uid: settled.uid, kind: 'notification', id: settled.drawId, status: settled.state },
+      ]);
+    } catch {
+      this.log.warn({ draw: settled.drawId }, 'network draw notice failed');
+    }
   }
 
   private async deliverEmail(job: Job<NotifyEmailJob>): Promise<string> {

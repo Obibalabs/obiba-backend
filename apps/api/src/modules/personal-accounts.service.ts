@@ -25,6 +25,13 @@ export type PersonalTransferStatus =
   | 'CANCELLED'
   | 'RECOVERY_REQUIRED';
 
+interface NetworkFunds {
+  drawable: bigint;
+  pending: bigint;
+}
+
+const NO_NETWORK_FUNDS: NetworkFunds = { drawable: 0n, pending: 0n };
+
 export interface PersonalAccountRow {
   id: string;
   uid: string;
@@ -606,20 +613,53 @@ export class PersonalAccountsService {
     return out;
   }
 
-  private balanceFromMap(
-    row: PersonalAccountRow,
-    balances: Map<string, { posted: string; held: string; available: string }>,
-  ): PersonalAccountBalanceData | null {
-    if (row.account_type === 'CONFIDENTIAL') return null;
-    const bal = balances.get(row.id);
+  private holdsNetworkBalances(row: PersonalAccountRow): boolean {
+    return row.account_type === 'PUBLIC' && row.slot === 1 && row.status !== 'ARCHIVED';
+  }
+
+  private scaleNetworkUnits(units: bigint, decimals: number): bigint {
+    const assetDecimals = this.config.STARKNET_ASSET_DECIMALS ?? 6;
+    if (units === 0n) return 0n;
+    if (decimals >= assetDecimals) return units * 10n ** BigInt(decimals - assetDecimals);
+    return units / 10n ** BigInt(assetDecimals - decimals);
+  }
+
+  private async networkFunds(c: PoolClient, decimals: number): Promise<NetworkFunds> {
+    const res = await c.query<{ drawable_units: string; pending_units: string }>(
+      'select drawable_units, pending_units from ops.network_funds()',
+    );
+    const row = res.rows[0];
     return {
-      posted: bal?.posted ?? '0',
-      held: bal?.held ?? '0',
-      available: bal?.available ?? '0',
+      drawable: this.scaleNetworkUnits(BigInt(row?.drawable_units ?? '0'), decimals),
+      pending: this.scaleNetworkUnits(BigInt(row?.pending_units ?? '0'), decimals),
+    };
+  }
+
+  private withNetworkBalances(
+    row: PersonalAccountRow,
+    bal: { posted: string; held: string; available: string } | undefined,
+    funds: NetworkFunds,
+  ): PersonalAccountBalanceData {
+    const posted = BigInt(bal?.posted ?? '0') + funds.drawable + funds.pending;
+    const available = BigInt(bal?.available ?? '0') + funds.drawable;
+    const held = BigInt(bal?.held ?? '0') + funds.pending;
+    return {
+      posted: posted.toString(),
+      held: held.toString(),
+      available: available.toString(),
       currency: row.asset,
       decimals: row.asset_decimals,
       source: 'PUBLIC_LEDGER',
     };
+  }
+
+  private balanceFromMap(
+    row: PersonalAccountRow,
+    balances: Map<string, { posted: string; held: string; available: string }>,
+    funds: NetworkFunds = NO_NETWORK_FUNDS,
+  ): PersonalAccountBalanceData | null {
+    if (row.account_type === 'CONFIDENTIAL') return null;
+    return this.withNetworkBalances(row, balances.get(row.id), this.holdsNetworkBalances(row) ? funds : NO_NETWORK_FUNDS);
   }
 
   private async readBalance(c: PoolClient, row: PersonalAccountRow): Promise<PersonalAccountBalanceData | null> {
@@ -632,14 +672,8 @@ export class PersonalAccountsService {
         [row.id],
       )
     ).rows[0];
-    return {
-      posted: bal?.posted ?? '0',
-      held: bal?.held ?? '0',
-      available: bal?.available ?? '0',
-      currency: row.asset,
-      decimals: row.asset_decimals,
-      source: 'PUBLIC_LEDGER',
-    };
+    const funds = this.holdsNetworkBalances(row) ? await this.networkFunds(c, row.asset_decimals) : NO_NETWORK_FUNDS;
+    return this.withNetworkBalances(row, bal, funds);
   }
 
   private toAccountData(row: PersonalAccountRow, balance: PersonalAccountBalanceData | null): PersonalAccountData {
@@ -711,7 +745,8 @@ export class PersonalAccountsService {
       const occupying = allRows.filter((r) => r.status !== 'ARCHIVED');
       const visible = includeArchived ? allRows : occupying;
       const balances = await this.readBalancesBatched(c);
-      const accounts: PersonalAccountData[] = visible.map((row) => this.toAccountData(row, this.balanceFromMap(row, balances)));
+      const funds = await this.networkFunds(c, visible.find((row) => this.holdsNetworkBalances(row))?.asset_decimals ?? 6);
+      const accounts: PersonalAccountData[] = visible.map((row) => this.toAccountData(row, this.balanceFromMap(row, balances, funds)));
       const confidentialCount = occupying.filter((r) => r.account_type === 'CONFIDENTIAL').length;
       const publicCount = occupying.filter((r) => r.account_type === 'PUBLIC').length;
       return {
@@ -781,7 +816,8 @@ export class PersonalAccountsService {
         ),
       ]);
       const occupying = allRowsRes.rows.filter((r) => r.status !== 'ARCHIVED');
-      const accounts = occupying.map((row) => this.toAccountData(row, this.balanceFromMap(row, balances)));
+      const funds = await this.networkFunds(c, occupying.find((row) => this.holdsNetworkBalances(row))?.asset_decimals ?? 6);
+      const accounts = occupying.map((row) => this.toAccountData(row, this.balanceFromMap(row, balances, funds)));
       const confidentialCount = occupying.filter((r) => r.account_type === 'CONFIDENTIAL').length;
       const publicCount = occupying.filter((r) => r.account_type === 'PUBLIC').length;
       const hasMore = unifiedRes.rows.length > limit;

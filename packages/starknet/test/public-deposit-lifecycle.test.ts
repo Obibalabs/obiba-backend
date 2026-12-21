@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
 import {
   CIRCLE_SEPOLIA_USDC, EVENT_KEYS, PgStarknetStore, STARKNET_SEPOLIA_CHAIN_ID, StarknetDepositTracking,
-  splitU256, type StarknetDeploymentConfig, type StarknetEmittedEvent, type StarknetTxReceipt,
+  splitU256, type SettledDeposit, type StarknetDeploymentConfig, type StarknetEmittedEvent, type StarknetTxReceipt,
 } from '../src';
 
 const PG_URL = process.env.STARKNET_PG_TEST_URL;
@@ -133,6 +133,28 @@ describePg('Starknet public deposit lifecycle on PostgreSQL', () => {
     await tick();
     expect(await deposits.list(personalId, 5)).toMatchObject([{ id: first.id, status: 'COMPLETED', block_hash: '0xdef' }]);
     expect((await store.getAccountById(personalId))?.publicBalanceUnits).toBe(personalAmount);
+  });
+
+  test('announces each settled deposit once', async () => {
+    const tx = '0x996';
+    const shield = '0x997';
+    const settled: SettledDeposit[] = [];
+    const deposits = new StarknetDepositTracking(worker, store, chain, config, 0, () => now, async (event) => {
+      settled.push(event);
+    });
+    await deposits.record(personalId, tx, sender, 'PUBLIC_ONLY', personalAmount, true);
+    await deposits.record(businessId, shield, sender, 'DIRECT_GATEWAY', businessAmount, true);
+    receipts.set(tx, receipt(tx, personalAddress, personalAmount));
+    receipts.set(shield, receipt(shield, businessAddress, businessAmount, { executionStatus: 'REVERTED', events: [] }));
+    balances.set(personalAddress, personalAmount);
+    await tick(deposits);
+    expect(settled).toMatchObject([
+      { accountId: personalId, ownerUid: 'personal-owner', businessId: null, status: 'COMPLETED', mode: 'PUBLIC_ONLY', amountUnits: personalAmount.toString(), txHash: tx },
+      { accountId: businessId, ownerUid: 'business-owner', status: 'FAILED', failureCode: 'TRANSACTION_REVERTED', txHash: shield },
+    ]);
+
+    await tick(deposits);
+    expect(settled).toHaveLength(2);
   });
 
   test('keeps a confirmed public deposit independent of a failed shield and retries a delayed balance read', async () => {

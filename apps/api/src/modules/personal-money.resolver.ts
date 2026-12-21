@@ -17,6 +17,7 @@ import { Approvals } from '../security/approvals';
 import { RateLimit } from '../security/decorators';
 import { KillSwitch } from '../security/kill-switch';
 import { identityOf, type ObibaRequest } from '../security/request';
+import { readSpendingPlan } from './network-draws.resolver';
 import { classifyRecipient } from './recipients';
 
 const ACCOUNT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -240,6 +241,9 @@ export class PersonalMoneyResolver {
     const { uid } = identityOf(req);
     this.checkPayment(input);
     const payee = await withUserTx(this.pool, uid, (c) => this.payee(c, uid, input));
+    if (await this.drawRequired(uid, input.sourceAccountId, input.amount)) {
+      return { status: 'DRAW_REQUIRED', paymentId: null, amount: input.amount, recipientName: payee.name, recipientHandle: payee.handle };
+    }
     await this.approvals.requirePayment(req, this.paymentBinding(input, payee), approvalJson ?? null, 'personal_payment.approve');
     const out = await withUserTx(this.pool, uid, async (c) => {
       const r = await c.query<{ status: string; payment_id: string | null; created: boolean }>(
@@ -334,6 +338,11 @@ export class PersonalMoneyResolver {
     }
   }
 
+  private async drawRequired(uid: string, sourceAccountId: string, amount: string): Promise<boolean> {
+    const plan = await withUserTx(this.pool, uid, (c) => readSpendingPlan(c, sourceAccountId, amount));
+    return plan.status === 'DRAW_REQUIRED';
+  }
+
   private checkWithdrawal(input: PersonalWithdrawalInput): void {
     if (!ACCOUNT_ID.test(input.sourceAccountId)) throw appError('BAD_INPUT', 'sourceAccountId');
     if (!UNITS.test(input.amount)) throw appError('BAD_INPUT', 'amount');
@@ -365,6 +374,9 @@ export class PersonalMoneyResolver {
   ): Promise<PersonalWithdrawalResult> {
     const { uid } = identityOf(req);
     this.checkWithdrawal(input);
+    if (await this.drawRequired(uid, input.sourceAccountId, input.amount)) {
+      return { status: 'DRAW_REQUIRED', withdrawal: null };
+    }
     await this.approvals.requirePayment(req, this.withdrawalBinding(input), approvalJson ?? null, 'personal_withdrawal.approve');
     const out = await withUserTx(this.pool, uid, async (c) => {
       const r = await c.query<{ status: string; withdrawal: WithdrawalJson | null }>(
@@ -418,6 +430,9 @@ export class PersonalMoneyResolver {
   ): Promise<PersonalWithdrawalResult> {
     const { uid } = identityOf(req);
     const dest = this.checkStarknetWithdrawal(input);
+    if (await this.drawRequired(uid, input.sourceAccountId, input.amount)) {
+      return { status: 'DRAW_REQUIRED', withdrawal: null };
+    }
     await this.approvals.requirePayment(req, this.starknetWithdrawalBinding(input, dest), approvalJson ?? null, 'personal_starknet_withdrawal.approve');
     const out = await withUserTx(this.pool, uid, async (c) => {
       const r = await c.query<{ status: string; withdrawal: WithdrawalJson | null }>(

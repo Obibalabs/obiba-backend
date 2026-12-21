@@ -103,6 +103,7 @@ export class RecordStarknetDepositInput {
   @Field() amountUnits!: string;
   @Field(() => Int, { defaultValue: 0 }) eventIndex!: number;
   @Field(() => String, { defaultValue: 'DIRECT_GATEWAY' }) shieldingMode!: string;
+  @Field(() => ID, { nullable: true }) businessId!: string | null;
 }
 
 @ObjectType()
@@ -642,6 +643,8 @@ export class StarknetResolver {
     if (!sender || !txHash || BigInt(sender) === 0n || BigInt(txHash) === 0n) throw appError('BAD_INPUT', 'txHash');
     const mode = input.shieldingMode;
     if (mode !== 'PUBLIC_ONLY' && mode !== 'DIRECT_GATEWAY') throw appError('BAD_INPUT', 'shieldingMode');
+    if (input.businessId != null && !/^[0-9a-f]{24}$/.test(input.businessId)) throw appError('BAD_INPUT', 'businessId');
+    if (input.businessId != null && mode !== 'PUBLIC_ONLY') throw appError('BAD_INPUT', 'shieldingMode');
     const amount = BigInt(input.amountUnits);
     if (mode === 'DIRECT_GATEWAY') {
       try {
@@ -654,7 +657,7 @@ export class StarknetResolver {
       const account = await s.store.getAccountById(input.accountId, client);
       if (!account || account.ownerUid !== uid) throw appError('NOT_FOUND', 'accountId');
       if (!hexEquals(account.assetContract, s.config.asset.address)) throw appError('BAD_INPUT', 'accountId');
-      return s.deposits.record(account.id, txHash, sender, mode, amount, true, client);
+      return s.deposits.record(account.id, txHash, sender, mode, amount, true, client, input.businessId ?? null);
     });
     return depositView(row, row.inserted);
   }

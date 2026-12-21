@@ -11,6 +11,7 @@ import {
   StarknetReconciler,
   StarknetRelayerService,
   type RelayerSubmitter,
+  type SettledDeposit,
   type StarknetDeploymentConfig,
 } from '@obiba/starknet-service';
 
@@ -31,6 +32,14 @@ export interface StarknetLoopConfig {
   provisioning?: { classHash: string; appOrigin: string; admission?: { address: string; sponsor: string } };
 }
 
+export interface SettledDraw {
+  drawId: string;
+  uid: string;
+  state: string;
+  creditUnits: string;
+  businessId: string | null;
+}
+
 export class StarknetWorkerLoop {
   readonly store: PgStarknetStore;
   readonly chain: RpcStarknetClient;
@@ -42,11 +51,13 @@ export class StarknetWorkerLoop {
   private tickCount = 0;
 
   constructor(
-    pool: Pool,
+    private readonly pool: Pool,
     cfg: StarknetLoopConfig,
     private readonly log: Logger,
     submitter?: RelayerSubmitter,
     provisioningSubmitter?: RelayerSubmitter,
+    onDepositSettled?: (settled: SettledDeposit) => Promise<void>,
+    private readonly onDrawSettled?: (settled: SettledDraw) => Promise<void>,
   ) {
     const rate = cfg.tongoRate ?? CIRCLE_SEPOLIA_USDC.tongoRate;
     const deployment: StarknetDeploymentConfig = {
@@ -78,14 +89,32 @@ export class StarknetWorkerLoop {
           cfg.provisioning.classHash, cfg.provisioning.appOrigin, undefined, cfg.provisioning.admission)
       : null;
     this.relayer = new StarknetRelayerService(this.store, this.chain, deployment, cfg.workerId);
-    this.deposits = new StarknetDepositTracking(pool, this.store, this.chain, deployment, cfg.depositScanFromBlock);
+    this.deposits = new StarknetDepositTracking(pool, this.store, this.chain, deployment, cfg.depositScanFromBlock, undefined, onDepositSettled);
     this.reconciler = new StarknetReconciler(this.store, this.chain, this.accounts, deployment);
+  }
+
+  async settleDraws(limit = 25): Promise<SettledDraw[]> {
+    const res = await this.pool.query<{
+      draw_id: string; uid: string; state: string; credit_units: string; business_id: string | null;
+    }>('select * from ops.settle_network_draws($1)', [limit]);
+    const settled = res.rows.map((row) => ({
+      drawId: row.draw_id,
+      uid: row.uid,
+      state: row.state,
+      creditUnits: row.credit_units,
+      businessId: row.business_id,
+    }));
+    for (const draw of settled) {
+      await this.onDrawSettled?.(draw);
+    }
+    return settled;
   }
 
   async run(): Promise<void> {
     this.tickCount += 1;
     const relayerRes = await this.relayer.processBatch(20);
     const confirmRes = await this.reconciler.reconcileSubmittedOperations(30);
+    const draws = await this.settleDraws();
     if (this.tickCount % 5 === 1) {
       const treasury = await this.reconciler.reconcileTreasuryAndBypass();
       if (!treasury.healthy) {
@@ -96,13 +125,14 @@ export class StarknetWorkerLoop {
       }
       await this.reconciler.syncAllActiveBalances();
     }
-    if (relayerRes.submitted > 0 || confirmRes.confirmed > 0 || confirmRes.anomalies > 0) {
+    if (relayerRes.submitted > 0 || confirmRes.confirmed > 0 || confirmRes.anomalies > 0 || draws.length > 0) {
       this.log.info(
         {
           submitted: relayerRes.submitted,
           confirmed: confirmRes.confirmed,
           reverted: confirmRes.reverted,
           anomalies: confirmRes.anomalies,
+          draws: draws.length,
         },
         'starknet worker cycle',
       );

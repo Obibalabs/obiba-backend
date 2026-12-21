@@ -7,10 +7,23 @@ import type { StarknetStore } from './store';
 
 export type DepositMode = 'PUBLIC_ONLY' | 'DIRECT_GATEWAY';
 
+export interface SettledDeposit {
+  depositId: string;
+  accountId: string;
+  ownerUid: string;
+  businessId: string | null;
+  mode: DepositMode;
+  amountUnits: string;
+  txHash: string;
+  status: 'COMPLETED' | 'FAILED';
+  failureCode: string | null;
+}
+
 export interface TrackedDeposit {
   id: string;
   inserted: boolean;
   account_id: string;
+  business_id: string | null;
   tx_hash: string;
   sender: string;
   mode: DepositMode;
@@ -111,16 +124,18 @@ export class StarknetDepositTracking {
     private readonly config: StarknetDeploymentConfig,
     private readonly scanFromBlock?: number,
     private readonly now: () => Date = () => new Date(),
+    private readonly onSettled?: (settled: SettledDeposit) => Promise<void>,
   ) {}
 
-  async record(accountId: string, txHash: string, sender: string, mode: DepositMode, amount: bigint, submitted: boolean, db: Pool | PoolClient = this.pool) {
+  async record(accountId: string, txHash: string, sender: string, mode: DepositMode, amount: bigint, submitted: boolean,
+    db: Pool | PoolClient = this.pool, businessId: string | null = null) {
     const result = await db.query<TrackedDeposit>(
-      `insert into starknet.deposit_tracking (account_id, tx_hash, sender, mode, amount_units, submitted_at)
-       values ($1, $2, $3, $4, $5, case when $6 then $7::timestamptz end)
+      `insert into starknet.deposit_tracking (account_id, tx_hash, sender, mode, amount_units, submitted_at, business_id)
+       values ($1, $2, $3, $4, $5, case when $6 then $7::timestamptz end, $8)
        on conflict (account_id, tx_hash, sender, mode, amount_units)
        do update set submitted_at = coalesce(deposit_tracking.submitted_at, excluded.submitted_at)
        returning *, (xmax = 0) as inserted`,
-      [accountId, normalizeHex(txHash), normalizeHex(sender), mode, amount.toString(), submitted, this.now()],
+      [accountId, normalizeHex(txHash), normalizeHex(sender), mode, amount.toString(), submitted, this.now(), businessId],
     );
     return result.rows[0]!;
   }
@@ -256,7 +271,7 @@ export class StarknetDepositTracking {
         state = 'CONFIRMED';
       }
     }
-    await this.pool.query(
+    const reconciliation = await this.pool.query<{ id: string }>(
       `with reconciled as (
          update starknet.deposit_tracking set status = $4, finality_status = $5, execution_status = $6,
            block_number = $7, block_hash = $8, event_indices = $9, failure_code = $10,
@@ -266,14 +281,30 @@ export class StarknetDepositTracking {
            balance_synced_at = case when $4 = 'COMPLETED' then
              case when $11::numeric is not null then $15::timestamptz else balance_synced_at end end
          where id = $1 and attempts = $2 and status = $3 and (status not in ('COMPLETED','FAILED') or finality_status = 'ACCEPTED_ON_L2')
-         returning account_id
+         returning id, account_id
+       ), synced as (
+         update starknet.accounts a set public_balance_units = $11, last_synced_block = $12
+         from reconciled where a.id = reconciled.account_id and $11::numeric is not null
+           and (a.last_synced_block <= $12 or ($13 and a.last_synced_block = $14))
+         returning a.id
        )
-       update starknet.accounts a set public_balance_units = $11, last_synced_block = $12
-       from reconciled where a.id = reconciled.account_id and $11::numeric is not null
-         and (a.last_synced_block <= $12 or ($13 and a.last_synced_block = $14))`,
+       select id::text from reconciled`,
       [row.id, row.attempts, row.status, state, receipt?.finalityStatus ?? null, receipt?.executionStatus ?? null,
         blockNumber, blockHash, match?.indices ?? null, error, balance, balanceBlock, completed, account.lastSyncedBlock, this.now()],
     );
+    if (!this.onSettled || completed || row.status === 'FAILED') return;
+    if (reconciliation.rowCount !== 1 || (state !== 'COMPLETED' && state !== 'FAILED')) return;
+    await this.onSettled({
+      depositId: row.id,
+      accountId: row.account_id,
+      ownerUid: account.ownerUid,
+      businessId: row.business_id ?? account.businessId,
+      mode: row.mode,
+      amountUnits: row.amount_units,
+      txHash: row.tx_hash,
+      status: state,
+      failureCode: error,
+    });
   }
 }
 
