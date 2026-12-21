@@ -104,9 +104,14 @@ const Schema = z
     STARKNET_BUSINESS_CLASS_HASH: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
     STARKNET_REQUIRE_LOCKED_LEDGER: bool.optional(),
     STARKNET_ROUTING_USDC_ASSET: z.string().min(4).max(200).optional(),
+    STRK20_AGENT_URL: z.string().url().optional(),
+    STRK20_AGENT_TOKEN: z.string().min(32).max(256).optional(),
+    STRK20_POOL_CONTRACT: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
   })
   .superRefine((c, ctx) => {
     const fail = (message: string) => ctx.addIssue({ code: 'custom', message });
+    if (c.STRK20_AGENT_URL && (!c.STRK20_AGENT_TOKEN || !c.STRK20_POOL_CONTRACT)) fail('STRK20 Private Savings needs its agent token and pool');
+    if (c.STRK20_AGENT_URL && !/^https:|^http:\/\/(127\.0\.0\.1|localhost)(:|$)/.test(c.STRK20_AGENT_URL)) fail('STRK20_AGENT_URL must be loopback or https');
     const priv = [c.PRIVATE_BALANCE_DATABASE_URL, c.PRIVATE_BALANCE_BRIDGE_DATABASE_URL, c.PRIVATE_BALANCE_NETWORK, c.PRIVATE_BALANCE_RPC_URL,
       c.PRIVATE_BALANCE_TOKEN, c.PRIVATE_BALANCE_AUDITOR, c.PRIVATE_BALANCE_GROUP, c.PRIVATE_BALANCE_VIEW_ACCOUNT];
     if (priv.some((v) => v !== undefined) && priv.some((v) => v === undefined)) fail('private balances need every PRIVATE_BALANCE_* setting');

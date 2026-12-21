@@ -4,8 +4,8 @@ import { Args, Context, Field, ID, InputType, Int, Mutation, ObjectType, Query, 
 import type { Pool } from 'pg';
 import { withUserTx } from '@obiba/db';
 import {
-  hexEquals, savingsKeyAuthorization, savingsWebAuthnSignature, STARKNET_SEPOLIA_CHAIN_ID, validateAssetAmount,
-  type TrackedDeposit,
+  hexEquals, savingsKeyAuthorization, savingsWebAuthnSignature, STARKNET_SEPOLIA_CHAIN_ID, Strk20AgentClient,
+  validateAssetAmount, type TrackedDeposit,
 } from '@obiba/starknet-service';
 import {
   normalizeStarknetAddress,
@@ -19,6 +19,8 @@ import { PG_POOL } from '../infra/tokens';
 import { RateLimit } from '../security/decorators';
 import { identityOf, type ObibaRequest } from '../security/request';
 import { StarknetBackendService } from './starknet.service';
+
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 @ObjectType()
 export class StarknetConfigView {
@@ -104,6 +106,24 @@ export class RecordStarknetDepositInput {
 }
 
 @ObjectType()
+export class Strk20SavingsActivityView {
+  @Field(() => ID) id!: string;
+  @Field() direction!: string;
+  @Field() amountUnits!: string;
+  @Field() status!: string;
+  @Field(() => String, { nullable: true }) txHash!: string | null;
+  @Field() updatedAt!: string;
+}
+
+@ObjectType()
+export class Strk20SavingsStateView {
+  @Field(() => String, { nullable: true }) availableUnits!: string | null;
+  @Field(() => String, { nullable: true }) pendingUnits!: string | null;
+  @Field(() => String, { nullable: true }) verifiedAt!: string | null;
+  @Field(() => [Strk20SavingsActivityView]) activity!: Strk20SavingsActivityView[];
+}
+
+@ObjectType()
 export class StarknetSavingsSetupView {
   @Field() credentialId!: string;
   @Field() prfSalt!: string;
@@ -173,6 +193,94 @@ function depositView(row: TrackedDeposit, inserted = false): StarknetDepositResu
   };
 }
 
+@ObjectType()
+export class Strk20CustodyView {
+  @Field() viewingKeyPublic!: string;
+  @Field(() => Boolean, { nullable: true }) compatible!: boolean | null;
+}
+
+@InputType()
+export class Strk20ViewingKeyInput {
+  @Field(() => ID) accountId!: string;
+  @Field() epk!: string;
+  @Field() iv!: string;
+  @Field() ct!: string;
+}
+
+@InputType()
+export class Strk20OperationInput {
+  @Field(() => ID) accountId!: string;
+  @Field() direction!: string;
+  @Field() amountUnits!: string;
+  @Field() requestKey!: string;
+  @Field() maxGasFee!: string;
+  @Field() maxPoolFee!: string;
+  @Field(() => ID, { nullable: true }) recipientAccountId?: string;
+}
+
+@ObjectType()
+export class Strk20OperationView {
+  @Field(() => ID) operationId!: string;
+  @Field() expiresAt!: string;
+  @Field(() => Int) noteCount!: number;
+}
+
+@ObjectType()
+export class Strk20ResourceBoundView {
+  @Field() name!: string;
+  @Field() maxAmount!: string;
+  @Field() maxPricePerUnit!: string;
+}
+
+@ObjectType()
+export class Strk20TransactionView {
+  @Field() senderAddress!: string;
+  @Field(() => [String]) calldata!: string[];
+  @Field() nonce!: string;
+  @Field(() => [String]) proofFacts!: string[];
+  @Field(() => [Strk20ResourceBoundView]) bounds!: Strk20ResourceBoundView[];
+}
+
+@ObjectType()
+export class Strk20ApprovalView {
+  @Field() requestId!: string;
+  @Field(() => ID) operationId!: string;
+  @Field() stage!: string;
+  @Field() digest!: string;
+  @Field() account!: string;
+  @Field(() => String, { nullable: true }) recipient!: string | null;
+  @Field() asset!: string;
+  @Field() direction!: string;
+  @Field() amountUnits!: string;
+  @Field() maxGasFee!: string;
+  @Field(() => String, { nullable: true }) maxPoolFee!: string | null;
+  @Field(() => Strk20TransactionView) transaction!: Strk20TransactionView;
+}
+
+@InputType()
+export class Strk20ApprovalInput {
+  @Field() digest!: string;
+  @Field(() => [String]) signature!: string[];
+}
+
+@InputType()
+export class Strk20AutoShieldInput {
+  @Field(() => ID) accountId!: string;
+  @Field() enabled!: boolean;
+  @Field() minUnits!: string;
+  @Field() maxUnits!: string;
+  @Field() maxGasFee!: string;
+  @Field() maxPoolFee!: string;
+}
+
+@ObjectType()
+export class Strk20AutoShieldView {
+  @Field() autoShield!: boolean;
+  @Field() minUnits!: string;
+  @Field() maxUnits!: string;
+  @Field(() => Int) pendingCount!: number;
+}
+
 @Resolver()
 export class StarknetResolver {
   constructor(
@@ -181,6 +289,8 @@ export class StarknetResolver {
     @Inject(APP_CONFIG) private readonly config: AppConfig,
     private readonly audit: AuditService,
   ) {}
+
+  private strk20Client: Strk20AgentClient | null = null;
 
   private env(): PayoutEnvironment {
     return this.config.NEAR_NETWORK === 'mainnet' ? 'mainnet' : 'testnet';
@@ -477,6 +587,33 @@ export class StarknetResolver {
     });
   }
 
+  @Query(() => Strk20SavingsStateView)
+  @RateLimit('money')
+  async strk20SavingsState(
+    @Context('req') req: ObibaRequest,
+    @Args('accountId', { type: () => ID }) accountId: string,
+  ): Promise<Strk20SavingsStateView> {
+    const { uid } = identityOf(req);
+    const s = this.starknet.requireEnabled();
+    if (this.env() !== 'testnet' || !hexEquals(s.config.chainId, STARKNET_SEPOLIA_CHAIN_ID)) throw appError('NOT_FOUND', 'accountId');
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(accountId)) {
+      throw appError('NOT_FOUND', 'accountId');
+    }
+    return withUserTx(this.pool, uid, async (client) => {
+      const { rows: [balance] } = await client.query<{
+        available_units: string | null; pending_units: string | null; verified_at: Date | null;
+      }>('select * from starknet.strk20_savings_balance($1)', [accountId]);
+      if (!balance) throw appError('NOT_FOUND', 'accountId');
+      const { rows } = await client.query<{
+        id: string; direction: string; amount_units: string; state: string; tx_hash: string | null; updated_at: Date;
+      }>('select * from starknet.strk20_savings_history($1)', [accountId]);
+      return { availableUnits: balance.available_units, pendingUnits: balance.pending_units,
+        verifiedAt: balance.verified_at?.toISOString() ?? null,
+        activity: rows.map((row) => ({ id: row.id, direction: row.direction, amountUnits: row.amount_units,
+          status: row.state, txHash: row.tx_hash, updatedAt: row.updated_at.toISOString() })) };
+    });
+  }
+
   @Query(() => [StarknetDepositResult])
   async starknetDeposits(
     @Context('req') req: ObibaRequest,
@@ -520,5 +657,201 @@ export class StarknetResolver {
       return s.deposits.record(account.id, txHash, sender, mode, amount, true, client);
     });
     return depositView(row, row.inserted);
+  }
+
+  private strk20Agent(): Strk20AgentClient {
+    if (this.env() !== 'testnet' || !this.config.STRK20_AGENT_URL || !this.config.STRK20_AGENT_TOKEN) {
+      throw appError('NOT_FOUND', 'accountId');
+    }
+    this.strk20Client ??= new Strk20AgentClient(this.config.STRK20_AGENT_URL, this.config.STRK20_AGENT_TOKEN);
+    return this.strk20Client;
+  }
+
+  private async strk20Account(uid: string, accountId: string) {
+    const s = this.starknet.requireEnabled();
+    if (!hexEquals(s.config.chainId, STARKNET_SEPOLIA_CHAIN_ID)) throw appError('NOT_FOUND', 'accountId');
+    return withUserTx(this.pool, uid, async (client) => {
+      const account = await s.store.getAccountById(accountId, client);
+      if (!account || account.ownerUid !== uid || account.accountClass !== 'PERSONAL') throw appError('NOT_FOUND', 'accountId');
+      if (!hexEquals(account.assetContract, s.config.asset.address)) throw appError('NOT_FOUND', 'accountId');
+      return account;
+    });
+  }
+
+  @Query(() => Strk20CustodyView)
+  async strk20Custody(@Context('req') req: ObibaRequest): Promise<Strk20CustodyView> {
+    identityOf(req);
+    const health = await this.strk20Agent().health();
+    if (health.status !== 'ok' || !health.viewingKeyPublic) throw appError('SERVICE_PAUSED', 'savings');
+    return { viewingKeyPublic: health.viewingKeyPublic, compatible: health.compatible };
+  }
+
+  @Mutation(() => Boolean)
+  @RateLimit('money')
+  async submitStrk20ViewingKey(
+    @Context('req') req: ObibaRequest,
+    @Args('input') input: Strk20ViewingKeyInput,
+  ): Promise<boolean> {
+    const { uid } = identityOf(req);
+    const account = await this.strk20Account(uid, input.accountId);
+    const { accepted } = await this.strk20Agent()
+      .sealViewingKey(account.smartAccountAddress, { epk: input.epk, iv: input.iv, ct: input.ct });
+    return accepted === true;
+  }
+
+  @Mutation(() => Strk20OperationView)
+  @RateLimit('money')
+  async prepareStrk20Operation(
+    @Context('req') req: ObibaRequest,
+    @Args('input') input: Strk20OperationInput,
+  ): Promise<Strk20OperationView> {
+    const { uid } = identityOf(req);
+    const direction = input.direction;
+    if (direction !== 'SHIELD' && direction !== 'TRANSFER' && direction !== 'WITHDRAW') throw appError('BAD_INPUT', 'direction');
+    for (const value of [input.amountUnits, input.maxGasFee, input.maxPoolFee]) {
+      if (!/^\d{1,38}$/.test(value)) throw appError('BAD_INPUT', 'amountUnits');
+    }
+    if (BigInt(input.amountUnits) <= 0n) throw appError('BAD_INPUT', 'amountUnits');
+    if (!uuidPattern.test(input.requestKey)) throw appError('BAD_INPUT', 'requestKey');
+    if ((direction === 'TRANSFER') !== Boolean(input.recipientAccountId)) throw appError('BAD_INPUT', 'recipientAccountId');
+    const account = await this.strk20Account(uid, input.accountId);
+    if (input.recipientAccountId) {
+      if (!uuidPattern.test(input.recipientAccountId) || input.recipientAccountId === account.id) {
+        throw appError('BAD_INPUT', 'recipientAccountId');
+      }
+    }
+    const prepared = await this.strk20Agent().prepare({
+      uid,
+      accountId: account.id,
+      requestKey: input.requestKey,
+      direction,
+      amountUnits: BigInt(input.amountUnits),
+      maxGasFee: BigInt(input.maxGasFee),
+      maxPoolFee: BigInt(input.maxPoolFee),
+      recipientId: input.recipientAccountId,
+    });
+    await this.audit.record({
+      actor: uid, action: 'starknet.strk20.prepare', target: account.id, outcome: 'ALLOWED',
+      details: { direction, operationId: prepared.operationId },
+    });
+    return {
+      operationId: prepared.operationId,
+      expiresAt: prepared.expiresAt,
+      noteCount: prepared.notes?.length ?? 0,
+    };
+  }
+
+  @Query(() => Strk20ApprovalView, { nullable: true })
+  async strk20Approval(@Context('req') req: ObibaRequest): Promise<Strk20ApprovalView | null> {
+    const { uid } = identityOf(req);
+    const { challenge } = await this.strk20Agent().approvalChallenge(uid);
+    if (!challenge) return null;
+    return {
+      requestId: challenge.requestId,
+      operationId: challenge.operationId,
+      stage: challenge.stage,
+      digest: challenge.digest,
+      account: challenge.account,
+      recipient: challenge.recipient,
+      asset: challenge.asset,
+      direction: challenge.direction,
+      amountUnits: challenge.amountUnits,
+      maxGasFee: challenge.maxGasFee,
+      maxPoolFee: challenge.maxPoolFee ?? null,
+      transaction: {
+        senderAddress: challenge.transaction.senderAddress,
+        calldata: challenge.transaction.calldata,
+        nonce: challenge.transaction.nonce,
+        proofFacts: challenge.transaction.proofFacts,
+        bounds: (['l1_gas', 'l1_data_gas', 'l2_gas'] as const).map((name) => ({
+          name,
+          maxAmount: challenge.transaction.resourceBounds[name].max_amount,
+          maxPricePerUnit: challenge.transaction.resourceBounds[name].max_price_per_unit,
+        })),
+      },
+    };
+  }
+
+  @Mutation(() => Boolean)
+  @RateLimit('money')
+  async approveStrk20Operation(
+    @Context('req') req: ObibaRequest,
+    @Args('input') input: Strk20ApprovalInput,
+  ): Promise<boolean> {
+    const { uid } = identityOf(req);
+    if (!/^0x[0-9a-fA-F]{1,64}$/.test(input.digest)) throw appError('BAD_INPUT', 'digest');
+    const signature = savingsWebAuthnSignature(input.signature);
+    const { accepted } = await this.strk20Agent().approve(uid, input.digest, signature);
+    return accepted === true;
+  }
+
+  @Mutation(() => Boolean)
+  @RateLimit('money')
+  async declineStrk20Operation(@Context('req') req: ObibaRequest): Promise<boolean> {
+    const { uid } = identityOf(req);
+    const { denied } = await this.strk20Agent().deny(uid);
+    return denied === true;
+  }
+
+  @Mutation(() => Boolean)
+  @RateLimit('money')
+  async executeStrk20Operation(
+    @Context('req') req: ObibaRequest,
+    @Args('operationId', { type: () => ID }) operationId: string,
+  ): Promise<boolean> {
+    const { uid } = identityOf(req);
+    if (!uuidPattern.test(operationId)) throw appError('BAD_INPUT', 'operationId');
+    const agent = this.strk20Agent();
+    void agent.execute(operationId, uid).catch(() => undefined);
+    await this.audit.record({ actor: uid, action: 'starknet.strk20.execute', target: operationId, outcome: 'ALLOWED' });
+    return true;
+  }
+
+  @Mutation(() => Boolean)
+  @RateLimit('money')
+  async setStrk20AutoShield(
+    @Context('req') req: ObibaRequest,
+    @Args('input') input: Strk20AutoShieldInput,
+  ): Promise<boolean> {
+    const { uid } = identityOf(req);
+    for (const value of [input.minUnits, input.maxUnits, input.maxGasFee, input.maxPoolFee]) {
+      if (!/^\d{1,38}$/.test(value)) throw appError('BAD_INPUT', 'minUnits');
+    }
+    if (BigInt(input.minUnits) <= 0n || BigInt(input.maxUnits) < BigInt(input.minUnits)) throw appError('BAD_INPUT', 'minUnits');
+    const account = await this.strk20Account(uid, input.accountId);
+    const saved = await withUserTx(this.pool, uid, async (client) => {
+      const { rows: [row] } = await client.query<{ saved: boolean }>(
+        'select starknet.set_strk20_auto_shield($1, $2, $3, $4, $5, $6) as saved',
+        [account.id, input.enabled, input.minUnits, input.maxUnits, input.maxGasFee, input.maxPoolFee],
+      );
+      return row?.saved === true;
+    });
+    if (!saved) throw appError('BAD_INPUT', 'accountId');
+    await this.audit.record({
+      actor: uid, action: 'starknet.strk20.autoshield', target: account.id, outcome: 'ALLOWED',
+      details: { enabled: input.enabled },
+    });
+    return true;
+  }
+
+  @Query(() => Strk20AutoShieldView)
+  async strk20AutoShieldState(
+    @Context('req') req: ObibaRequest,
+    @Args('accountId', { type: () => ID }) accountId: string,
+  ): Promise<Strk20AutoShieldView> {
+    const { uid } = identityOf(req);
+    if (!uuidPattern.test(accountId)) throw appError('NOT_FOUND', 'accountId');
+    return withUserTx(this.pool, uid, async (client) => {
+      const { rows: [row] } = await client.query<{
+        auto_shield: boolean; min_units: string; max_units: string; pending_count: number;
+      }>('select * from starknet.strk20_auto_shield_state($1)', [accountId]);
+      if (!row) throw appError('NOT_FOUND', 'accountId');
+      return {
+        autoShield: row.auto_shield,
+        minUnits: row.min_units,
+        maxUnits: row.max_units,
+        pendingCount: row.pending_count,
+      };
+    });
   }
 }

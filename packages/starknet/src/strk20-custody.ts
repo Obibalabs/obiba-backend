@@ -1,0 +1,114 @@
+import { createDecipheriv, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync } from 'node:crypto';
+
+const KEY_INFO = Buffer.from('obiba-strk20-viewing-key', 'utf8');
+const X25519_SPKI_PREFIX = Buffer.from('302a300506032b656e032100', 'hex');
+const base64 = /^[A-Za-z0-9+/]+={0,2}$/;
+
+export type Strk20Envelope = { epk: string; iv: string; ct: string };
+export type Strk20ApprovalRequest = { digest: string; [field: string]: unknown };
+
+function decodeBase64(value: unknown, bytes: number): Buffer {
+  if (typeof value !== 'string' || !base64.test(value)) throw new Error('Invalid envelope');
+  const buffer = Buffer.from(value, 'base64');
+  if (buffer.length !== bytes) throw new Error('Invalid envelope');
+  return buffer;
+}
+
+export function createStrk20Vault() {
+  const { publicKey, privateKey } = generateKeyPairSync('x25519');
+  const agentPublic = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32);
+  const entries = new Map<string, { bytes: Buffer; expiresAt: number }>();
+  const expire = () => {
+    const now = Date.now();
+    for (const [address, entry] of entries) {
+      if (entry.expiresAt <= now) {
+        entry.bytes.fill(0);
+        entries.delete(address);
+      }
+    }
+  };
+  return {
+    publicKey: agentPublic.toString('base64'),
+    seal(address: string, envelope: Partial<Strk20Envelope>, ttlMs: number) {
+      expire();
+      if (!address) throw new Error('Invalid envelope');
+      const ephemeral = decodeBase64(envelope.epk, 32);
+      const iv = decodeBase64(envelope.iv, 12);
+      const sealed = decodeBase64(envelope.ct, 48);
+      const shared = diffieHellman({
+        privateKey,
+        publicKey: createPublicKey({
+          key: Buffer.concat([X25519_SPKI_PREFIX, ephemeral]),
+          format: 'der',
+          type: 'spki',
+        }),
+      });
+      const secret = Buffer.from(hkdfSync('sha256', shared, Buffer.concat([ephemeral, agentPublic]), KEY_INFO, 32));
+      shared.fill(0);
+      try {
+        const decipher = createDecipheriv('aes-256-gcm', secret, iv);
+        decipher.setAuthTag(sealed.subarray(32));
+        const bytes = Buffer.concat([decipher.update(sealed.subarray(0, 32)), decipher.final()]);
+        if (bytes.length !== 32) throw new Error('Invalid envelope');
+        const existing = entries.get(address);
+        if (existing) existing.bytes.fill(0);
+        entries.set(address, { bytes, expiresAt: Date.now() + ttlMs });
+      } finally {
+        secret.fill(0);
+      }
+    },
+    take(address: string): Uint8Array {
+      expire();
+      const entry = entries.get(address);
+      if (!entry) throw new Error('STRK20 viewing key unavailable');
+      return Uint8Array.from(entry.bytes);
+    },
+    release(address: string) {
+      const entry = entries.get(address);
+      if (entry) {
+        entry.bytes.fill(0);
+        entries.delete(address);
+      }
+    },
+    clear() {
+      for (const [, entry] of entries) entry.bytes.fill(0);
+      entries.clear();
+    },
+  };
+}
+
+export function createStrk20Approvals(timeoutMs: number) {
+  type Entry = {
+    challenge: Strk20ApprovalRequest;
+    resolve: (signature: string[]) => void;
+    reject: (error: Error) => void;
+  };
+  const pending = new Map<string, Entry>();
+  return {
+    list(userId: string): Strk20ApprovalRequest | null {
+      return pending.get(userId)?.challenge ?? null;
+    },
+    request(userId: string, challenge: Strk20ApprovalRequest): Promise<string[]> {
+      pending.get(userId)?.reject(new Error('STRK20 approval superseded'));
+      return new Promise<string[]>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pending.delete(userId);
+          reject(new Error('STRK20 approval timed out'));
+        }, timeoutMs);
+        pending.set(userId, {
+          challenge,
+          resolve: (signature) => { clearTimeout(timer); pending.delete(userId); resolve(signature); },
+          reject: (error) => { clearTimeout(timer); pending.delete(userId); reject(error); },
+        });
+      });
+    },
+    approve(userId: string, digest: string, signature: string[]) {
+      const entry = pending.get(userId);
+      if (!entry || entry.challenge.digest !== digest) throw new Error('STRK20 approval unavailable');
+      entry.resolve(signature);
+    },
+    deny(userId: string) {
+      pending.get(userId)?.reject(new Error('STRK20 approval declined'));
+    },
+  };
+}

@@ -34,6 +34,7 @@ import {
   starknetNetworkForChainId,
 } from '@obiba/starknet-service';
 import { StarknetWorkerLoop } from './starknet-loop';
+import { Strk20WorkerLoop } from './strk20-loop';
 import { DEFAULT_SEPOLIA_USDC, RpcStarknetWithdrawalChain, StarknetWithdrawalWorker } from './starknet-withdrawals';
 import { PayrollIntentsQuoter } from './payroll-intents';
 
@@ -100,6 +101,8 @@ export class WorkerRuntime {
   private starknetTimer: NodeJS.Timeout | null = null;
   private readonly starknetSubmitter: AccountRelayerSubmitter | null;
   private readonly starknetLoop: StarknetWorkerLoop | null;
+  private strk20Timer: NodeJS.Timeout | null = null;
+  private readonly strk20Loop: Strk20WorkerLoop | null;
   private readonly starknetWithdrawals: StarknetWithdrawalWorker | null;
   private readonly payrollIntentsQuoter: PayrollIntentsQuoter | null;
   private readonly pruner: PayPruner;
@@ -382,6 +385,27 @@ export class WorkerRuntime {
     if (cfg.STARKNET_PROVISIONING_CLASS_HASH && !this.starknetLoop?.provisioning) {
       throw new Error('Starknet provisioning requires a funded relayer and chain configuration');
     }
+    this.strk20Loop =
+      cfg.STRK20_AGENT_URL && cfg.STRK20_AGENT_TOKEN && cfg.STARKNET_RPC_URL && cfg.STRK20_WITNESS_RPC_URL &&
+      cfg.STRK20_PROVER_URL && cfg.STRK20_POOL_CONTRACT && cfg.STRK20_POOL_CLASS_HASH &&
+      cfg.STRK20_PROVER_RELEASE && cfg.STRK20_PROVER_GIT_SHA && cfg.STRK20_PROVER_CIRCUIT_REVISION
+        ? new Strk20WorkerLoop(
+            this.pool,
+            {
+              agentUrl: cfg.STRK20_AGENT_URL,
+              agentToken: cfg.STRK20_AGENT_TOKEN,
+              rpcUrl: cfg.STARKNET_RPC_URL,
+              witnessRpcUrl: cfg.STRK20_WITNESS_RPC_URL,
+              proverUrl: cfg.STRK20_PROVER_URL,
+              poolAddress: cfg.STRK20_POOL_CONTRACT,
+              poolClassHash: cfg.STRK20_POOL_CLASS_HASH,
+              proverRelease: cfg.STRK20_PROVER_RELEASE,
+              proverGitSha: cfg.STRK20_PROVER_GIT_SHA,
+              proverCircuitRevision: cfg.STRK20_PROVER_CIRCUIT_REVISION,
+            },
+            this.log,
+          )
+        : null;
     this.starknetWithdrawals =
       this.starknetLoop && cfg.STARKNET_FUNDER_ADDRESS && cfg.STARKNET_RPC_URL
         ? new StarknetWithdrawalWorker(
@@ -629,6 +653,20 @@ export class WorkerRuntime {
       }
       this.starknetTimer = setInterval(() => void starknetTick(), this.cfg.STARKNET_INTERVAL_MS);
     }
+    const strk20Tick = async () => {
+      try {
+        const leader = await this.redis.set('lock:strk20-loop', process.pid.toString(), 'PX', this.cfg.STRK20_INTERVAL_MS * 6, 'NX');
+        if (leader !== 'OK') return;
+        try {
+          await this.strk20Loop?.run();
+        } finally {
+          await this.redis.del('lock:strk20-loop');
+        }
+      } catch (err) {
+        this.log.error({ err: (err as Error).message.slice(0, 120) }, 'strk20 loop failed');
+      }
+    };
+    if (this.strk20Loop) this.strk20Timer = setInterval(() => void strk20Tick(), this.cfg.STRK20_INTERVAL_MS);
   }
 
   async stop(): Promise<void> {
@@ -642,6 +680,7 @@ export class WorkerRuntime {
     if (this.stellarWithdrawTimer) clearInterval(this.stellarWithdrawTimer);
     if (this.depositRouteTimer) clearInterval(this.depositRouteTimer);
     if (this.starknetTimer) clearInterval(this.starknetTimer);
+    if (this.strk20Timer) clearInterval(this.strk20Timer);
     if (this.starknetDepositTimer) clearInterval(this.starknetDepositTimer);
     if (this.starknetDepositRecoveryTimer) clearInterval(this.starknetDepositRecoveryTimer);
     if (this.starknetProvisioningTimer) clearInterval(this.starknetProvisioningTimer);

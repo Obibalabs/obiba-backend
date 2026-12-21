@@ -59,6 +59,11 @@ export class StarknetReconciler {
         pending += 1;
         continue;
       }
+      if (!hexEquals(receipt.transactionHash, op.txHash)) {
+        anomalies += 1;
+        pending += 1;
+        continue;
+      }
 
       const account = await this.store.getAccountById(op.accountId);
       const expected = expectedEventForOperation(op.operationType, {

@@ -1,0 +1,85 @@
+import service from '../dist/index.js';
+import { loadStrk20Discovery } from './discovery.mjs';
+import { loadStrk20Execution, submitStrk20Allowance } from './execution.mjs';
+import { makeStrk20PrivateCompiler } from './compiler.mjs';
+import { makeStrk20DiscoveryRpc, makeStrk20Submission } from './rpc.mjs';
+
+const { RpcStarknetClient, Strk20Operations, Strk20SepoliaPool, Strk20SepoliaProver, Strk20SubmissionRecovery,
+  resolveStrk20Pool, strk20Felt, strk20Pool } = service;
+const officialPoolStartBlock = 8_271_125;
+
+export async function createStrk20SavingsRuntime(config) {
+  const { rpcUrls, workerPool, sdkDirectory, accountClassHash, resourceBounds, proverEndpoint, proverAuthorize,
+    compilerEndpoint, compilerAuthorize, viewingKey, passkeyApproval, screener = null } = config;
+  const proofBlockWaitMs = config.proofBlockWaitMs ?? 180_000;
+  const proofBlockPollMs = config.proofBlockPollMs ?? 15_000;
+  const pool = config.pool ? strk20Pool(config.pool.address, config.pool.classHash) : resolveStrk20Pool();
+  if (screener && strk20Felt(screener.poolAddress) !== pool.address) throw new Error('STRK20 screening unavailable');
+  const poolStartBlock = config.poolStartBlock ?? officialPoolStartBlock;
+  if (process.versions.node.split('.')[0] !== '24' || config.network !== 'starknet-sepolia' ||
+      !Array.isArray(rpcUrls) || rpcUrls.length !== 2 || !workerPool || typeof viewingKey !== 'function' ||
+      typeof passkeyApproval !== 'function' || typeof proverAuthorize !== 'function' || typeof compilerAuthorize !== 'function') {
+    throw new Error('STRK20 Sepolia access unavailable');
+  }
+  const operations = new Strk20Operations(workerPool);
+  const peers = rpcUrls.map((url) => new RpcStarknetClient(url));
+  const chain = new Strk20SepoliaPool(...peers, pool);
+  const recovery = new Strk20SubmissionRecovery(...peers, pool);
+  const prover = new Strk20SepoliaProver(proverEndpoint, proverAuthorize, fetch, pool);
+  const privateCompiler = makeStrk20PrivateCompiler(compilerEndpoint, compilerAuthorize, fetch, pool);
+  const submission = makeStrk20Submission(...rpcUrls, resourceBounds, pool);
+  const [discovery, execute] = await Promise.all([
+    loadStrk20Discovery(sdkDirectory, ...rpcUrls.map((url) => makeStrk20DiscoveryRpc(url, pool)), pool),
+    loadStrk20Execution(sdkDirectory),
+  ]);
+  async function withViewingKey(accountAddress, use) {
+    const bytes = await viewingKey(accountAddress);
+    if (!(bytes instanceof Uint8Array) || bytes.length !== 32) throw new Error('STRK20 viewing key unavailable');
+    try {
+      return await use(bytes);
+    } finally {
+      bytes.fill(0);
+    }
+  }
+  const discover = (accountAddress, block) => withViewingKey(accountAddress,
+    (viewingKeyBytes) => discovery({ accountAddress, viewingKeyBytes, block, poolStartBlock }));
+  async function proofBlock(accountId, maximumFee) {
+    const floor = await operations.proofFloor(accountId);
+    const deadline = Date.now() + proofBlockWaitMs;
+    for (;;) {
+      const current = await chain.inspectDeployment();
+      const at = current.blockNumber - 10;
+      if (at > floor) {
+        const hash = await peers[0].getBlockHashAt(at);
+        if (!hash) throw new Error('STRK20 proof block unavailable');
+        return chain.verifyProofBlock(at, hash, maximumFee);
+      }
+      if (Date.now() >= deadline) throw new Error('STRK20 proof block unavailable');
+      await new Promise((resolve) => setTimeout(resolve, proofBlockPollMs));
+    }
+  }
+  return {
+    async prepare(intent) {
+      const block = await proofBlock(intent.accountId, intent.maxPoolFee);
+      if (intent.direction !== 'SHIELD') await operations.refreshNotes(intent.accountId, intent.uid, block, discover);
+      return operations.reserve(intent, block);
+    },
+    approveAllowance: (operationId, userId, asset) => submitStrk20Allowance({
+      operationId, userId, accountClassHash, asset, operations, chain, submission, pool,
+      authorize: (challenge) => passkeyApproval(userId, challenge),
+    }),
+    async execute(operationId, userId) {
+      const { intent, account } = await operations.openExecution(operationId, userId, accountClassHash);
+      const block = await proofBlock(intent.accountId, intent.maxPoolFee);
+      return withViewingKey(account.address, (viewingKeyBytes) => execute({ operationId, userId, accountClassHash, viewingKeyBytes,
+        proofBlock: block, discovery, poolStartBlock, chain, prover, operations, privateCompiler, submission, pool, screener,
+        authorize: (challenge) => passkeyApproval(userId, challenge),
+      }));
+    },
+    async refresh(accountId, uid, maximumFee) {
+      const block = await proofBlock(accountId, maximumFee);
+      await operations.refreshNotes(accountId, uid, block, discover);
+    },
+    reconcile: () => operations.runReconciliationBatch(chain, discover, recovery),
+  };
+}

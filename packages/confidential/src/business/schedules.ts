@@ -269,12 +269,12 @@ export class PayrollSchedules {
     const r: ScheduleRule = { ...input, frequency: input.frequency as Frequency, intervalCount: input.intervalCount ?? null, intervalUnit: (input.intervalUnit ?? null) as IntervalUnit | null };
     return this.team.tx(async (c) => {
       await this.team.require(c, businessId, caller, 'payroll.prepare');
-      await c.query('SELECT 1 FROM businesses WHERE id = $1 FOR UPDATE', [businessId]);
+      const business = await c.query('SELECT payroll_approvals FROM businesses WHERE id = $1 FOR UPDATE', [businessId]);
       const timezone = await this.timezone(c, businessId);
       const problem = checkRule(r, this.today(timezone));
       if (problem) throw new BusinessError('INVALID_SCHEDULE', PROBLEMS[problem]!, problem);
       const lines = await this.checkLines(c, businessId, input);
-      const approvalCfg = await this.checkApprovals(c, businessId, input);
+      const approvalCfg = await this.checkApprovals(c, businessId, input, caller.uid, Number(business.rows[0]?.payroll_approvals) >= 2);
       const values = [businessId, r.frequency, r.firstPayDate, r.monthLast, timezone, r.prepareDays, r.approveDays, r.endsOn, r.maxPayments, caller.uid, this.now(), r.intervalCount, r.intervalUnit];
       if (version === null) {
         const inserted = await c.query(
@@ -334,6 +334,8 @@ export class PayrollSchedules {
     c: PoolClient,
     businessId: string,
     input: Pick<ScheduleInput, 'requiredApprovals' | 'approverUids'>,
+    makerUid: string,
+    independent: boolean,
   ): Promise<{ requiredApprovals: number; approverUids: string[] }> {
     const eligible = new Set(await this.team.recipients(c, businessId, APPROVER_ROLES));
     const rawUids = (input.approverUids ?? []).map((u) => u.trim());
@@ -347,10 +349,14 @@ export class PayrollSchedules {
     if (!Number.isInteger(required) || required < 1 || required > 10) {
       throw new BusinessError('INVALID_INPUT', 'Choose how many approvals are required');
     }
+    if (independent || required > 1) {
+      eligible.delete(makerUid);
+      if (rawUids.includes(makerUid)) throw new BusinessError('SAME_PERSON', 'Someone else must approve a schedule you saved');
+    }
     if (rawUids.length > 0 && required > rawUids.length) {
       throw new BusinessError('INVALID_INPUT', 'Select at least as many approvers as required');
     }
-    if (rawUids.length === 0 && required > Math.max(eligible.size, 1)) {
+    if (rawUids.length === 0 && required > eligible.size) {
       throw new BusinessError('INVALID_INPUT', 'Not enough authorized approvers on your team');
     }
     return { requiredApprovals: required, approverUids: rawUids };
@@ -401,6 +407,10 @@ export class PayrollSchedules {
       }
       const requiredApprovals = Number(row.required_approvals ?? 1);
       const approverUids: string[] = Array.isArray(row.approver_uids) ? (row.approver_uids as string[]) : [];
+      const selfApprove = this.policy
+        ? (await this.policy.approvalPolicy(c, businessId, row.updated_by)).selfApprove
+        : Number((await c.query('SELECT payroll_approvals FROM businesses WHERE id = $1', [businessId])).rows[0]?.payroll_approvals ?? 1) < 2;
+      const independent = requiredApprovals > 1 || !selfApprove;
       if (approverUids.length > 0 && !approverUids.includes(caller.uid)) {
         throw new BusinessError('FORBIDDEN', 'You are not listed as an approver for this schedule');
       }
@@ -422,21 +432,14 @@ export class PayrollSchedules {
         [businessId, reviewedHash, caller.uid],
       );
       if (already.rowCount) throw new BusinessError('ALREADY_APPROVED', 'You already approved this schedule');
-      const own = row.updated_by === caller.uid;
-      if (own && requiredApprovals === 1 && approverUids.length === 0) {
-        const selfApprove = this.policy
-          ? (await this.policy.approvalPolicy(c, businessId, row.updated_by)).selfApprove
-          : (await c.query('SELECT payroll_approvals FROM businesses WHERE id = $1', [businessId])).rows[0]?.payroll_approvals < 2
-            || (await this.team.recipients(c, businessId, ['admin', 'payroll_checker'], [row.updated_by])).length === 0;
-        if (!selfApprove) throw new BusinessError('SAME_PERSON', 'Someone else must approve a schedule you saved');
-      }
+      if (independent && row.updated_by === caller.uid) throw new BusinessError('SAME_PERSON', 'Someone else must approve a schedule you saved');
       const hasExternal = lines.some((l) => l.recipient_kind === 'external_wallet');
       if (hasExternal && (!row.public_confirmed || !publicConfirmed)) throw new BusinessError('INVALID_INPUT', 'Confirm the public payroll payouts');
       await c.query(
         'INSERT INTO payroll_schedule_approvals (business_id, schedule_hash, approver_uid, approved_public, approved_at) VALUES ($1, $2, $3, $4, to_timestamp($5))',
         [businessId, reviewedHash, caller.uid, hasExternal && publicConfirmed, this.now()],
       );
-      const eligible = new Set(await this.team.recipients(c, businessId, APPROVER_ROLES));
+      const eligible = new Set(await this.team.recipients(c, businessId, APPROVER_ROLES, independent ? [row.updated_by] : []));
       const allowedSet = approverUids.length > 0 ? new Set(approverUids.filter((u) => eligible.has(u))) : eligible;
       const recorded = (
         await c.query('SELECT approver_uid FROM payroll_schedule_approvals WHERE business_id = $1 AND schedule_hash = $2', [businessId, reviewedHash])
@@ -599,7 +602,8 @@ export class ScheduledPayrolls {
             await this.db.query('SELECT approver_uid FROM payroll_schedule_approvals WHERE business_id = $1 AND schedule_hash = $2', [row.business_id, row.approved_hash])
           ).rows.map((x) => x.approver_uid as string);
           const allowed = approverUids.length > 0 ? new Set(approverUids) : null;
-          const valid = allowed ? recorded.filter((u) => allowed.has(u)) : recorded;
+          const valid = recorded.filter((uid) => (!allowed || allowed.has(uid)) &&
+            (uid !== row.updated_by || requiredApprovals === 1));
           if (valid.length < requiredApprovals) {
             await settle('APPROVAL_INVALID', null);
             await this.alerts.fire({ rule: 'scheduled_payroll_approval_invalid', severity: 'page', summary: 'Stored payroll schedule does not meet required approvals', metrics: {}, at: this.now() });

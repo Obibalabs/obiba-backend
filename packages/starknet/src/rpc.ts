@@ -63,9 +63,34 @@ export class RpcStarknetClient implements StarknetChainClient {
     return this.rpc<number>('starknet_blockNumber', []);
   }
 
-  async getClassHashAt(address: string): Promise<string | null> {
+  async getSpecVersion(): Promise<string> {
+    return this.rpc<string>('starknet_specVersion', []);
+  }
+
+  async getBlockProtocolVersion(block: number | 'latest' = 'latest'): Promise<{ number: number; starknetVersion: string }> {
+    const blockId = typeof block === 'number' ? { block_number: block } : block;
+    const result = await this.rpc<{ block_number: number; starknet_version?: string }>(
+      'starknet_getBlockWithTxHashes', [blockId],
+    );
+    return { number: result.block_number, starknetVersion: result.starknet_version ?? '' };
+  }
+
+  async getBlockHashAt(block: number): Promise<string | null> {
     try {
-      return normalizeHex(await this.rpc<string>('starknet_getClassHashAt', ['latest', normalizeHex(address)]));
+      const result = await this.rpc<{ block_hash: string; block_number: number }>(
+        'starknet_getBlockWithTxHashes', [{ block_number: block }],
+      );
+      return result.block_number === block ? normalizeHex(result.block_hash) : null;
+    } catch (error) {
+      if (error instanceof StarknetRpcError && error.code === 24) return null;
+      throw error;
+    }
+  }
+
+  async getClassHashAt(address: string, block: number | 'latest' | { block_hash: string } = 'latest'): Promise<string | null> {
+    try {
+      const blockId = typeof block === 'number' ? { block_number: block } : block;
+      return normalizeHex(await this.rpc<string>('starknet_getClassHashAt', [blockId, normalizeHex(address)]));
     } catch (error) {
       if (error instanceof StarknetRpcError && error.code === 20) return null;
       throw error;
@@ -80,15 +105,52 @@ export class RpcStarknetClient implements StarknetChainClient {
     return this.callContractAt(contractAddress, entrypoint, calldata, 'latest');
   }
 
-  async callContractAt(contractAddress: string, entrypoint: string, calldata: string[], block: number | 'latest'): Promise<string[]> {
+  async callContractAt(contractAddress: string, entrypoint: string, calldata: string[], block: number | 'latest' | { block_hash: string }): Promise<string[]> {
     return this.rpc<string[]>('starknet_call', [
       {
         contract_address: normalizeHex(contractAddress),
         entry_point_selector: selectorFor(entrypoint),
         calldata: calldata.map(normalizeHex),
       },
-      block === 'latest' ? block : { block_number: block },
+      typeof block === 'number' ? { block_number: block } : block,
     ]);
+  }
+
+  async getL1AcceptedBlock(): Promise<{ number: number; hash: string }> {
+    const block = await this.rpc<{ status: string; block_hash: string; block_number: number }>(
+      'starknet_getBlockWithTxHashes', ['l1_accepted'],
+    );
+    if (block.status !== 'ACCEPTED_ON_L1' || !Number.isSafeInteger(block.block_number) || block.block_number < 0) {
+      throw new Error('Starknet finalized block unavailable');
+    }
+    return { number: block.block_number, hash: normalizeHex(block.block_hash) };
+  }
+
+  async getL1InvokesAtNonce(block: { number: number; hash: string }, sender: string, nonce: string): Promise<string[]> {
+    const result = await this.rpc<{
+      status: string; block_number: number; block_hash: string;
+      transactions: Array<{ type: string; version: string; sender_address?: string; nonce?: string; transaction_hash: string }>;
+    }>('starknet_getBlockWithTxs', [{ block_hash: normalizeHex(block.hash) }]);
+    if (result.status !== 'ACCEPTED_ON_L1' || result.block_number !== block.number ||
+        normalizeHex(result.block_hash) !== normalizeHex(block.hash) || !Array.isArray(result.transactions)) {
+      throw new Error('Starknet finalized transactions unavailable');
+    }
+    return result.transactions.filter((item) => item.type === 'INVOKE' && item.sender_address !== undefined &&
+      item.nonce !== undefined && normalizeHex(item.sender_address) === normalizeHex(sender) && normalizeHex(item.nonce) === normalizeHex(nonce))
+      .map((item) => normalizeHex(item.transaction_hash));
+  }
+
+  async getNonceAt(account: string, block: 'latest' | { block_hash: string }): Promise<string> {
+    return normalizeHex(await this.rpc<string>('starknet_getNonce', [block, normalizeHex(account)]));
+  }
+
+  async submitSignedInvoke(transaction: import('./strk20-invoke').Strk20Invoke): Promise<string> {
+    try {
+      const result = await this.rpc<{ transaction_hash: string }>('starknet_addInvokeTransaction', [{ invoke_transaction: transaction }]);
+      return normalizeHex(result.transaction_hash);
+    } catch {
+      throw new Error('STRK20 submission delivery unknown');
+    }
   }
 
   async getTransactionReceipt(txHash: string): Promise<StarknetTxReceipt | null> {
@@ -96,17 +158,19 @@ export class RpcStarknetClient implements StarknetChainClient {
       const raw = await this.rpc<{
         transaction_hash: string;
         block_number?: number;
+        block_hash?: string;
         finality_status: StarknetTxReceipt['finalityStatus'];
         execution_status: StarknetTxReceipt['executionStatus'];
-        revert_reason?: string;
+        actual_fee?: StarknetTxReceipt['actualFee'];
         events?: Array<{ from_address: string; keys: string[]; data: string[] }>;
       }>('starknet_getTransactionReceipt', [normalizeHex(txHash)]);
       return {
         transactionHash: normalizeHex(raw.transaction_hash),
         blockNumber: typeof raw.block_number === 'number' ? raw.block_number : null,
+        blockHash: raw.block_hash ? normalizeHex(raw.block_hash) : null,
         finalityStatus: raw.finality_status,
         executionStatus: raw.execution_status,
-        revertReason: raw.revert_reason,
+        actualFee: raw.actual_fee,
         events: (raw.events ?? []).map((e) => ({
           fromAddress: normalizeHex(e.from_address),
           keys: e.keys.map(normalizeHex),
@@ -232,7 +296,7 @@ export function verifyReceiptConfirmed(
   expected: { contractAddress: string; eventKey: string } | null,
 ): { confirmed: boolean; reverted: boolean; reason?: string } {
   if (receipt.finalityStatus === 'REJECTED' || receipt.executionStatus === 'REVERTED') {
-    return { confirmed: false, reverted: true, reason: receipt.revertReason || 'REVERTED' };
+    return { confirmed: false, reverted: true, reason: 'REVERTED' };
   }
   const final =
     receipt.finalityStatus === 'ACCEPTED_ON_L2' || receipt.finalityStatus === 'ACCEPTED_ON_L1';

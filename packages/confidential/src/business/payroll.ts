@@ -208,11 +208,10 @@ export class Payroll {
     return this.team.db;
   }
 
-  async approvalPolicy(c: Queryable, businessId: string, uid: string): Promise<{ approvalsRequired: number; selfApprove: boolean }> {
+  async approvalPolicy(c: Queryable, businessId: string, _uid: string): Promise<{ approvalsRequired: number; selfApprove: boolean }> {
     const { rows } = await c.query('SELECT payroll_approvals FROM businesses WHERE id = $1', [businessId]);
     const approvalsRequired = Number(rows[0]?.payroll_approvals ?? 1);
-    if (approvalsRequired < 2) return { approvalsRequired, selfApprove: true };
-    return { approvalsRequired, selfApprove: (await this.team.recipients(c, businessId, PAYROLL_APPROVERS, [uid])).length === 0 };
+    return { approvalsRequired, selfApprove: approvalsRequired < 2 };
   }
 
   async setApprovals(caller: VerifiedCaller, businessId: string, approvals: number): Promise<void> {
@@ -284,6 +283,7 @@ export class Payroll {
   private async checkApprovalConfig(
     c: PoolClient,
     businessId: string,
+    makerUid: string,
     payDate: string | null,
     today: string,
     config?: PayrollApprovalConfig,
@@ -300,10 +300,14 @@ export class Payroll {
     if (!Number.isInteger(required) || required < 1 || required > 10) {
       throw new BusinessError('INVALID_INPUT', 'Choose how many approvals are required');
     }
+    if (required > 1 || !(await this.approvalPolicy(c, businessId, makerUid)).selfApprove) {
+      eligible.delete(makerUid);
+      if (rawUids.includes(makerUid)) throw new BusinessError('SAME_PERSON', 'Someone else must approve a payroll you prepared');
+    }
     if (rawUids.length > 0 && required > rawUids.length) {
       throw new BusinessError('INVALID_INPUT', 'Select at least as many approvers as required');
     }
-    if (rawUids.length === 0 && required > Math.max(eligible.size, 1)) {
+    if (rawUids.length === 0 && required > eligible.size) {
       throw new BusinessError('INVALID_INPUT', 'Not enough authorized approvers on your team');
     }
     let prepareOn: string | null = null;
@@ -353,7 +357,7 @@ export class Payroll {
       if (!treasury) throw new BusinessError('NO_TREASURY', 'Set up the business account first');
       const today = todayIn(b.rows[0].timezone, new Date(this.opts.now() * 1000));
       if (payDate && payDate < today) throw new BusinessError('INVALID_INPUT', 'Choose a pay date from today', 'payDate');
-      const approvalCfg = autoApprove ? { requiredApprovals: 1, approverUids: [] as string[], prepareOn: null, approveBy: null } : await this.checkApprovalConfig(c, businessId, payDate, today, approvalConfig);
+      const approvalCfg = autoApprove ? { requiredApprovals: 1, approverUids: [] as string[], prepareOn: null, approveBy: null } : await this.checkApprovalConfig(c, businessId, caller.uid, payDate, today, approvalConfig);
       const { rows } = await c.query(
         `SELECT e.id AS employee_id, e.uid, CASE WHEN e.recipient_kind = 'external_wallet' THEN e.wallet ELSE p.account END AS account, e.recipient_kind, coalesce(e.network, 'stellar-testnet') AS network, comp.units::text AS units, coalesce(comp.currency, 'USDC') AS asset
            FROM employees e LEFT JOIN compensation comp ON comp.employee_id = e.id AND comp.business_id = e.business_id
@@ -452,7 +456,7 @@ export class Payroll {
       if (!route) throw new BusinessError('INVALID_INPUT', 'Choose public or confidential payroll');
       const today = todayIn(b.rows[0].timezone, new Date(this.opts.now() * 1000));
       if (payDate && payDate < today) throw new BusinessError('INVALID_INPUT', 'Choose a pay date from today', 'payDate');
-      const approvalCfg = autoApprove ? { requiredApprovals: 1, approverUids: [] as string[], prepareOn: null, approveBy: null } : await this.checkApprovalConfig(c, businessId, payDate, today, approvalConfig);
+      const approvalCfg = autoApprove ? { requiredApprovals: 1, approverUids: [] as string[], prepareOn: null, approveBy: null } : await this.checkApprovalConfig(c, businessId, caller.uid, payDate, today, approvalConfig);
       const { rows } = await c.query(
         `SELECT e.id AS employee_id, e.uid, e.wallet, e.recipient_kind, coalesce(e.network, 'stellar-testnet') AS network, comp.units::text AS units, coalesce(e.asset, comp.currency, 'USDC') AS asset
            FROM employees e LEFT JOIN compensation comp ON comp.employee_id = e.id AND comp.business_id = e.business_id
@@ -558,17 +562,17 @@ export class Payroll {
   }
 
   private async verifyPendingLocked(c: PoolClient, businessId: string, runId: string, actorUid: string, reviewedHash: string, bypassApprovalList = false) {
-    const { rows } = await c.query('SELECT r.*, b.treasury_account, b.privacy_mode FROM payroll_runs r JOIN businesses b ON b.id = r.business_id WHERE r.id = $1 AND r.business_id = $2 FOR UPDATE OF r', [runId, businessId]);
+    const { rows } = await c.query('SELECT r.*, b.treasury_account, b.privacy_mode, b.payroll_approvals FROM payroll_runs r JOIN businesses b ON b.id = r.business_id WHERE r.id = $1 AND r.business_id = $2 FOR UPDATE OF r', [runId, businessId]);
     const run = rows[0];
     if (!run || run.state !== 'pending_approval') throw new BusinessError('NOT_PENDING', 'This payroll is not waiting for approval');
     const requiredApprovals = Number(run.required_approvals ?? 1);
     const approverUids: string[] = Array.isArray(run.approver_uids) ? (run.approver_uids as string[]) : [];
+    const own = run.prepared_by === actorUid;
+    if (own && (requiredApprovals > 1 || Number(run.payroll_approvals) >= 2)) {
+      throw new BusinessError('SAME_PERSON', 'Someone else must approve a payroll you prepared');
+    }
     if (!bypassApprovalList && approverUids.length > 0 && !approverUids.includes(actorUid)) {
       throw new BusinessError('FORBIDDEN', 'You are not listed as an approver for this payroll');
-    }
-    const own = run.prepared_by === actorUid;
-    if (!bypassApprovalList && own && requiredApprovals === 1 && approverUids.length === 0 && !(await this.approvalPolicy(c, businessId, actorUid)).selfApprove) {
-      throw new BusinessError('SAME_PERSON', 'Someone else must approve a payroll you prepared');
     }
     const items = await this.items(c, runId);
     const funded = run.funding === 'treasury';
@@ -599,7 +603,7 @@ export class Payroll {
       [runId, approverUid, publicConfirmed, this.opts.now()],
     );
     if (!auto && requiredApprovals > 1) {
-      const eligible = new Set(await this.team.recipients(c, businessId, PAYROLL_APPROVERS));
+      const eligible = new Set(await this.team.recipients(c, businessId, PAYROLL_APPROVERS, [run.prepared_by]));
       const allowedSet = approverUids.length > 0 ? new Set(approverUids.filter((u) => eligible.has(u))) : eligible;
       const recorded = (await c.query('SELECT approver_uid FROM payroll_run_approvals WHERE run_id = $1', [runId])).rows
         .map((r) => r.approver_uid as string)
@@ -641,12 +645,23 @@ export class Payroll {
 
   async execute(runId: string): Promise<'executing' | 'blocked' | 'skipped'> {
     const { rows } = await this.db.query(
-      "SELECT r.*, to_char(r.pay_date, 'YYYY-MM-DD') AS pay_day, b.treasury_account, b.name, b.privacy_mode, b.timezone, b.canonical_id FROM payroll_runs r JOIN businesses b ON b.id = r.business_id WHERE r.id = $1",
+      "SELECT r.*, to_char(r.pay_date, 'YYYY-MM-DD') AS pay_day, b.treasury_account, b.name, b.privacy_mode, b.timezone, b.canonical_id, b.payroll_approvals FROM payroll_runs r JOIN businesses b ON b.id = r.business_id WHERE r.id = $1",
       [runId],
     );
     const run = rows[0];
     if (!run || run.state !== 'approved') return 'skipped';
     if (run.pay_day && run.pay_day > todayIn(run.timezone, new Date(this.opts.now() * 1000))) return 'skipped';
+    if (Number(run.payroll_approvals) >= 2 && run.prepared_by === run.decided_by) {
+      return this.block(run, 'approval_invalid', 'warn');
+    }
+    if (Number(run.required_approvals) > 1) {
+      const eligible = await this.team.recipients(this.db, run.business_id, PAYROLL_APPROVERS, [run.prepared_by]);
+      const { rows: approvals } = await this.db.query(
+        'SELECT count(*)::int AS total FROM payroll_run_approvals WHERE run_id = $1 AND approver_uid = ANY($2::text[])',
+        [run.id, run.approver_uids.length ? eligible.filter((uid) => run.approver_uids.includes(uid)) : eligible],
+      );
+      if (approvals[0].total < Number(run.required_approvals)) return this.block(run, 'approval_invalid', 'warn');
+    }
     if (run.funding === 'treasury') return this.executeTreasury(run);
     const client = await this.db.connect();
     let items: Item[];

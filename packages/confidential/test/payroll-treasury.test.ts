@@ -181,6 +181,34 @@ describe('confidential payroll from the Business Treasury', () => {
     expect((await conf('SELECT state FROM payroll_runs WHERE id = $1', [run.runId]))[0].state).toBe('cancelled');
   });
 
+  test('a maker cannot approve a run with an explicit dual-approval requirement', async () => {
+    const run = await payroll.prepare(caller('owner'), business, period(), [
+      { employeeId: employees.ama!, units: '10000000' },
+    ], false, undefined, 'confidential');
+    await conf('UPDATE payroll_runs SET required_approvals = 2, approver_uids = $2 WHERE id = $1', [run.runId, [uid('owner'), uid('checker')]]);
+    await expect(payroll.decide(caller('owner'), business, run.runId, 'APPROVED', run.instructionHash)).rejects.toMatchObject({ code: 'SAME_PERSON' });
+    await payroll.decide(caller('checker'), business, run.runId, 'APPROVED', run.instructionHash);
+    expect((await conf('SELECT state FROM payroll_runs WHERE id = $1', [run.runId]))[0].state).toBe('pending_approval');
+    expect(await conf('SELECT approver_uid FROM payroll_run_approvals WHERE run_id = $1', [run.runId])).toEqual([{ approver_uid: uid('checker') }]);
+    await payroll.cancel(caller('checker'), business, run.runId);
+  });
+
+  test('blocks an approved self-approved run when the business now requires maker-checker', async () => {
+    const before = await treasuryUnits();
+    const run = await payroll.prepare(caller('owner'), business, period(), [
+      { employeeId: employees.ama!, units: '10000000' },
+    ], false, undefined, 'confidential');
+    await payroll.decide(caller('owner'), business, run.runId, 'APPROVED', run.instructionHash);
+    await payroll.setApprovals(caller('owner'), business, 2);
+    try {
+      await expect(payroll.execute(run.runId)).resolves.toBe('blocked');
+      expect(await payoutOf(run.runId, 'ama')).toBeUndefined();
+      expect(await treasuryUnits()).toEqual(before);
+    } finally {
+      await payroll.setApprovals(caller('owner'), business, 1);
+    }
+  });
+
   test('treats every linked Obiba member as payable and offers both choices', async () => {
     const payrollDesk = new PayrollDesk(team, payroll, new PayrollSchedules(team, now, { token: TOKEN, policy: payroll }), {} as never);
     const members = await payrollDesk.members(caller('owner'), canonical);

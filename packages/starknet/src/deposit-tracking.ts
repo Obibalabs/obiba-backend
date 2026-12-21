@@ -24,6 +24,8 @@ export interface TrackedDeposit {
   balance_synced_at: Date | null;
   finality_status: string | null;
   execution_status: string | null;
+  block_number: string | null;
+  block_hash: string | null;
   event_indices: number[] | null;
   failure_code: string | null;
   attempts: number;
@@ -108,16 +110,17 @@ export class StarknetDepositTracking {
     private readonly chain: Pick<RpcStarknetClient, 'getChainId' | 'getBlockNumber' | 'getEvents' | 'getTransactionReceipt' | 'callContractAt'>,
     private readonly config: StarknetDeploymentConfig,
     private readonly scanFromBlock?: number,
+    private readonly now: () => Date = () => new Date(),
   ) {}
 
   async record(accountId: string, txHash: string, sender: string, mode: DepositMode, amount: bigint, submitted: boolean, db: Pool | PoolClient = this.pool) {
     const result = await db.query<TrackedDeposit>(
       `insert into starknet.deposit_tracking (account_id, tx_hash, sender, mode, amount_units, submitted_at)
-       values ($1, $2, $3, $4, $5, case when $6 then now() end)
+       values ($1, $2, $3, $4, $5, case when $6 then $7::timestamptz end)
        on conflict (account_id, tx_hash, sender, mode, amount_units)
        do update set submitted_at = coalesce(deposit_tracking.submitted_at, excluded.submitted_at)
        returning *, (xmax = 0) as inserted`,
-      [accountId, normalizeHex(txHash), normalizeHex(sender), mode, amount.toString(), submitted],
+      [accountId, normalizeHex(txHash), normalizeHex(sender), mode, amount.toString(), submitted, this.now()],
     );
     return result.rows[0]!;
   }
@@ -135,13 +138,13 @@ export class StarknetDepositTracking {
     const due = await this.pool.query<TrackedDeposit>(
       `with due as (
          select id from starknet.deposit_tracking
-         where status not in ('COMPLETED', 'FAILED') and next_check_at <= now()
+         where (status not in ('COMPLETED', 'FAILED') or finality_status = 'ACCEPTED_ON_L2') and next_check_at <= $1::timestamptz
          order by next_check_at, id limit 24 for update skip locked
        )
        update starknet.deposit_tracking d
        set attempts = attempts + 1,
-           next_check_at = now() + make_interval(secs => least(60, 2 * power(2, least(5, attempts / 3))))
-       from due where d.id = due.id returning d.*`,
+           next_check_at = $1::timestamptz + make_interval(secs => least(60, 2 * power(2, least(5, attempts / 3))))
+       from due where d.id = due.id returning d.*`, [this.now()],
     );
     await this.batch(due.rows, async (row) => {
       const account = await this.store.getAccountById(row.account_id);
@@ -152,35 +155,54 @@ export class StarknetDepositTracking {
   async recoverMissed() {
     await this.verifyNetwork();
     const [latest, accounts] = await Promise.all([this.chain.getBlockNumber(), this.store.listActiveAccounts()]);
-    await this.batch(accounts, async (account) => {
-      const cursor = await this.store.getCursor(account.smartAccountAddress);
-      const initial = this.scanFromBlock ?? Math.max(0, latest - 256);
-      const start = cursor ? Math.max(this.scanFromBlock ?? 0, cursor - 5) : initial;
-      const end = Math.min(start + 127, latest);
-      if (start > end) return;
-      const range = { fromBlock: start, toBlock: end };
-      const requests = [this.chain.getEvents({
-        ...range, address: this.config.asset.address, keys: [[transfer], [], [account.smartAccountAddress]],
-      })];
-      const keys = recipientKeys(account);
-      if (keys.length) requests.push(this.chain.getEvents({
-        ...range, address: this.config.ledgerAddress,
-        keys: [[EVENT_KEYS.OutsideFundEvent], keys.map(({ x }) => x), keys.map(({ y }) => y), [this.config.gatewayAddress]],
-      }));
-      const hashes = new Set((await Promise.all(requests)).flat().map((event) => event.transactionHash));
-      for (const txHash of hashes) {
-        const receipt = await this.chain.getTransactionReceipt(txHash);
-        if (!receipt || !receipt.blockNumber || !this.accepted(receipt) || receipt.executionStatus !== 'SUCCEEDED' ||
-          !hexEquals(receipt.transactionHash, txHash)) throw new Error('Deposit receipt unavailable');
-        for (const mode of ['PUBLIC_ONLY', 'DIRECT_GATEWAY'] as const) {
-          for (const match of depositMatches(receipt, account, this.config, mode)) {
-            const row = await this.record(account.id, txHash, match.sender, mode, match.amount, false);
-            await this.process(row, account, receipt);
-          }
-        }
-      }
-      await this.store.setCursor(account.smartAccountAddress, end, new Date());
+    const results = await Promise.allSettled([
+      this.batch(accounts, (account) => this.recoverMode(account, latest, 'PUBLIC_ONLY')),
+      this.batch(accounts, (account) => this.recoverMode(account, latest, 'DIRECT_GATEWAY')),
+      this.batch(accounts, async (account) => {
+        const balance = await this.readPublicBalance(account, latest);
+        await this.pool.query(
+          `update starknet.accounts set public_balance_units = $2, last_synced_block = $3
+           where id = $1 and last_synced_block <= $3`, [account.id, balance, latest],
+        );
+      }),
+    ]);
+    if (results.some((result) => result.status === 'rejected')) throw new Error('Starknet deposit reconciliation will retry');
+  }
+
+  private async recoverMode(account: StarknetAccountRecord, latest: number, mode: DepositMode) {
+    const privateKeys = mode === 'DIRECT_GATEWAY' ? recipientKeys(account) : [];
+    if (mode === 'DIRECT_GATEWAY' && privateKeys.length === 0) return;
+    const cursor = await this.pool.query<{ last_block_number: string }>(
+      'select last_block_number from starknet.deposit_recovery_cursors where account_id = $1 and mode = $2', [account.id, mode],
+    );
+    const prior = cursor.rows[0] ? Number(cursor.rows[0].last_block_number) : null;
+    const start = prior === null
+      ? this.scanFromBlock ?? Math.max(0, latest - 256)
+      : Math.max(this.scanFromBlock ?? 0, Math.min(prior, latest) - 5);
+    const end = Math.min(start + 127, latest);
+    if (start > end) return;
+    const events = await this.chain.getEvents({
+      fromBlock: start, toBlock: end,
+      address: mode === 'PUBLIC_ONLY' ? this.config.asset.address : this.config.ledgerAddress,
+      keys: mode === 'PUBLIC_ONLY'
+        ? [[transfer], [], [account.smartAccountAddress]]
+        : [[EVENT_KEYS.OutsideFundEvent], privateKeys.map(({ x }) => x), privateKeys.map(({ y }) => y), [this.config.gatewayAddress]],
     });
+    const hashes = [...new Set(events.map((event) => event.transactionHash))];
+    await this.batch(hashes, async (txHash) => {
+      const receipt = await this.chain.getTransactionReceipt(txHash);
+      if (!receipt || receipt.blockNumber === null || !this.accepted(receipt) || receipt.executionStatus !== 'SUCCEEDED' ||
+        !hexEquals(receipt.transactionHash, txHash)) throw new Error('Deposit receipt unavailable');
+      for (const match of depositMatches(receipt, account, this.config, mode)) {
+        const row = await this.record(account.id, txHash, match.sender, mode, match.amount, false);
+        await this.process(row, account, receipt);
+      }
+    });
+    await this.pool.query(
+      `insert into starknet.deposit_recovery_cursors (account_id, mode, last_block_number) values ($1, $2, $3)
+       on conflict (account_id, mode) do update set last_block_number = greatest(deposit_recovery_cursors.last_block_number, excluded.last_block_number)`,
+      [account.id, mode, end],
+    );
   }
 
   private async verifyNetwork() {
@@ -200,48 +222,57 @@ export class StarknetDepositTracking {
     if (failed) throw new Error('Starknet deposit reconciliation will retry');
   }
 
-  private async process(row: TrackedDeposit, account: StarknetAccountRecord, receipt: StarknetTxReceipt | null) {
-    if (row.status === 'COMPLETED' || row.status === 'FAILED') return;
-    if (receipt && !hexEquals(receipt.transactionHash, row.tx_hash)) throw new Error('Invalid deposit receipt');
-    if (!receipt || (!this.accepted(receipt) && receipt.finalityStatus !== 'REJECTED')) {
-      await this.pool.query(
-        `update starknet.deposit_tracking set status = 'PENDING', finality_status = $2, execution_status = $3
-         where id = $1 and status in ('SUBMITTED', 'PENDING')`,
-        [row.id, receipt?.finalityStatus ?? null, receipt?.executionStatus ?? null],
-      );
-      return;
-    }
-    if (this.accepted(receipt) && (receipt.blockNumber === null || !receipt.executionStatus)) return;
+  private async readPublicBalance(account: StarknetAccountRecord, block: number): Promise<string> {
+    const balance = await this.chain.callContractAt(configuredAsset(account, this.config), 'balance_of', [account.smartAccountAddress], block);
+    if (balance.length !== 2) throw new Error('Invalid Starknet balance response');
+    return unpackU256(balance, 0).toString();
+  }
 
-    const match = receipt.executionStatus === 'SUCCEEDED' && this.accepted(receipt)
+  private async process(row: TrackedDeposit, account: StarknetAccountRecord, receipt: StarknetTxReceipt | null) {
+    const completed = row.status === 'COMPLETED';
+    if ((completed || row.status === 'FAILED') && row.finality_status !== 'ACCEPTED_ON_L2') return;
+    if (receipt && !hexEquals(receipt.transactionHash, row.tx_hash)) throw new Error('Invalid deposit receipt');
+    const accepted = receipt !== null && this.accepted(receipt);
+    if (accepted && (receipt.blockNumber === null || !receipt.executionStatus)) return;
+    const match = accepted && receipt.executionStatus === 'SUCCEEDED'
       ? depositMatches(receipt, account, this.config, row.mode)
         .find((entry) => hexEquals(entry.sender, row.sender) && entry.amount.toString() === row.amount_units)
       : undefined;
-    const error = receipt.finalityStatus === 'REJECTED' ? 'TRANSACTION_REJECTED'
-      : receipt.executionStatus === 'REVERTED' ? 'TRANSACTION_REVERTED' : 'DEPOSIT_EVENT_MISMATCH';
+    const error = match ? null : receipt?.finalityStatus === 'REJECTED' ? 'TRANSACTION_REJECTED'
+      : accepted ? receipt.executionStatus === 'REVERTED' ? 'TRANSACTION_REVERTED' : 'DEPOSIT_EVENT_MISMATCH' : null;
+    const blockHash = accepted ? receipt.blockHash ?? null : null;
+    const blockNumber = accepted ? receipt.blockNumber : null;
+    const sameBlock = completed && match && blockHash !== null && blockHash === row.block_hash;
+    let state = match ? 'COMPLETED' : error ? 'FAILED' : 'PENDING';
+    let balance: string | null = null;
+    let balanceBlock: number | null = null;
+    if (row.mode === 'PUBLIC_ONLY' && (match || completed) && !sameBlock) {
+      try {
+        balanceBlock = await this.chain.getBlockNumber();
+        if (blockNumber !== null && balanceBlock < blockNumber) throw new Error('Starknet balance block unavailable');
+        balance = await this.readPublicBalance(account, balanceBlock);
+      } catch (error) {
+        if (!match || completed) throw error;
+        state = 'CONFIRMED';
+      }
+    }
     await this.pool.query(
-      `update starknet.deposit_tracking set
-         status = case when $5::integer[] is null then 'FAILED' else 'CONFIRMED' end,
-         accepted_at = case when $4::bigint is not null then coalesce(accepted_at, now()) end,
-         finality_status = $2, execution_status = $3, block_number = $4, event_indices = $5, failure_code = $6
-       where id = $1 and status in ('SUBMITTED', 'PENDING')`,
-      [row.id, receipt.finalityStatus, receipt.executionStatus, receipt.blockNumber, match?.indices ?? null, match ? null : error],
-    );
-    if (!match) return;
-    await this.pool.query(
-      `update starknet.deposit_tracking set status = 'PROCESSING', processing_at = coalesce(processing_at, now())
-       where id = $1 and status = 'CONFIRMED'`, [row.id],
-    );
-    const block = receipt.blockNumber!;
-    const balance = await this.chain.callContractAt(configuredAsset(account, this.config), 'balance_of', [account.smartAccountAddress], block);
-    await this.pool.query(
-      `with completed as (
-         update starknet.deposit_tracking set status = 'COMPLETED', completed_at = now(), balance_synced_at = now()
-         where id = $1 and status = 'PROCESSING' returning account_id
+      `with reconciled as (
+         update starknet.deposit_tracking set status = $4, finality_status = $5, execution_status = $6,
+           block_number = $7, block_hash = $8, event_indices = $9, failure_code = $10,
+           accepted_at = case when $7::bigint is not null then coalesce(accepted_at, $15::timestamptz) end,
+           processing_at = case when $9::integer[] is not null then coalesce(processing_at, $15::timestamptz) end,
+           completed_at = case when $4 = 'COMPLETED' then coalesce(completed_at, $15::timestamptz) end,
+           balance_synced_at = case when $4 = 'COMPLETED' then
+             case when $11::numeric is not null then $15::timestamptz else balance_synced_at end end
+         where id = $1 and attempts = $2 and status = $3 and (status not in ('COMPLETED','FAILED') or finality_status = 'ACCEPTED_ON_L2')
+         returning account_id
        )
-       update starknet.accounts a set public_balance_units = $2, last_synced_block = $3
-       from completed where a.id = completed.account_id and a.last_synced_block <= $3`,
-      [row.id, unpackU256(balance, 0).toString(), block],
+       update starknet.accounts a set public_balance_units = $11, last_synced_block = $12
+       from reconciled where a.id = reconciled.account_id and $11::numeric is not null
+         and (a.last_synced_block <= $12 or ($13 and a.last_synced_block = $14))`,
+      [row.id, row.attempts, row.status, state, receipt?.finalityStatus ?? null, receipt?.executionStatus ?? null,
+        blockNumber, blockHash, match?.indices ?? null, error, balance, balanceBlock, completed, account.lastSyncedBlock, this.now()],
     );
   }
 }

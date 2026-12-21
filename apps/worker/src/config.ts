@@ -96,6 +96,16 @@ const Schema = z
     STARKNET_ADMISSION_SPONSOR_ADDRESS: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
     STARKNET_ADMISSION_SPONSOR_KEY_FILE: z.string().min(1).optional(),
     STARKNET_INTERVAL_MS: z.coerce.number().int().min(2_000).max(300_000).default(8_000),
+    STRK20_AGENT_URL: z.string().url().optional(),
+    STRK20_AGENT_TOKEN: z.string().min(32).max(256).optional(),
+    STRK20_POOL_CONTRACT: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
+    STRK20_POOL_CLASS_HASH: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
+    STRK20_WITNESS_RPC_URL: z.string().url().optional(),
+    STRK20_PROVER_URL: z.string().url().optional(),
+    STRK20_PROVER_RELEASE: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/).optional(),
+    STRK20_PROVER_GIT_SHA: z.string().regex(/^[0-9a-f]{8,40}$/).optional(),
+    STRK20_PROVER_CIRCUIT_REVISION: z.string().regex(/^[0-9a-f]{40}$/).optional(),
+    STRK20_INTERVAL_MS: z.coerce.number().int().min(5_000).max(300_000).default(30_000),
     STELLAR_ROUTING_USDC_ASSET: z.string().min(4).max(200).optional(),
     ONECLICK_QUOTE_PUBLIC_KEY: z.string().min(10).optional(),
     DEPOSIT_NETWORKS: z.enum(['mainnet', 'tidepool', 'none']).optional(),
@@ -150,6 +160,18 @@ const Schema = z
     if (c.STARKNET_ADMISSION_CONTRACT && (!c.STARKNET_PROVISIONING_CLASS_HASH ||
       !c.STARKNET_ADMISSION_SPONSOR_ADDRESS || !c.STARKNET_ADMISSION_SPONSOR_KEY_FILE)) {
       fail('Starknet admission requires account provisioning and a dedicated sponsor');
+    }
+    if (c.STRK20_AGENT_URL && (!c.STRK20_AGENT_TOKEN || !c.STRK20_POOL_CONTRACT || !c.STRK20_POOL_CLASS_HASH ||
+      !c.STRK20_WITNESS_RPC_URL || !c.STRK20_PROVER_URL || !c.STRK20_PROVER_RELEASE || !c.STRK20_PROVER_GIT_SHA ||
+      !c.STRK20_PROVER_CIRCUIT_REVISION || !c.STARKNET_RPC_URL)) {
+      fail('STRK20 Private Savings needs its agent token, pool, witness RPC and pinned prover identity');
+    }
+    if (c.STRK20_AGENT_URL && (c.NEAR_NETWORK !== 'testnet' ||
+      (c.STARKNET_CHAIN_ID && c.STARKNET_CHAIN_ID.toLowerCase() !== '0x534e5f5345504f4c4941'))) {
+      fail('STRK20 Private Savings is Starknet Sepolia only');
+    }
+    if (c.STRK20_AGENT_URL && !/^https:|^http:\/\/(127\.0\.0\.1|localhost)(:|$)/.test(c.STRK20_AGENT_URL)) {
+      fail('STRK20_AGENT_URL must be loopback or https');
     }
   })
   .transform((c) => ({ ...c, DEPOSIT_NETWORKS: c.DEPOSIT_NETWORKS ?? defaultNetworkSet(c.NEAR_NETWORK) }));
