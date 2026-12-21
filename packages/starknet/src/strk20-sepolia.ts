@@ -1,11 +1,11 @@
 import { hash } from 'starknet';
 import { CIRCLE_SEPOLIA_USDC, SEPOLIA_STRK, STARKNET_SEPOLIA_CHAIN_ID, hexEquals, normalizeHex, splitU256 } from './assets';
 import type { RpcStarknetClient } from './rpc';
-import { STRK20_SEPOLIA, type Strk20Pool } from './strk20-pool';
+import type { Strk20Pool } from './strk20-pool';
 import { EVENT_KEYS } from './selectors';
 import type { StarknetReceiptEvent, StarknetTxReceipt } from './types';
 
-export { STRK20_SEPOLIA_POOL, STRK20_SEPOLIA_POOL_CLASS } from './strk20-pool';
+export { STRK20_OFFICIAL_SEPOLIA_POOL, STRK20_SEPOLIA_POOL_CLASS } from './strk20-pool';
 
 const USDC = CIRCLE_SEPOLIA_USDC.address;
 const DEPOSIT = hash.getSelectorFromName('Deposit');
@@ -43,7 +43,7 @@ function sameEvents(left: StarknetReceiptEvent[], right: StarknetReceiptEvent[])
 }
 
 export class Strk20SepoliaPool {
-  constructor(private readonly chain: Strk20Chain, private readonly verifier: Strk20Chain, private readonly pool: Strk20Pool = STRK20_SEPOLIA) {
+  constructor(private readonly chain: Strk20Chain, private readonly verifier: Strk20Chain, private readonly pool: Strk20Pool) {
     if (chain === verifier) throw new Error('STRK20 requires independent RPC providers');
   }
 

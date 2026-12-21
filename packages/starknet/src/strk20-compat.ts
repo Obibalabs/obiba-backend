@@ -1,6 +1,6 @@
 import type { RpcStarknetClient } from './rpc';
 import { hexEquals } from './assets';
-import { STRK20_SEPOLIA, type Strk20Pool } from './strk20-pool';
+import type { Strk20Pool } from './strk20-pool';
 
 export const STRK20_PINS = {
   sdkVersion: '0.14.4-rc.2',
@@ -37,7 +37,7 @@ export class Strk20CompatibilityMonitor {
     private readonly witness: RpcStarknetClient,
     private readonly proverEndpoint: string,
     private readonly proverIdentity: ProverIdentity,
-    private readonly pool: Strk20Pool = STRK20_SEPOLIA,
+    private readonly pool: Strk20Pool,
     private readonly fetchImpl: typeof fetch = fetch,
     private readonly timeoutMs = 10_000,
   ) {}

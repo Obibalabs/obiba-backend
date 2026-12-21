@@ -4,8 +4,8 @@ import type { StarknetAccountService } from '../src/accounts';
 import { StarknetReconciler } from '../src/reconciler';
 import { verifyReceiptConfirmed } from '../src/rpc';
 import type { StarknetStore } from '../src/store';
-import { STRK20_SEPOLIA } from '../src/strk20-pool';
-import { STRK20_SEPOLIA_POOL, Strk20SepoliaPool } from '../src/strk20-sepolia';
+import { strk20Pool } from '../src/strk20-pool';
+import { Strk20SepoliaPool } from '../src/strk20-sepolia';
 import { EVENT_KEYS } from '../src/selectors';
 import type { StarknetChainClient, StarknetDeploymentConfig, StarknetTxReceipt } from '../src/types';
 
@@ -16,10 +16,11 @@ const usdc = CIRCLE_SEPOLIA_USDC.address;
 const amountFelt = `0x${amount.toString(16)}`;
 const blockHash = '0x1001';
 const expectedClass = '0x6d163f2b27df0f53c5b0d019366261ba8034af1bef949dee920a60fe58bcf83';
+const configured = strk20Pool('0x15f6ee7675ebdcc3fec295d44497733dadd3b98f93b17a056d2d363c286f4dd', expectedClass);
 const events = [
-  { fromAddress: usdc, keys: [EVENT_KEYS.Transfer, source, STRK20_SEPOLIA_POOL], data: [amountFelt, '0x0'] },
-  { fromAddress: STRK20_SEPOLIA_POOL, keys: [hash.getSelectorFromName('Deposit'), source, usdc], data: [amountFelt] },
-  { fromAddress: STRK20_SEPOLIA_POOL, keys: [hash.getSelectorFromName('EncNoteCreated'), '0x789'], data: ['0xabc'] },
+  { fromAddress: usdc, keys: [EVENT_KEYS.Transfer, source, configured.address], data: [amountFelt, '0x0'] },
+  { fromAddress: configured.address, keys: [hash.getSelectorFromName('Deposit'), source, usdc], data: [amountFelt] },
+  { fromAddress: configured.address, keys: [hash.getSelectorFromName('EncNoteCreated'), '0x789'], data: ['0xabc'] },
 ];
 
 function provider(receiptOverrides: Partial<StarknetTxReceipt>) {
@@ -39,15 +40,15 @@ function provider(receiptOverrides: Partial<StarknetTxReceipt>) {
 function setup(receiptOverrides: Partial<StarknetTxReceipt> = {}, independentOverrides = receiptOverrides) {
   const chain = provider(receiptOverrides);
   const independent = provider(independentOverrides);
-  return { chain, independent, pool: new Strk20SepoliaPool(chain, independent) };
+  return { chain, independent, pool: new Strk20SepoliaPool(chain, independent, configured) };
 }
 
 test('checks registration against the expected pool class at a fixed Sepolia block', async () => {
   const { chain, independent, pool } = setup();
   await expect(pool.getRegisteredViewingPublicKey(source)).resolves.toBeNull();
   expect(chain.getBlockHashAt).toHaveBeenCalledWith(150);
-  expect(chain.getClassHashAt).toHaveBeenCalledWith(STRK20_SEPOLIA.address, { block_hash: blockHash });
-  expect(chain.callContractAt).toHaveBeenCalledWith(STRK20_SEPOLIA.address, hash.getSelectorFromName('get_public_key'), [source], { block_hash: blockHash });
+  expect(chain.getClassHashAt).toHaveBeenCalledWith(configured.address, { block_hash: blockHash });
+  expect(chain.callContractAt).toHaveBeenCalledWith(configured.address, hash.getSelectorFromName('get_public_key'), [source], { block_hash: blockHash });
   chain.callContractAt.mockResolvedValueOnce(['0x001']);
   independent.callContractAt.mockResolvedValueOnce(['0x1']);
   await expect(pool.getRegisteredViewingPublicKey(source)).resolves.toBe('0x1');
@@ -59,8 +60,8 @@ test('checks pool pause and upgrade settings at the same block with both provide
   const { chain, independent, pool } = setup();
   independent.getBlockNumber.mockResolvedValueOnce(149);
   await expect(pool.inspectDeployment()).resolves.toMatchObject({ blockNumber: 149, blockHash, paused: false, upgradeDelay: '0' });
-  expect(chain.callContractAt).toHaveBeenCalledWith(STRK20_SEPOLIA.address, hash.getSelectorFromName('get_upgrade_delay'), [], { block_hash: blockHash });
-  expect(independent.callContractAt).toHaveBeenCalledWith(STRK20_SEPOLIA.address, hash.getSelectorFromName('is_paused'), [], { block_hash: blockHash });
+  expect(chain.callContractAt).toHaveBeenCalledWith(configured.address, hash.getSelectorFromName('get_upgrade_delay'), [], { block_hash: blockHash });
+  expect(independent.callContractAt).toHaveBeenCalledWith(configured.address, hash.getSelectorFromName('is_paused'), [], { block_hash: blockHash });
   independent.callContractAt.mockResolvedValueOnce(['0x1']);
   await expect(pool.inspectDeployment()).rejects.toThrow('STRK20 pool state unavailable');
 });
@@ -71,7 +72,7 @@ test('verifies the public USDC ingress and observes encrypted output events at t
     transactionHash: tx, blockNumber: 123, blockHash, finalityStatus: 'ACCEPTED_ON_L2', encryptedOutputs: 1,
   });
   expect(chain.getBlockHashAt).toHaveBeenCalledWith(123);
-  expect(chain.getClassHashAt).toHaveBeenCalledWith(STRK20_SEPOLIA.address, { block_hash: blockHash });
+  expect(chain.getClassHashAt).toHaveBeenCalledWith(configured.address, { block_hash: blockHash });
 });
 
 test.each<Partial<StarknetTxReceipt>>([
@@ -96,7 +97,7 @@ test('requires independent RPC agreement and revalidates the canonical block', a
   await expect(setup({}, { events: events.slice(0, 2) }).pool.verifyPublicUsdcShield(tx, source, amount)).resolves.toBeNull();
   independent.getBlockHashAt.mockResolvedValueOnce('0x1002');
   await expect(pool.verifyPublicUsdcShield(tx, source, amount)).rejects.toThrow('STRK20 block unavailable');
-  expect(() => new Strk20SepoliaPool(chain, chain)).toThrow('STRK20 requires independent RPC providers');
+  expect(() => new Strk20SepoliaPool(chain, chain, configured)).toThrow('STRK20 requires independent RPC providers');
 });
 
 test('keeps untrusted provider diagnostics out of operation failure codes', () => {
@@ -129,9 +130,9 @@ test('keeps a submitted operation pending when the RPC returns another transacti
 
 test('verifies only the public withdrawal and note-use evidence for the exact account and amount', async () => {
   const withdrawal = [
-    { fromAddress: usdc, keys: [EVENT_KEYS.Transfer, STRK20_SEPOLIA_POOL, source], data: [amountFelt, '0x0'] },
-    { fromAddress: STRK20_SEPOLIA_POOL, keys: [hash.getSelectorFromName('Withdrawal'), source, usdc], data: ['0x1', '0x2', '0x3', amountFelt] },
-    { fromAddress: STRK20_SEPOLIA_POOL, keys: [hash.getSelectorFromName('NoteUsed'), '0x789'], data: [] },
+    { fromAddress: usdc, keys: [EVENT_KEYS.Transfer, configured.address, source], data: [amountFelt, '0x0'] },
+    { fromAddress: configured.address, keys: [hash.getSelectorFromName('Withdrawal'), source, usdc], data: ['0x1', '0x2', '0x3', amountFelt] },
+    { fromAddress: configured.address, keys: [hash.getSelectorFromName('NoteUsed'), '0x789'], data: [] },
   ];
   const { pool } = setup({ events: withdrawal, finalityStatus: 'ACCEPTED_ON_L1' });
   await expect(pool.verifyPublicUsdcWithdrawal(tx, source, amount)).resolves.toEqual({
@@ -156,9 +157,9 @@ test('reconciles exact nullifiers and encrypted outputs only after L1 and checks
   const spentKey = hash.getSelectorFromName('NoteUsed');
   const outputKey = hash.getSelectorFromName('EncNoteCreated');
   const privateEvents = [
-    { fromAddress: STRK20_SEPOLIA_POOL, keys: [spentKey, '0x71'], data: [] },
-    { fromAddress: STRK20_SEPOLIA_POOL, keys: [outputKey, '0x21'], data: ['0x11'] },
-    { fromAddress: STRK20_SEPOLIA_POOL, keys: [outputKey, '0x22'], data: ['0x12'] },
+    { fromAddress: configured.address, keys: [spentKey, '0x71'], data: [] },
+    { fromAddress: configured.address, keys: [outputKey, '0x21'], data: ['0x11'] },
+    { fromAddress: configured.address, keys: [outputKey, '0x22'], data: ['0x12'] },
   ];
   const receipt = { executionStatus: 'SUCCEEDED' as const, finalityStatus: 'ACCEPTED_ON_L1' as const,
     actualFee: { amount: '0x9', unit: 'FRI' as const }, events: privateEvents };
@@ -166,7 +167,7 @@ test('reconciles exact nullifiers and encrypted outputs only after L1 and checks
   const two = provider(receipt);
   for (const rpc of [one, two]) rpc.callContractAt.mockImplementation(async (...args: unknown[]) =>
     args[1] === hash.getSelectorFromName('nullifier_exists') ? ['0x1'] : ['0x0']);
-  const service = new Strk20SepoliaPool(one, two);
+  const service = new Strk20SepoliaPool(one, two, configured);
   const expectation = { direction: 'TRANSFER' as const, transactionHash: tx, account: source, amountUnits: 500n,
     outputNotes: ['0x21', '0x22'], consumedNullifiers: ['0x71'], maxPoolFee: 0n, maxGasFee: 9n };
   await expect(service.verifySettlement(expectation)).resolves.toMatchObject({ gasFee: 9n, poolFee: 0n });
@@ -174,5 +175,5 @@ test('reconciles exact nullifiers and encrypted outputs only after L1 and checks
   await expect(service.verifySettlement({ ...expectation, outputNotes: ['0x21', '0x23'] })).resolves.toBeNull();
   await expect(service.verifySettlement({ ...expectation, consumedNullifiers: ['0x72'] })).resolves.toBeNull();
   const l2 = provider({ ...receipt, finalityStatus: 'ACCEPTED_ON_L2' });
-  await expect(new Strk20SepoliaPool(one, l2).verifySettlement(expectation)).resolves.toBeNull();
+  await expect(new Strk20SepoliaPool(one, l2, configured).verifySettlement(expectation)).resolves.toBeNull();
 });

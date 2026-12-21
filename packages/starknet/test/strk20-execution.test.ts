@@ -6,10 +6,12 @@ import { authorizeStrk20Invoke, prepareStrk20Allowance, prepareStrk20ProofInvoke
   strk20InvokeDigest, type Strk20GasBounds } from '../src/strk20-invoke';
 import { Strk20Operations, type Strk20Intent } from '../src/strk20-operations';
 import { Strk20SepoliaProver } from '../src/strk20-prover';
-import { STRK20_SEPOLIA_POOL, STRK20_SEPOLIA_POOL_CLASS } from '../src/strk20-sepolia';
+import { strk20Pool } from '../src/strk20-pool';
+import { STRK20_SEPOLIA_POOL_CLASS } from '../src/strk20-sepolia';
 
-const poolAddress = normalizeHex(STRK20_SEPOLIA_POOL);
-const poolClass = normalizeHex(STRK20_SEPOLIA_POOL_CLASS);
+const pool = strk20Pool('0x15f6ee7675ebdcc3fec295d44497733dadd3b98f93b17a056d2d363c286f4dd', STRK20_SEPOLIA_POOL_CLASS);
+const poolAddress = pool.address;
+const poolClass = pool.classHash;
 const bounds: Strk20GasBounds = {
   l1_gas: { max_amount: '0x1', max_price_per_unit: '0x0' },
   l1_data_gas: { max_amount: '0x1', max_price_per_unit: '0x0' },
@@ -17,7 +19,7 @@ const bounds: Strk20GasBounds = {
 };
 const block = { number: 100, hash: '0xabc' };
 const words = ['0x2', ...Array(10).fill('0x1')];
-const compile = () => prepareStrk20ProofInvoke('0x123', '0x234', ['0x1', '0x4'], '0x5', bounds);
+const compile = () => prepareStrk20ProofInvoke('0x123', '0x234', ['0x1', '0x4'], '0x5', bounds, pool);
 const facts = ['0x1', '0x2'];
 
 test('STRK20 virtual invocation digest agrees with the official Starknet signing implementation', async () => {
@@ -36,7 +38,7 @@ test('STRK20 virtual invocation digest agrees with the official Starknet signing
 
 test('exact passkey digest covers sender, nonce, amounts, recipient calldata and proof facts', async () => {
   const tx = prepareStrk20Submission({ account: '0x123', nonce: '0x4', bounds, maxGasFee: 1n,
-    applyCalldata: ['0x1', '0x2', '0x3', '0x4'], proofFacts: facts, proof: 'YWJj' });
+    applyCalldata: ['0x1', '0x2', '0x3', '0x4'], proofFacts: facts, proof: 'YWJj', pool });
   const digest = strk20InvokeDigest(tx);
   const verify = jest.fn(async () => true);
   const signed = await authorizeStrk20Invoke(tx, digest, words, verify);
@@ -54,7 +56,7 @@ test('exact passkey digest covers sender, nonce, amounts, recipient calldata and
 
 test('allowance uses only the supported asset and pool with the exact authorized limits', () => {
   const input = { account: '0x123', nonce: '0x4', bounds, maxGasFee: 10n,
-    asset: 'USDC' as const, allowance: 10n, maximumAllowance: 10n };
+    asset: 'USDC' as const, allowance: 10n, maximumAllowance: 10n, pool };
   expect(prepareStrk20Allowance(input).calldata.slice(1)).toEqual([
     normalizeHex(CIRCLE_SEPOLIA_USDC.address), hash.getSelectorFromName('approve'), '0x3', poolAddress, '0xa', '0x0',
   ]);
@@ -78,7 +80,7 @@ function fixture(override: (response: any) => void = () => {}) {
     override(response);
     return Response.json(response);
   });
-  const prover = new Strk20SepoliaProver('https://screened.example.test/rpc', async () => ({ authorization: 'Bearer fixture' }), request);
+  const prover = new Strk20SepoliaProver('https://screened.example.test/rpc', async () => ({ authorization: 'Bearer fixture' }), pool, request);
   return { actions, request, prove: () => prover.prove({ ...compile(), signature: words }, block, true, actions) };
 }
 
@@ -109,9 +111,9 @@ test.each([
 
 test('insecure or credential-bearing endpoints and missing access fail before proving', async () => {
   const send = jest.fn<ReturnType<typeof fetch>, Parameters<typeof fetch>>();
-  expect(() => new Strk20SepoliaProver('http://prover.example.test', async () => ({}), send)).toThrow('endpoint');
-  expect(() => new Strk20SepoliaProver('https://secret@prover.example.test', async () => ({}), send)).toThrow('endpoint');
-  const provider = new Strk20SepoliaProver('https://prover.example.test', async () => ({}), send);
+  expect(() => new Strk20SepoliaProver('http://prover.example.test', async () => ({}), pool, send)).toThrow('endpoint');
+  expect(() => new Strk20SepoliaProver('https://secret@prover.example.test', async () => ({}), pool, send)).toThrow('endpoint');
+  const provider = new Strk20SepoliaProver('https://prover.example.test', async () => ({}), pool, send);
   await expect(provider.prove({ ...compile(), signature: words }, block, true, ['0x1', '0x2'])).rejects.toThrow('proof unavailable');
   expect(send).not.toHaveBeenCalled();
 });

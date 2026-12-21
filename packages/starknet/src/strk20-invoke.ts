@@ -1,7 +1,7 @@
 import { constants, hash, num } from 'starknet';
 import { CIRCLE_SEPOLIA_USDC, normalizeHex, SEPOLIA_STRK, splitU256 } from './assets';
 import { savingsWebAuthnSignature } from './savings-setup';
-import { STRK20_SEPOLIA, type Strk20Pool } from './strk20-pool';
+import type { Strk20Pool } from './strk20-pool';
 
 const fieldLimit = (1n << 251n) + (17n << 192n) + 1n;
 const addressLimit = (1n << 251n) - 256n;
@@ -87,7 +87,7 @@ export function strk20InvokeDigest(tx: Strk20Invoke): string {
   }));
 }
 
-export function prepareStrk20ProofInvoke(account: string, viewingKey: string, clientActions: string[], poolNonce: string, bounds: Strk20GasBounds, pool: Strk20Pool = STRK20_SEPOLIA) {
+export function prepareStrk20ProofInvoke(account: string, viewingKey: string, clientActions: string[], poolNonce: string, bounds: Strk20GasBounds, pool: Strk20Pool) {
   const viewer = strk20ViewingKey(viewingKey);
   if (clientActions.length < 2 || BigInt(strk20Felt(clientActions[0]!)) === 0n) {
     throw new Error('Invalid STRK20 proof invocation');
@@ -98,9 +98,9 @@ export function prepareStrk20ProofInvoke(account: string, viewingKey: string, cl
 
 export function prepareStrk20Allowance(input: {
   account: string; nonce: string; bounds: Strk20GasBounds; maxGasFee: bigint;
-  asset: 'USDC' | 'STRK'; allowance: bigint; maximumAllowance: bigint; pool?: Strk20Pool;
+  asset: 'USDC' | 'STRK'; allowance: bigint; maximumAllowance: bigint; pool: Strk20Pool;
 }) {
-  const pool = input.pool ?? STRK20_SEPOLIA;
+  const pool = input.pool;
   if ((input.asset !== 'USDC' && input.asset !== 'STRK') || input.allowance < 0n ||
       input.allowance > input.maximumAllowance || input.allowance >= 1n << 128n) throw new Error('Invalid STRK20 allowance');
   const asset = input.asset === 'USDC' ? CIRCLE_SEPOLIA_USDC.address : SEPOLIA_STRK.address;
@@ -110,10 +110,10 @@ export function prepareStrk20Allowance(input: {
 
 export function prepareStrk20Submission(input: {
   account: string; nonce: string; bounds: Strk20GasBounds; maxGasFee: bigint;
-  applyCalldata: string[]; proofFacts: string[]; proof: string; pool?: Strk20Pool;
+  applyCalldata: string[]; proofFacts: string[]; proof: string; pool: Strk20Pool;
 }) {
   if (input.applyCalldata.length < 2 || input.proofFacts.length === 0 || !input.proof) throw new Error('Missing STRK20 proof');
-  const pool = input.pool ?? STRK20_SEPOLIA;
+  const pool = input.pool;
   const calldata = ['0x1', pool.address, applySelector, num.toHex(input.applyCalldata.length), ...input.applyCalldata];
   const tx = prepareInvoke(address(input.account, pool), calldata, input.nonce, input.bounds, input.maxGasFee);
   return { ...tx, proof_facts: input.proofFacts.map((x) => strk20Felt(x)), proof: input.proof };

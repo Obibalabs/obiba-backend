@@ -3,7 +3,7 @@ import { STARKNET_SEPOLIA_CHAIN_ID } from './assets';
 import { strk20Felt } from './strk20-invoke';
 import type { Strk20ProofBlock } from './strk20-prover';
 import type { RpcStarknetClient } from './rpc';
-import { STRK20_SEPOLIA, type Strk20Pool } from './strk20-pool';
+import type { Strk20Pool } from './strk20-pool';
 
 export type Strk20ReplacementQuery = {
   transactionHash: string;
@@ -18,7 +18,7 @@ type RecoveryRpc = Pick<RpcStarknetClient, 'getChainId' | 'getL1AcceptedBlock' |
 const nullifierExists = hash.getSelectorFromName('nullifier_exists');
 
 export class Strk20SubmissionRecovery {
-  constructor(private readonly first: RecoveryRpc, private readonly second: RecoveryRpc, private readonly pool: Strk20Pool = STRK20_SEPOLIA) {
+  constructor(private readonly first: RecoveryRpc, private readonly second: RecoveryRpc, private readonly pool: Strk20Pool) {
     if (first === second) throw new Error('STRK20 requires independent RPC providers');
   }
 

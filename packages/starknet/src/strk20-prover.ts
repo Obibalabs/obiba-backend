@@ -3,7 +3,7 @@ import { hash } from 'starknet';
 import { normalizeHex } from './assets';
 import { savingsWebAuthnSignature } from './savings-setup';
 import { STRK20_COMPILE_SELECTOR, strk20Felt, strk20InvokeDigest, type Strk20Invoke } from './strk20-invoke';
-import { STRK20_SEPOLIA, type Strk20Pool } from './strk20-pool';
+import type { Strk20Pool } from './strk20-pool';
 
 const loopback = new Set(['127.0.0.1', '[::1]', 'localhost']);
 const virtualProgram = '0x' + Buffer.from('VIRTUAL_SNOS').toString('hex');
@@ -57,8 +57,8 @@ export class Strk20SepoliaProver {
   constructor(
     endpoint: string,
     private readonly authorize: () => Promise<HeadersInit>,
+    private readonly pool: Strk20Pool,
     private readonly send: typeof fetch = fetch,
-    private readonly pool: Strk20Pool = STRK20_SEPOLIA,
   ) {
     this.endpoint = new URL(endpoint);
     const tunnelled = this.endpoint.protocol === 'http:' && loopback.has(this.endpoint.hostname);

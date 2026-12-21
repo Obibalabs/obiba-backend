@@ -27,3 +27,10 @@ e2e/
 *.spec.*
 vitest.config.*
 playwright.config.*
+!packages/starknet/test/
+!packages/starknet/test/**
+packages/starknet/test/sepolia-live.test.ts
+packages/starknet/test/sepolia-phase3-live.test.ts
+!apps/worker/test/
+apps/worker/test/*
+!apps/worker/test/strk20-pool-config.test.ts

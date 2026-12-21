@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { parseTokenSpecs } from '@obiba/domain';
+import { isOfficialStrk20PoolAddress } from '@obiba/starknet-service';
 import { defaultNetworkSet, depositNetworkProblem, originsFor, walletOrigins } from '@obiba/intents';
 
 const csv = z.string().transform((v) => v.split(',').map((s) => s.trim()).filter(Boolean));
@@ -165,6 +166,9 @@ const Schema = z
       !c.STRK20_WITNESS_RPC_URL || !c.STRK20_PROVER_URL || !c.STRK20_PROVER_RELEASE || !c.STRK20_PROVER_GIT_SHA ||
       !c.STRK20_PROVER_CIRCUIT_REVISION || !c.STARKNET_RPC_URL)) {
       fail('STRK20 Private Savings needs its agent token, pool, witness RPC and pinned prover identity');
+    }
+    if (isOfficialStrk20PoolAddress(c.STRK20_POOL_CONTRACT)) {
+      fail('STRK20_POOL_CONTRACT must be our own pool');
     }
     if (c.STRK20_AGENT_URL && (c.NEAR_NETWORK !== 'testnet' ||
       (c.STARKNET_CHAIN_ID && c.STARKNET_CHAIN_ID.toLowerCase() !== '0x534e5f5345504f4c4941'))) {
