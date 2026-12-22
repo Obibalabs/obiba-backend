@@ -207,6 +207,18 @@ export class Strk20SepoliaPool {
     return { transactionHash: tx, blockNumber: receipt.blockNumber, blockHash, finalityStatus, noteCount };
   }
 
+  async acceptedOperation(transactionHash: string) {
+    const tx = normalizeHex(transactionHash);
+    if (!validFelt(tx) || tx === '0x0') return null;
+    await this.requireSepolia();
+    const [receipt, witness] = await Promise.all([this.chain.getTransactionReceipt(tx), this.verifier.getTransactionReceipt(tx)]);
+    if (!receipt || !witness || !hexEquals(receipt.transactionHash, tx) || !hexEquals(witness.transactionHash, tx) ||
+        receipt.blockNumber === null || receipt.blockNumber !== witness.blockNumber ||
+        !receipt.blockHash || !witness.blockHash || !hexEquals(receipt.blockHash, witness.blockHash) ||
+        receipt.executionStatus !== 'SUCCEEDED' || witness.executionStatus !== 'SUCCEEDED') return null;
+    return { block: { number: receipt.blockNumber, hash: normalizeHex(receipt.blockHash) } };
+  }
+
   async finalizedOperation(transactionHash: string) {
     const tx = normalizeHex(transactionHash);
     if (!validFelt(tx) || tx === '0x0') return null;

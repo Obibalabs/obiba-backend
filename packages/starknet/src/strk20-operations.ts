@@ -36,6 +36,7 @@ type OperationRow = {
   state: State;
   reservation_expires_at: Date;
   transaction_hash: string | null;
+  l2_confirmed_at: Date | null;
 };
 
 export type Strk20DiscoveredNote = {
@@ -400,7 +401,7 @@ export class Strk20Operations {
   }
 
   async runReconciliationBatch(
-    chain: Pick<Strk20SepoliaPool, 'finalizedOperation' | 'verifySettlement'>,
+    chain: Pick<Strk20SepoliaPool, 'finalizedOperation' | 'verifySettlement'> & Partial<Pick<Strk20SepoliaPool, 'acceptedOperation'>>,
     discover: Discovery,
     recovery?: Strk20Recovery,
   ) {
@@ -429,7 +430,9 @@ export class Strk20Operations {
     return { settled, failed, superseded };
   }
 
-  async reconcile(operationId: string, chain: Pick<Strk20SepoliaPool, 'finalizedOperation' | 'verifySettlement'>, discover: Discovery) {
+  async reconcile(operationId: string,
+    chain: Pick<Strk20SepoliaPool, 'finalizedOperation' | 'verifySettlement'> & Partial<Pick<Strk20SepoliaPool, 'acceptedOperation'>>,
+    discover: Discovery) {
     const [operation] = (await this.db.query<OperationRow & { account_id: string; source: string; recipient: string | null }>(
       `select o.*, a.smart_account_address as source, r.smart_account_address as recipient from starknet.strk20_operations o
        join starknet.accounts a on a.id = o.account_id and a.account_class = 'PERSONAL'
@@ -439,7 +442,19 @@ export class Strk20Operations {
     if (!operation?.transaction_hash || !['SUBMISSION_UNKNOWN', 'SUBMITTED'].includes(operation.state)) return operation?.state;
     const tx = operation.transaction_hash;
     const finalized = await chain.finalizedOperation(tx);
-    if (!finalized) return operation.state;
+    if (!finalized) {
+      if (operation.state === 'SUBMITTED' && !operation.l2_confirmed_at && chain.acceptedOperation) {
+        const accepted = await chain.acceptedOperation(tx).catch(() => null);
+        if (accepted) {
+          await this.db.query(
+            `update starknet.strk20_operations set l2_confirmed_at = now()
+             where id = $1 and transaction_hash = $2 and state = 'SUBMITTED' and l2_confirmed_at is null`,
+            [operationId, tx],
+          );
+        }
+      }
+      return operation.state;
+    }
     if (finalized.status === 'REVERTED') {
       const gas = finalized.gasFee;
       if (gas === null || gas > BigInt(operation.max_gas_fee)) return operation.state;

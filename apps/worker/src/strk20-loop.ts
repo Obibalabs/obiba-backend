@@ -29,7 +29,7 @@ export class Strk20WorkerLoop {
   private compatible: boolean | null = null;
   private tickCount = 0;
 
-  constructor(pool: Pool, cfg: Strk20LoopConfig, private readonly log: Logger) {
+  constructor(private readonly pool: Pool, cfg: Strk20LoopConfig, private readonly log: Logger) {
     this.agent = new Strk20AgentClient(cfg.agentUrl, cfg.agentToken);
     this.autoShield = new Strk20AutoShield(pool);
     this.compatibility = new Strk20CompatibilityMonitor(
@@ -71,9 +71,32 @@ export class Strk20WorkerLoop {
     if (!this.compatible) return;
     const shielded = await this.autoShield.run((intent) => this.agent.prepare(intent));
     const reconciled = await this.agent.reconcile();
+    const discovered = await this.discoverNotes();
     if (shielded.prepared > 0 || shielded.skipped > 0 || reconciled.settled > 0 ||
-        reconciled.superseded > 0 || reconciled.failed > 0) {
-      this.log.info({ ...shielded, ...reconciled }, 'strk20 worker cycle');
+        reconciled.superseded > 0 || reconciled.failed > 0 || discovered > 0) {
+      this.log.info({ ...shielded, ...reconciled, discovered }, 'strk20 worker cycle');
     }
+  }
+
+  private async discoverNotes(): Promise<number> {
+    const { rows } = await this.pool.query<{ account_id: string; owner_uid: string; max_pool_fee: string }>(
+      `select distinct on (o.account_id) o.account_id, a.owner_uid, o.max_pool_fee::text
+       from starknet.strk20_operations o
+       join starknet.accounts a on a.id = o.account_id and a.status = 'ACTIVE' and not a.frozen
+       left join starknet.strk20_note_snapshots s on s.account_id = o.account_id
+       where o.state in ('SUBMITTED', 'SUBMISSION_UNKNOWN', 'RECONCILED')
+         and o.updated_at > now() - interval '30 minutes'
+         and (s.account_id is null or s.checked_at < o.updated_at)
+       order by o.account_id, o.updated_at desc
+       limit 20`,
+    );
+    let refreshed = 0;
+    for (const row of rows) {
+      const done = await this.agent
+        .refresh(row.account_id, row.owner_uid, BigInt(row.max_pool_fee))
+        .then(() => true, () => false);
+      if (done) refreshed += 1;
+    }
+    return refreshed;
   }
 }
