@@ -598,7 +598,7 @@ export class StarknetResolver {
   }
 
   @Query(() => Strk20SavingsStateView)
-  @RateLimit('money')
+  @RateLimit('savings_read')
   async strk20SavingsState(
     @Context('req') req: ObibaRequest,
     @Args('accountId', { type: () => ID }) accountId: string,

@@ -189,6 +189,7 @@ export class SavingsResolver {
   }
 
   @Query(() => SavingsAccountView)
+  @RateLimit('savings_read')
   async savingsAccount(@Context('req') req: ObibaRequest): Promise<SavingsAccountView> {
     const ctx = this.context(req);
     const { accounts, ready } = await this.providers.registry.describeAccounts(ctx);
@@ -200,7 +201,7 @@ export class SavingsResolver {
   }
 
   @Query(() => SavingsBalanceView)
-  @RateLimit('money')
+  @RateLimit('savings_read')
   async savingsBalance(@Context('req') req: ObibaRequest): Promise<SavingsBalanceView> {
     const ctx = this.context(req);
     const { balance } = await this.providers.registry.aggregate(ctx);
@@ -226,6 +227,7 @@ export class SavingsResolver {
   }
 
   @Query(() => [SavingsActivityView])
+  @RateLimit('savings_read')
   async savingsHistory(
     @Context('req') req: ObibaRequest,
     @Args('limit', { type: () => Int, defaultValue: 25 }) limit: number,
@@ -264,6 +266,7 @@ export class SavingsResolver {
   }
 
   @Query(() => [SavingsCustodyView])
+  @RateLimit('savings_read')
   async savingsViewingKeyCustody(@Context('req') req: ObibaRequest): Promise<SavingsCustodyView[]> {
     const ctx = this.context(req);
     const providers = this.providers.registry.list().filter((p) => typeof p.describeViewingKeyCustody === 'function');

@@ -60,6 +60,7 @@ export const RULES: Record<string, Rule> = {
   wallet_setup: { points: 30, duration: 3_600, key: 'uid', onStoreFailure: 'deny' },
   personal_overview: { points: 90, duration: 60, key: 'uid', onStoreFailure: 'allow' },
   business_privacy_read: { points: 90, duration: 60, key: 'uid', onStoreFailure: 'allow' },
+  savings_read: { points: 90, duration: 60, key: 'uid', onStoreFailure: 'allow' },
   business_privacy_switch: { points: 8, duration: 3_600, key: 'uid', onStoreFailure: 'deny' },
 };
 
