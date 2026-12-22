@@ -8,6 +8,7 @@ import {
   type SavingsContext,
   type SavingsVerb,
 } from '@obiba/intents';
+import { withUserTx } from '@obiba/db';
 import { APP_CONFIG, type AppConfig } from '../config';
 import { appError } from '../errors';
 import { AuditService } from '../infra/audit';
@@ -15,12 +16,15 @@ import { PG_POOL, PRIVATE_BALANCES } from '../infra/tokens';
 import { RateLimit } from '../security/decorators';
 import { identityOf, type ObibaRequest } from '../security/request';
 import type { PrivateBalances } from './private-balance.resolver';
+import { ConfidentialPayoutRouting, businessSavingsContext, readBusinessActions } from './savings/routing';
 import { StellarSavingsProvider } from './savings/stellar.provider';
 import { Strk20SavingsProvider } from './savings/strk20.provider';
 import { StarknetBackendService } from './starknet.service';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const UNITS = /^\d{1,38}$/;
+const BUSINESS_ID = /^[0-9a-f]{24}$/;
+const TREASURY_DECIMALS = 6;
 
 @Injectable()
 export class SavingsProviders {
@@ -31,11 +35,13 @@ export class SavingsProviders {
     starknet: StarknetBackendService,
     @Inject(PG_POOL) pool: Pool,
     @Inject(APP_CONFIG) config: AppConfig,
+    routing: ConfidentialPayoutRouting,
   ) {
     this.registry = new ConfidentialSavingsRegistry([
       new StellarSavingsProvider(balances, config),
       new Strk20SavingsProvider(starknet, pool, config),
     ]);
+    routing.bind(this.registry, pool);
   }
 }
 
@@ -134,6 +140,60 @@ export class SavingsOperationView {
   @Field() deviceFlow!: string;
 }
 
+@ObjectType()
+export class SavingsPayoutRouteView {
+  @Field() providerId!: string;
+  @Field() reference!: string;
+  @Field() ready!: boolean;
+  @Field() requiresRecipientSetup!: boolean;
+  @Field(() => String, { nullable: true }) unavailableReason!: string | null;
+}
+
+@ObjectType()
+export class SavingsPayoutDecisionView {
+  @Field() reference!: string;
+  @Field(() => String, { nullable: true }) displayName!: string | null;
+  @Field() ready!: boolean;
+  @Field(() => String, { nullable: true }) providerId!: string | null;
+  @Field(() => String, { nullable: true }) unavailableReason!: string | null;
+  @Field() requiresRecipientSetup!: boolean;
+  @Field(() => [SavingsPayoutRouteView]) routes!: SavingsPayoutRouteView[];
+}
+
+@ObjectType()
+export class SavingsDeliveryItemView {
+  @Field(() => ID) id!: string;
+  @Field(() => ID) runId!: string;
+  @Field(() => String, { nullable: true }) providerId!: string | null;
+  @Field() status!: string;
+  @Field() amountUnits!: string;
+  @Field(() => Int) decimals!: number;
+  @Field(() => String, { nullable: true }) waitReason!: string | null;
+  @Field(() => String, { nullable: true }) failure!: string | null;
+  @Field() settled!: boolean;
+  @Field() createdAt!: string;
+  @Field() updatedAt!: string;
+  @Field(() => String, { nullable: true }) completedAt!: string | null;
+}
+
+@ObjectType()
+export class SavingsDeliveryView {
+  @Field(() => Int) decimals!: number;
+  @Field(() => Int) inFlightCount!: number;
+  @Field() inFlightUnits!: string;
+  @Field(() => Int) waitingCount!: number;
+  @Field(() => Int) failedCount!: number;
+  @Field(() => Int) deliveredCount!: number;
+  @Field() deliveredUnits!: string;
+  @Field(() => String, { nullable: true }) oldestInFlight!: string | null;
+  @Field() needsDecision!: boolean;
+  @Field(() => String, { nullable: true }) treasuryAvailableUnits!: string | null;
+  @Field(() => String, { nullable: true }) treasuryReservedUnits!: string | null;
+  @Field() reconciled!: boolean;
+  @Field(() => String, { nullable: true }) reconciliation!: string | null;
+  @Field(() => [SavingsDeliveryItemView]) items!: SavingsDeliveryItemView[];
+}
+
 @InputType()
 export class SavingsOperationInput {
   @Field() verb!: string;
@@ -157,6 +217,8 @@ export class SavingsResolver {
   constructor(
     private readonly providers: SavingsProviders,
     private readonly audit: AuditService,
+    @Inject(PG_POOL) private readonly pool: Pool,
+    @Inject(PRIVATE_BALANCES) private readonly balances: PrivateBalances,
   ) {}
 
   private context(req: ObibaRequest): SavingsContext {
@@ -165,10 +227,21 @@ export class SavingsResolver {
       uid: identity.uid,
       scope: 'PERSONAL',
       businessId: null,
+      businessActions: [],
       email: identity.email,
       emailVerified: identity.emailVerified,
       authTime: identity.authTime,
     };
+  }
+
+  private async businessContext(req: ObibaRequest, businessIdRaw: string, needs: readonly string[]): Promise<SavingsContext> {
+    const businessId = businessIdRaw.trim();
+    if (!BUSINESS_ID.test(businessId)) throw appError('BAD_INPUT', 'businessId');
+    const identity = identityOf(req);
+    const actions = await readBusinessActions(this.pool, identity.uid, businessId);
+    if (!actions.includes('business.view')) throw appError('FORBIDDEN', 'businessId');
+    if (!needs.some((need) => actions.includes(need))) throw appError('FORBIDDEN', 'businessId');
+    return businessSavingsContext(identity.uid, businessId, actions);
   }
 
   private providerView(account: SavingsAccountDescriptor): SavingsProviderView {
@@ -190,8 +263,11 @@ export class SavingsResolver {
 
   @Query(() => SavingsAccountView)
   @RateLimit('savings_read')
-  async savingsAccount(@Context('req') req: ObibaRequest): Promise<SavingsAccountView> {
-    const ctx = this.context(req);
+  async savingsAccount(
+    @Context('req') req: ObibaRequest,
+    @Args('businessId', { type: () => ID, nullable: true }) businessId?: string | null,
+  ): Promise<SavingsAccountView> {
+    const ctx = businessId ? await this.businessContext(req, businessId, ['business.view']) : this.context(req);
     const { accounts, ready } = await this.providers.registry.describeAccounts(ctx);
     return {
       ready,
@@ -246,6 +322,144 @@ export class SavingsResolver {
       explorerUrl: e.explorerUrl,
       occurredAt: e.occurredAt,
     }));
+  }
+
+  @Query(() => [SavingsPayoutDecisionView])
+  @RateLimit('savings_read')
+  async savingsPayoutRoutes(
+    @Context('req') req: ObibaRequest,
+    @Args('businessId', { type: () => ID }) businessId: string,
+    @Args('employeeIds', { type: () => [ID] }) employeeIds: string[],
+  ): Promise<SavingsPayoutDecisionView[]> {
+    const ctx = await this.businessContext(req, businessId, ['payroll.prepare', 'treasury.manage']);
+    if (employeeIds.length === 0 || employeeIds.length > 200) throw appError('BAD_INPUT', 'employeeIds');
+    const asked = [...new Set(employeeIds.map((value) => value.trim()))];
+    if (asked.length !== employeeIds.length || asked.some((value) => !UUID.test(value))) {
+      throw appError('BAD_INPUT', 'employeeIds');
+    }
+    const desk = this.balances.service?.desk;
+    if (!desk) throw appError('SERVICE_PAUSED', 'savings');
+    const targets = await desk
+      .confidentialPayoutTargets(
+        { uid: ctx.uid, email: ctx.email, emailVerified: ctx.emailVerified, authTime: ctx.authTime },
+        ctx.businessId!,
+        asked,
+      )
+      .catch(() => null);
+    if (!targets) throw appError('SERVICE_PAUSED', 'savings');
+    const named = new Map(targets.map((target) => [target.employeeId, target]));
+    const decisions = await this.guard(() =>
+      this.providers.registry.resolvePayoutRoutes(
+        ctx,
+        targets
+          .filter((target) => target.payable)
+          .map((target) => ({ reference: target.employeeId, uid: target.uid, handle: null })),
+      ),
+    );
+    const resolved = new Map(decisions.map((decision) => [decision.reference, decision]));
+    return asked.map((reference) => {
+      const target = named.get(reference) ?? null;
+      const decision = resolved.get(reference) ?? null;
+      if (!target || !target.payable || !decision) {
+        return {
+          reference,
+          displayName: target?.name ?? null,
+          ready: false,
+          providerId: null,
+          unavailableReason: target ? 'not_an_obiba_account' : 'unknown_recipient',
+          requiresRecipientSetup: false,
+          routes: [],
+        };
+      }
+      return {
+        reference,
+        displayName: target.name,
+        ready: decision.chosen !== null,
+        providerId: decision.chosen?.providerId ?? null,
+        unavailableReason: decision.chosen
+          ? null
+          : (decision.routes.find((route) => route.unavailableReason)?.unavailableReason ?? 'no_provider'),
+        requiresRecipientSetup: decision.chosen === null && decision.routes.some((route) => route.requiresRecipientSetup),
+        routes: decision.routes.map((route) => ({
+          providerId: route.providerId,
+          reference: route.reference,
+          ready: route.ready,
+          requiresRecipientSetup: route.requiresRecipientSetup,
+          unavailableReason: route.unavailableReason,
+        })),
+      };
+    });
+  }
+
+  @Query(() => SavingsDeliveryView)
+  @RateLimit('savings_read')
+  async savingsDelivery(
+    @Context('req') req: ObibaRequest,
+    @Args('businessId', { type: () => ID }) businessId: string,
+    @Args('limit', { type: () => Int, defaultValue: 25 }) limit: number,
+  ): Promise<SavingsDeliveryView> {
+    const ctx = await this.businessContext(req, businessId, ['payroll.view', 'treasury.manage']);
+    const capped = Math.max(1, Math.min(limit, 100));
+    const read = await withUserTx(this.pool, ctx.uid, async (client) => {
+      const totals = await client.query<{
+        in_flight_count: number;
+        in_flight_units: string;
+        waiting_count: number;
+        failed_count: number;
+        delivered_count: number;
+        delivered_units: string;
+        oldest_in_flight: Date | null;
+      }>('select * from ops.business_confidential_payout_totals($1)', [ctx.businessId]);
+      const rows = await client.query<{
+        payout_id: string;
+        run_id: string;
+        provider_id: string | null;
+        units: string;
+        status: string;
+        wait_reason: string | null;
+        failure: string | null;
+        tx_hash: string | null;
+        created_at: Date;
+        updated_at: Date;
+        completed_at: Date | null;
+      }>('select * from ops.business_confidential_payouts($1, $2)', [ctx.businessId, capped]);
+      return { totals: totals.rows[0] ?? null, rows: rows.rows };
+    }).catch(() => null);
+    if (!read || !read.totals) throw appError('SERVICE_PAUSED', 'savings');
+    const treasury = ctx.businessId
+      ? await this.balances.service?.desk.inspectBusinessPrivacy(ctx.businessId).catch(() => null)
+      : null;
+    const inFlight = BigInt(read.totals.in_flight_units || '0');
+    const reserved = treasury ? BigInt(treasury.reservedUnits || '0') : null;
+    return {
+      decimals: TREASURY_DECIMALS,
+      inFlightCount: Number(read.totals.in_flight_count ?? 0),
+      inFlightUnits: inFlight.toString(),
+      waitingCount: Number(read.totals.waiting_count ?? 0),
+      failedCount: Number(read.totals.failed_count ?? 0),
+      deliveredCount: Number(read.totals.delivered_count ?? 0),
+      deliveredUnits: BigInt(read.totals.delivered_units || '0').toString(),
+      oldestInFlight: read.totals.oldest_in_flight?.toISOString() ?? null,
+      needsDecision: Number(read.totals.failed_count ?? 0) > 0,
+      treasuryAvailableUnits: treasury ? BigInt(treasury.availableUnits || '0').toString() : null,
+      treasuryReservedUnits: reserved === null ? null : reserved.toString(),
+      reconciled: reserved !== null && reserved >= inFlight,
+      reconciliation: reserved === null ? 'unknown' : reserved >= inFlight ? null : 'reserve_short',
+      items: read.rows.map((row) => ({
+        id: row.payout_id,
+        runId: row.run_id,
+        providerId: row.provider_id,
+        status: row.status,
+        amountUnits: BigInt(row.units || '0').toString(),
+        decimals: TREASURY_DECIMALS,
+        waitReason: row.wait_reason,
+        failure: row.failure,
+        settled: row.status === 'COMPLETED',
+        createdAt: row.created_at.toISOString(),
+        updatedAt: row.updated_at.toISOString(),
+        completedAt: row.completed_at?.toISOString() ?? null,
+      })),
+    };
   }
 
   @Query(() => SavingsRoutesView)
@@ -378,7 +592,10 @@ export class SavingsResolver {
       return await run();
     } catch (error) {
       if (error instanceof SavingsError) {
-        if (error.code === 'NO_PROVIDER_FOR_VERB' || error.code === 'ACCOUNT_NOT_READY') throw appError('SERVICE_PAUSED', 'savings');
+        if (error.code === 'NO_PROVIDER_FOR_VERB' || error.code === 'ACCOUNT_NOT_READY' || error.code === 'NO_PROVIDER_FOR_PAYOUT') {
+          throw appError('SERVICE_PAUSED', 'savings');
+        }
+        if (error.code === 'SCOPE_UNSUPPORTED' || error.code === 'SCOPE_MISMATCH') throw appError('BAD_INPUT', 'businessId');
         throw appError('BAD_INPUT', 'providerId');
       }
       throw error;

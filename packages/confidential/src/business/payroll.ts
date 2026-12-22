@@ -41,12 +41,28 @@ export interface RelaySubmitter {
   job(operationId: string): Promise<RelayJob | undefined>;
 }
 
+export interface PayrollConfidentialRouteRequest {
+  businessId: string;
+  callerUid: string;
+  recipients: Array<{ reference: string; uid: string | null }>;
+}
+
+export interface PayrollConfidentialRoute {
+  reference: string;
+  providerId: string | null;
+  ready: boolean;
+  reason: string | null;
+}
+
+export type PayrollConfidentialRoutes = (request: PayrollConfidentialRouteRequest) => Promise<PayrollConfidentialRoute[]>;
+
 export interface PayrollOptions {
   now: () => number;
   token: string;
   batchSize: number;
   maxUnits: bigint;
   funding?: PayrollFunding;
+  confidentialRoutes?: PayrollConfidentialRoutes | null;
 }
 
 export type PayrollFunding = 'account' | 'treasury';
@@ -69,6 +85,7 @@ ALTER TABLE payroll_runs ADD CONSTRAINT payroll_runs_state_check
 ALTER TABLE payroll_items ADD COLUMN IF NOT EXISTS payout_id UUID UNIQUE;
 ALTER TABLE payroll_items ADD COLUMN IF NOT EXISTS stage TEXT;
 ALTER TABLE payroll_items ADD COLUMN IF NOT EXISTS failure TEXT CHECK (failure IS NULL OR failure ~ '^[a-z_]{2,48}$');
+ALTER TABLE payroll_items ADD COLUMN IF NOT EXISTS provider_id TEXT CHECK (provider_id IS NULL OR provider_id ~ '^[a-z0-9][a-z0-9-]{2,40}$');
 ALTER TABLE payroll_items DROP CONSTRAINT IF EXISTS payroll_items_state_check;
 ALTER TABLE payroll_items ADD CONSTRAINT payroll_items_state_check CHECK (state IN ('pending', 'submitted', 'settled', 'failed', 'cancelled'));
 CREATE OR REPLACE FUNCTION payroll_item_run_funding() RETURNS trigger AS $$
@@ -87,7 +104,7 @@ CREATE TRIGGER payroll_items_run_funding BEFORE INSERT OR UPDATE OF run_id, rout
 
 export type PaymentPrivacy = 'confidential' | 'public';
 
-interface Item { employee_id: string; uid: string | null; account: string; units: string; privacy: PaymentPrivacy; route: string; asset: string; recipient_kind?: string; network?: string }
+interface Item { employee_id: string; uid: string | null; account: string; units: string; privacy: PaymentPrivacy; route: string; asset: string; recipient_kind?: string; network?: string; provider_id?: string | null }
 
 const ROUTES: Record<PaymentPrivacy, string | null> = { confidential: 'stellar_confidential', public: null };
 const TREASURY_ROUTES: Record<string, string> = { confidential: 'shield_desk', public: 'treasury_public' };
@@ -253,7 +270,7 @@ export class Payroll {
   }
 
   private async items(c: PoolClient, runId: string): Promise<Item[]> {
-    const { rows } = await c.query('SELECT employee_id, uid, account, units::text AS units, privacy, route, asset, recipient_kind, network FROM payroll_items WHERE run_id = $1 ORDER BY employee_id', [runId]);
+    const { rows } = await c.query('SELECT employee_id, uid, account, units::text AS units, privacy, route, asset, recipient_kind, network, provider_id FROM payroll_items WHERE run_id = $1 ORDER BY employee_id', [runId]);
     return rows;
   }
 
@@ -430,6 +447,27 @@ export class Payroll {
     });
   }
 
+  private async routeConfidential(items: Item[], canonicalId: string, callerUid: string): Promise<void> {
+    const payees = items.filter((i) => i.recipient_kind !== 'external_wallet');
+    if (payees.length === 0) return;
+    const resolve = this.opts.confidentialRoutes;
+    if (!resolve) return;
+    const routes = await resolve({
+      businessId: canonicalId,
+      callerUid,
+      recipients: payees.map((i) => ({ reference: i.employee_id, uid: i.uid })),
+    }).catch(() => null);
+    if (!routes) throw new BusinessError('ROUTE_UNAVAILABLE', 'Confidential payments are unavailable right now');
+    const byReference = new Map(routes.map((route) => [route.reference, route]));
+    for (const item of payees) {
+      const route = byReference.get(item.employee_id);
+      if (!route || !route.ready || !route.providerId) {
+        throw new BusinessError('RECIPIENT_NOT_READY', 'Someone on this payroll cannot receive a confidential payment yet');
+      }
+      item.provider_id = route.providerId;
+    }
+  }
+
   private async prepareTreasury(
     caller: VerifiedCaller,
     businessId: string,
@@ -446,7 +484,7 @@ export class Payroll {
     return this.team.tx(async (c) => {
       const { name } = await this.team.require(c, businessId, caller, 'payroll.prepare');
       if (autoApprove) await this.team.require(c, businessId, { uid: autoApprove.approverUid, email: null, emailVerified: false, authTime: this.opts.now() }, 'payroll.approve');
-      const b = await c.query('SELECT privacy_mode, timezone FROM businesses WHERE id = $1 FOR UPDATE', [businessId]);
+      const b = await c.query('SELECT privacy_mode, timezone, canonical_id FROM businesses WHERE id = $1 FOR UPDATE', [businessId]);
       if (draft) {
         const removed = await c.query('DELETE FROM payroll_drafts WHERE id=$1 AND business_id=$2 AND author=$3 AND version=$4', [draft.id, businessId, caller.uid, draft.version]);
         if (!removed.rowCount) throw new BusinessError('STALE_REVIEW', 'Open the latest draft and try again');
@@ -514,6 +552,7 @@ export class Payroll {
         throw new BusinessError('NO_PAYEES', 'Nobody on this payroll is ready to be paid');
       }
       if (ready.some((i) => i.recipient_kind === 'external_wallet') && (!publicConfirmed || !lines)) throw new BusinessError('INVALID_INPUT', 'Confirm the public payroll payouts');
+      if (privacy === 'confidential') await this.routeConfidential(ready, String(b.rows[0].canonical_id), caller.uid);
       const schedule = payDate ? await activeRule(c, businessId) : null;
       const scheduled = !!schedule && isOccurrence(schedule, payDate!);
       const runId = randomUUID();
@@ -530,9 +569,9 @@ export class Payroll {
         );
         if (!claimed.rowCount) throw new BusinessError('ALREADY_PAID', 'Someone on this payroll is already paid for this date');
         await c.query(
-          `INSERT INTO payroll_items (run_id, employee_id, uid, account, units, state, privacy, route, asset, verified_at, recipient_kind, network, payout_id, stage)
-           VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7, $8, to_timestamp($9), $10, $11, $12, 'preparing')`,
-          [runId, item.employee_id, item.uid, item.account, item.units, item.privacy, item.route, item.asset, this.opts.now(), item.recipient_kind, item.network, randomUUID()],
+          `INSERT INTO payroll_items (run_id, employee_id, uid, account, units, state, privacy, route, asset, verified_at, recipient_kind, network, payout_id, stage, provider_id)
+           VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7, $8, to_timestamp($9), $10, $11, $12, 'preparing', $13)`,
+          [runId, item.employee_id, item.uid, item.account, item.units, item.privacy, item.route, item.asset, this.opts.now(), item.recipient_kind, item.network, randomUUID(), item.provider_id ?? null],
         );
       }
       await this.team.audit(c, businessId, caller.uid, 'payroll.prepared', runId);
@@ -906,7 +945,7 @@ export class Payroll {
     for (const { employee_id: employeeId } of rows) {
       await this.team.tx(async (c) => {
         const found = await c.query(
-          "SELECT employee_id, uid, account, units::text AS units, route, network, payout_id FROM payroll_items WHERE run_id = $1 AND employee_id = $2 AND state = 'pending' FOR UPDATE",
+          "SELECT employee_id, uid, account, units::text AS units, route, network, payout_id, provider_id FROM payroll_items WHERE run_id = $1 AND employee_id = $2 AND state = 'pending' FOR UPDATE",
           [run.id, employeeId],
         );
         const item = found.rows[0];
@@ -928,6 +967,11 @@ export class Payroll {
           return;
         }
         if (status === 'OK') {
+          if (item.provider_id) {
+            await this.team.funding
+              .setPayrollPayoutProvider(String(item.payout_id), String(item.provider_id))
+              .catch(() => undefined);
+          }
           await c.query("UPDATE payroll_items SET state = 'submitted', stage = $3 WHERE run_id = $1 AND employee_id = $2", [run.id, item.employee_id, FIRST_STAGE[rail]]);
           return;
         }

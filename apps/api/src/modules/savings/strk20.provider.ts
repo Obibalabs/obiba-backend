@@ -10,6 +10,8 @@ import type {
   SavingsOperationHandle,
   SavingsOperationRequest,
   SavingsOperationState,
+  SavingsPayoutRecipient,
+  SavingsPayoutRoute,
   SavingsProviderCapabilities,
   SavingsRecipientResolution,
   SavingsReconciliation,
@@ -25,6 +27,8 @@ import type { StarknetBackendService } from '../starknet.service';
 
 export const STRK20_SAVINGS_PROVIDER_ID = 'starknet-strk20';
 export const STRK20_SAVINGS_DEVICE_FLOW = 'strk20-v1';
+export const STRK20_SAVINGS_TREASURY_FLOW = 'strk20-relay-v1';
+export const STRK20_CONFIDENTIAL_PAYOUT_RAIL = 'strk20_shield';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -105,10 +109,11 @@ export class Strk20SavingsProvider implements ConfidentialSavingsProvider {
     unavailableReason: string | null,
   ): SavingsAccountDescriptor {
     const asset = this.starknet.config?.asset;
+    const business = ctx.scope === 'BUSINESS';
     return {
       providerId: this.id,
-      accountRef: account?.id ?? null,
-      accountAddress: account?.smartAccountAddress ?? null,
+      accountRef: business ? (ctx.businessId ? `treasury:${ctx.businessId}` : null) : (account?.id ?? null),
+      accountAddress: business ? null : (account?.smartAccountAddress ?? null),
       status,
       scope: ctx.scope,
       chain: this.chain,
@@ -121,17 +126,26 @@ export class Strk20SavingsProvider implements ConfidentialSavingsProvider {
         issuer: null,
       },
       balanceSource: 'LEDGER',
+      balanceRole: business ? 'LEDGER_BACKING' : 'PRODUCT_BALANCE',
       custody: 'DEVICE_KEYS_SERVER_RELAY',
       maturity: this.maturity,
-      deviceFlow: STRK20_SAVINGS_DEVICE_FLOW,
-      addableUnits: account?.publicBalanceUnits !== undefined ? account.publicBalanceUnits.toString() : null,
-      supportedVerbs: status === 'ACTIVE' ? ['ADD', 'SEND', 'WITHDRAW'] : [],
+      deviceFlow: business ? STRK20_SAVINGS_TREASURY_FLOW : STRK20_SAVINGS_DEVICE_FLOW,
+      addableUnits: business || account?.publicBalanceUnits === undefined ? null : account.publicBalanceUnits.toString(),
+      supportedVerbs: business || status !== 'ACTIVE' ? [] : ['ADD', 'SEND', 'WITHDRAW'],
       unavailableReason,
     };
   }
 
+  private async describeBusinessAccount(ctx: SavingsContext): Promise<SavingsAccountDescriptor> {
+    if (!ctx.businessId) return this.descriptor(ctx, 'ABSENT', null, 'business_unknown');
+    if (!this.live()) return this.descriptor(ctx, 'ABSENT', null, 'not_configured');
+    const health = await this.agent().health().catch(() => null);
+    if (!health || health.status !== 'ok') return this.descriptor(ctx, 'FAILED', null, 'unreachable');
+    return this.descriptor(ctx, 'ACTIVE', null, null);
+  }
+
   async describeAccount(ctx: SavingsContext): Promise<SavingsAccountDescriptor> {
-    if (ctx.scope !== 'PERSONAL') return this.descriptor(ctx, 'ABSENT', null, 'personal_only');
+    if (ctx.scope === 'BUSINESS') return this.describeBusinessAccount(ctx);
     if (!this.live() || !this.starknet.store) return this.descriptor(ctx, 'ABSENT', null, 'not_configured');
     const store = this.starknet.store;
     const rows = await withUserTx(this.pool, ctx.uid, (client) => store.listAccountsByOwner(ctx.uid, 'PERSONAL', client)).catch(
@@ -158,10 +172,12 @@ export class Strk20SavingsProvider implements ConfidentialSavingsProvider {
       pendingUnits: null,
       confirmedUnits: null,
       source: 'LEDGER',
+      role: account.balanceRole,
       verifiedAt: null,
       stale: true,
       unavailableReason: reason,
     });
+    if (ctx.scope === 'BUSINESS') return unavailable('no_business_account');
     if (!account.accountRef || !UUID.test(account.accountRef)) return unavailable('no_account');
     const row = await withUserTx(this.pool, ctx.uid, async (client) => {
       const { rows } = await client.query<{
@@ -182,6 +198,7 @@ export class Strk20SavingsProvider implements ConfidentialSavingsProvider {
       pendingUnits: row.pending_units,
       confirmedUnits: row.confirmed_units,
       source: 'LEDGER',
+      role: account.balanceRole,
       verifiedAt: row.verified_at?.toISOString() ?? null,
       stale: false,
       unavailableReason: null,
@@ -189,6 +206,7 @@ export class Strk20SavingsProvider implements ConfidentialSavingsProvider {
   }
 
   async readHistory(ctx: SavingsContext, account: SavingsAccountDescriptor, limit: number): Promise<SavingsHistoryEntry[]> {
+    if (ctx.scope === 'BUSINESS') return [];
     if (!account.accountRef || !UUID.test(account.accountRef)) return [];
     const rows = await withUserTx(this.pool, ctx.uid, async (client) => {
       const { rows } = await client.query<{
@@ -255,6 +273,37 @@ export class Strk20SavingsProvider implements ConfidentialSavingsProvider {
       ready: typeof registered[0] === 'string' && BigInt(registered[0]) !== 0n,
       unavailableReason: null,
     };
+  }
+
+  async resolvePayoutRoute(ctx: SavingsContext, recipient: SavingsPayoutRecipient): Promise<SavingsPayoutRoute> {
+    const route = (ready: boolean, unavailableReason: string | null, recipientRef: string | null = null, requiresRecipientSetup = false): SavingsPayoutRoute => ({
+      providerId: this.id,
+      reference: recipient.reference,
+      recipientRef,
+      rail: STRK20_CONFIDENTIAL_PAYOUT_RAIL,
+      ready,
+      requiresRecipientSetup,
+      unavailableReason,
+    });
+    if (!this.live()) return route(false, 'not_configured');
+    if (!ctx.businessId) return route(false, 'business_unknown');
+    if (!recipient.uid) return route(false, 'recipient_unknown');
+    const found = await withUserTx(this.pool, ctx.uid, async (client) => {
+      const { rows } = await client.query<{ savings_account_id: string; account_address: string }>(
+        'select * from starknet.business_payout_recipient($1, $2)',
+        [ctx.businessId, recipient.uid],
+      );
+      return rows[0] ?? null;
+    }).catch(() => undefined);
+    if (found === undefined) return route(false, 'unreachable');
+    if (found === null) return route(false, 'recipient_setup', null, true);
+    const registered = await this.starknet
+      .requireEnabled()
+      .chain.callContract(this.config.STRK20_POOL_CONTRACT!, 'get_public_key', [found.account_address])
+      .catch(() => null);
+    if (registered === null) return route(false, 'unreachable');
+    if (!(typeof registered[0] === 'string' && BigInt(registered[0]) !== 0n)) return route(false, 'recipient_setup', null, true);
+    return route(true, null, found.savings_account_id);
   }
 
   async prepareOperation(

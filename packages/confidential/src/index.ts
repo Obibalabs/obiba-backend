@@ -3,7 +3,7 @@ import { Keypair, StrKey, rpc as stellarRpc } from '@stellar/stellar-sdk';
 import { Pool } from 'pg';
 import { PayrollDesk } from './business/desk';
 import { PgLiveDirectory } from './business/identity';
-import { NO_PROVER, Payroll, payrollFunding } from './business/payroll';
+import { NO_PROVER, Payroll, payrollFunding, type PayrollConfidentialRoutes } from './business/payroll';
 import { PayrollSchedules } from './business/schedules';
 import { TEAM_DEFAULTS, Team } from './business/team';
 import { SorobanPersonalChain } from './personal/chain';
@@ -23,7 +23,13 @@ export type { BusinessContactCategory, BusinessContactInput, BusinessContactView
 export { BusinessTreasuryService, TREASURY_SCHEMA } from './business/treasury';
 export type { BusinessTreasuryView, TreasuryTransferKind, TreasuryTransferView } from './business/treasury';
 export { BusinessError } from './business/errors';
-export type { PayrollApprovalConfig, PayrollLine } from './business/payroll';
+export type {
+  PayrollApprovalConfig,
+  PayrollConfidentialRoute,
+  PayrollConfidentialRouteRequest,
+  PayrollConfidentialRoutes,
+  PayrollLine,
+} from './business/payroll';
 export type { ScheduleApprovalRecord, ScheduleInput, ScheduleView } from './business/schedules';
 export type { VerifiedCaller } from './business/identity';
 export { PersonalAccounts } from './personal/service';
@@ -54,6 +60,7 @@ export interface PersonalServiceOptions {
   viewAccount: string;
   appOrigin: string;
   feeFloor?: bigint;
+  confidentialRoutes?: PayrollConfidentialRoutes | null;
 }
 
 export interface PersonalService {
@@ -138,7 +145,7 @@ export function openPersonalService(o: PersonalServiceOptions): PersonalService 
       onActivated: async (uid) => { await bridge.query('select bridge.wake_user_shields($1)', [uid]); },
     }, new PgRequestLedger(bridge), new PgPendingLedger(bridge), new PgWithdrawalLedger(bridge));
   const team = new Team(db, directory, { ...TEAM_DEFAULTS, now, appOrigin: o.appOrigin, anyAccount: payrollFunding() === 'treasury' });
-  const payroll = new Payroll(team, relayer, NO_PROVER, { fire: async () => undefined }, { now, token: o.token, batchSize: 8, maxUnits: 10n ** 12n, funding: payrollFunding() });
+  const payroll = new Payroll(team, relayer, NO_PROVER, { fire: async () => undefined }, { now, token: o.token, batchSize: 8, maxUnits: 10n ** 12n, funding: payrollFunding(), confidentialRoutes: o.confidentialRoutes ?? null });
   const desk = new PayrollDesk(team, payroll, new PayrollSchedules(team, now, { token: o.token, policy: payroll }), relayer);
   let wallets: Promise<StellarWallets> | null = null;
   const openWallets = () => {

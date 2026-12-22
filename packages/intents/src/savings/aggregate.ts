@@ -1,4 +1,12 @@
-import { SavingsError, type SavingsBalance, type SavingsBalanceSource, type SavingsHistoryEntry } from './types';
+import {
+  SavingsError,
+  type SavingsBalance,
+  type SavingsBalanceRole,
+  type SavingsBalanceSource,
+  type SavingsHistoryEntry,
+  type SavingsLedgerBacking,
+  type SavingsLedgerSnapshot,
+} from './types';
 
 export interface AggregatedSavingsSource {
   providerId: string;
@@ -8,6 +16,7 @@ export interface AggregatedSavingsSource {
   pendingUnits: string | null;
   confirmedUnits: string | null;
   source: SavingsBalanceSource;
+  role: SavingsBalanceRole;
   verifiedAt: string | null;
   counted: boolean;
   unavailableReason: string | null;
@@ -19,7 +28,9 @@ export interface AggregatedSavingsBalance {
   pendingUnits: string;
   confirmedUnits: string | null;
   totalUnits: string;
+  backingUnits: string | null;
   complete: boolean;
+  backingComplete: boolean;
   sources: AggregatedSavingsSource[];
 }
 
@@ -45,9 +56,12 @@ export function aggregateSavingsBalances(balances: readonly SavingsBalance[]): A
     seen.add(balance.providerId);
   }
 
-  const usable = balances.filter(
-    (b) => !b.stale && b.unavailableReason === null && b.availableUnits !== null && b.pendingUnits !== null,
-  );
+  const readable = (b: SavingsBalance) =>
+    !b.stale && b.unavailableReason === null && b.availableUnits !== null && b.pendingUnits !== null;
+  const product = balances.filter((b) => b.role === 'PRODUCT_BALANCE');
+  const backing = balances.filter((b) => b.role === 'LEDGER_BACKING');
+  const usable = product.filter(readable);
+  const usableBacking = backing.filter(readable);
   const decimals = balances.reduce((max, b) => Math.max(max, b.decimals), 0) || 6;
 
   let available = 0n;
@@ -62,13 +76,21 @@ export function aggregateSavingsBalances(balances: readonly SavingsBalance[]): A
     else confirmed += BigInt(rescaleUnits(balance.confirmedUnits, balance.decimals, decimals));
   }
 
+  let backed = 0n;
+  for (const balance of usableBacking) {
+    backed += BigInt(rescaleUnits(balance.availableUnits as string, balance.decimals, decimals));
+    backed += BigInt(rescaleUnits(balance.pendingUnits as string, balance.decimals, decimals));
+  }
+
   return {
     decimals,
     availableUnits: available.toString(),
     pendingUnits: pending.toString(),
     confirmedUnits: confirmedKnown ? confirmed.toString() : null,
     totalUnits: (available + pending).toString(),
-    complete: balances.length > 0 && usable.length === balances.length,
+    backingUnits: backing.length > 0 && usableBacking.length === backing.length ? backed.toString() : null,
+    complete: product.length > 0 && usable.length === product.length,
+    backingComplete: backing.length > 0 && usableBacking.length === backing.length,
     sources: balances.map((b) => ({
       providerId: b.providerId,
       accountRef: b.accountRef,
@@ -77,11 +99,42 @@ export function aggregateSavingsBalances(balances: readonly SavingsBalance[]): A
       pendingUnits: b.pendingUnits,
       confirmedUnits: b.confirmedUnits,
       source: b.source,
+      role: b.role,
       verifiedAt: b.verifiedAt,
-      counted: usable.includes(b),
+      counted: b.role === 'PRODUCT_BALANCE' && usable.includes(b),
       unavailableReason:
         b.unavailableReason ?? (b.stale ? 'stale' : b.availableUnits === null ? 'unknown' : null),
     })),
+  };
+}
+
+export function reconcileLedgerBacking(
+  ledger: SavingsLedgerSnapshot,
+  balance: AggregatedSavingsBalance,
+): SavingsLedgerBacking {
+  const decimals = Math.max(ledger.decimals, balance.decimals);
+  const ledgerUnits =
+    BigInt(rescaleUnits(ledger.availableUnits, ledger.decimals, decimals)) +
+    BigInt(rescaleUnits(ledger.reservedUnits, ledger.decimals, decimals));
+  if (balance.backingUnits === null) {
+    return {
+      decimals,
+      ledgerUnits: ledgerUnits.toString(),
+      backingUnits: null,
+      driftUnits: null,
+      verdict: 'UNKNOWN',
+      complete: false,
+    };
+  }
+  const backingUnits = BigInt(rescaleUnits(balance.backingUnits, balance.decimals, decimals));
+  const drift = backingUnits - ledgerUnits;
+  return {
+    decimals,
+    ledgerUnits: ledgerUnits.toString(),
+    backingUnits: backingUnits.toString(),
+    driftUnits: drift.toString(),
+    verdict: drift === 0n ? 'IN_SYNC' : drift < 0n ? 'SHORT' : 'OVER',
+    complete: true,
   };
 }
 

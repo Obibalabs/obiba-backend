@@ -10,9 +10,11 @@ export type SavingsAccountStatus =
   | 'SUSPENDED'
   | 'FAILED';
 
-export type SavingsBalanceSource = 'LEDGER' | 'DEVICE';
+export type SavingsBalanceSource = 'LEDGER' | 'DEVICE' | 'CUSTODY';
 
-export type SavingsCustodyModel = 'DEVICE_KEYS' | 'DEVICE_KEYS_SERVER_RELAY';
+export type SavingsCustodyModel = 'DEVICE_KEYS' | 'DEVICE_KEYS_SERVER_RELAY' | 'SERVER_CUSTODY';
+
+export type SavingsBalanceRole = 'PRODUCT_BALANCE' | 'LEDGER_BACKING';
 
 export type SavingsAccountScope = 'PERSONAL' | 'BUSINESS';
 
@@ -73,6 +75,7 @@ export interface SavingsAccountDescriptor {
   privacyMode: PrivacyKind;
   asset: SavingsAssetDescriptor;
   balanceSource: SavingsBalanceSource;
+  balanceRole: SavingsBalanceRole;
   custody: SavingsCustodyModel;
   maturity: AdapterMaturity;
   deviceFlow: string;
@@ -89,6 +92,7 @@ export interface SavingsBalance {
   pendingUnits: string | null;
   confirmedUnits: string | null;
   source: SavingsBalanceSource;
+  role: SavingsBalanceRole;
   verifiedAt: string | null;
   stale: boolean;
   unavailableReason: string | null;
@@ -119,9 +123,49 @@ export interface SavingsContext {
   uid: string;
   scope: SavingsAccountScope;
   businessId: string | null;
+  businessActions: readonly string[];
   email: string | null;
   emailVerified: boolean;
   authTime: number;
+}
+
+export interface SavingsPayoutRecipient {
+  reference: string;
+  uid: string | null;
+  handle: string | null;
+}
+
+export interface SavingsPayoutRoute {
+  providerId: string;
+  reference: string;
+  recipientRef: string | null;
+  rail: string;
+  ready: boolean;
+  requiresRecipientSetup: boolean;
+  unavailableReason: string | null;
+}
+
+export interface SavingsPayoutDecision {
+  reference: string;
+  chosen: SavingsPayoutRoute | null;
+  routes: SavingsPayoutRoute[];
+}
+
+export type SavingsLedgerBackingVerdict = 'IN_SYNC' | 'SHORT' | 'OVER' | 'UNKNOWN';
+
+export interface SavingsLedgerSnapshot {
+  decimals: number;
+  availableUnits: string;
+  reservedUnits: string;
+}
+
+export interface SavingsLedgerBacking {
+  decimals: number;
+  ledgerUnits: string;
+  backingUnits: string | null;
+  driftUnits: string | null;
+  verdict: SavingsLedgerBackingVerdict;
+  complete: boolean;
 }
 
 export interface SavingsOperationRequest {
@@ -186,6 +230,7 @@ export interface ConfidentialSavingsProvider {
   readBalance(ctx: SavingsContext, account: SavingsAccountDescriptor): Promise<SavingsBalance>;
   readHistory(ctx: SavingsContext, account: SavingsAccountDescriptor, limit: number): Promise<SavingsHistoryEntry[]>;
   resolveRecipient?(ctx: SavingsContext, query: string): Promise<SavingsRecipientResolution>;
+  resolvePayoutRoute?(ctx: SavingsContext, recipient: SavingsPayoutRecipient): Promise<SavingsPayoutRoute>;
   prepareOperation(
     ctx: SavingsContext,
     account: SavingsAccountDescriptor,
@@ -206,6 +251,8 @@ export class SavingsError extends Error {
       | 'PROVIDER_NOT_REGISTERED'
       | 'PROVIDER_NOT_CONFIGURED'
       | 'NO_PROVIDER_FOR_VERB'
+      | 'NO_PROVIDER_FOR_PAYOUT'
+      | 'SCOPE_UNSUPPORTED'
       | 'AMBIGUOUS_PROVIDER'
       | 'ACCOUNT_NOT_READY'
       | 'UNSUPPORTED_VERB'

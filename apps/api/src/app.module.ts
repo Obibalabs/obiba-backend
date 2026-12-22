@@ -64,6 +64,7 @@ import { StarknetBackendService } from './modules/starknet.service';
 import { StarknetResolver } from './modules/starknet.resolver';
 import { NetworkDrawsResolver } from './modules/network-draws.resolver';
 import { SavingsProviders, SavingsResolver } from './modules/savings.resolver';
+import { ConfidentialPayoutRouting } from './modules/savings/routing';
 import { OffRampSimulationResolver } from './modules/offramp-simulation.resolver';
 
 export interface AppOptions {
@@ -74,8 +75,10 @@ export interface AppOptions {
 export class AppModule {
   static create(config: AppConfig, options: AppOptions = {}): DynamicModule {
     const operations = loadPersistedOperations(config.PERSISTED_OPERATIONS_FILE);
+    const confidentialRouting = new ConfidentialPayoutRouting();
     const providers: Provider[] = [
       { provide: APP_CONFIG, useValue: config },
+      { provide: ConfidentialPayoutRouting, useValue: confidentialRouting },
       {
         provide: PG_POOL,
         useFactory: () =>
@@ -152,6 +155,7 @@ export class AppModule {
                   groupId: config.PRIVATE_BALANCE_GROUP!,
                   viewAccount: config.PRIVATE_BALANCE_VIEW_ACCOUNT!,
                   appOrigin: config.APP_ORIGIN ?? 'https://app.obibajk.com',
+                  confidentialRoutes: (request) => confidentialRouting.resolve(request),
                 })
               : null,
           ),

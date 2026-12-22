@@ -89,6 +89,7 @@ export interface LiveDirectory {
   pendingTreasuryFundings(limit: number, minAgeSeconds: number): Promise<PendingTreasuryFunding[]>;
   treasuryPayout(transferId: string, businessId: string, recipientUid: string, units: string): Promise<string>;
   openPayrollPayout(input: PayrollPayoutOpen): Promise<string>;
+  setPayrollPayoutProvider(payoutId: string, providerId: string): Promise<string>;
   payrollPayoutStates(runId: string): Promise<PayrollPayoutState[]>;
   cancelPayrollPayout(payoutId: string): Promise<string>;
 }
@@ -186,6 +187,14 @@ export class PgLiveDirectory implements LiveDirectory {
       'select bridge.open_payroll_payout($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) as s',
       [i.payoutId, i.businessId, i.runId, i.employeeId, i.recipientUid, i.rail, i.units, i.destination, i.network, i.maxFeeUnits ?? '0'],
     );
+    return rows[0]?.s ?? 'FAILED';
+  }
+
+  async setPayrollPayoutProvider(payoutId: string, providerId: string): Promise<string> {
+    const { rows } = await this.live.query<{ s: string }>('select bridge.set_payroll_payout_provider($1, $2) as s', [
+      payoutId,
+      providerId,
+    ]);
     return rows[0]?.s ?? 'FAILED';
   }
 

@@ -8,6 +8,9 @@ import {
   type SavingsHistoryEntry,
   type SavingsOperationHandle,
   type SavingsOperationRequest,
+  type SavingsPayoutDecision,
+  type SavingsPayoutRecipient,
+  type SavingsPayoutRoute,
   type SavingsRecipientResolution,
   type SavingsVerb,
 } from './types';
@@ -139,6 +142,47 @@ export class ConfidentialSavingsRegistry {
     return eligible[0]!;
   }
 
+  async resolvePayoutRoutes(
+    ctx: SavingsContext,
+    recipients: readonly SavingsPayoutRecipient[],
+  ): Promise<SavingsPayoutDecision[]> {
+    if (ctx.scope !== 'BUSINESS' || !ctx.businessId) {
+      throw new SavingsError('SCOPE_UNSUPPORTED', 'payout routing is only available to a business');
+    }
+    const providers = this.list().filter((p) => typeof p.resolvePayoutRoute === 'function');
+    return Promise.all(
+      recipients.map(async (recipient) => {
+        const routes = await Promise.all(
+          providers.map(async (provider) => {
+            try {
+              return await (provider.resolvePayoutRoute as NonNullable<ConfidentialSavingsProvider['resolvePayoutRoute']>)(
+                ctx,
+                recipient,
+              );
+            } catch {
+              return {
+                providerId: provider.id,
+                reference: recipient.reference,
+                recipientRef: null,
+                rail: 'unavailable',
+                ready: false,
+                requiresRecipientSetup: false,
+                unavailableReason: 'unreachable',
+              } satisfies SavingsPayoutRoute;
+            }
+          }),
+        );
+        return { reference: recipient.reference, chosen: pickPayoutRoute(routes, this), routes };
+      }),
+    );
+  }
+
+  choosePayoutRoute(routes: readonly SavingsPayoutRoute[]): SavingsPayoutRoute {
+    const chosen = pickPayoutRoute(routes, this);
+    if (!chosen) throw new SavingsError('NO_PROVIDER_FOR_PAYOUT', 'no savings provider can deliver this payment');
+    return chosen;
+  }
+
   async prepareOperation(
     ctx: SavingsContext,
     request: SavingsOperationRequest,
@@ -148,6 +192,24 @@ export class ConfidentialSavingsRegistry {
     const account = this.routeVerb(accounts, request.verb, providerId);
     return this.get(account.providerId).prepareOperation(ctx, account, request);
   }
+}
+
+function pickPayoutRoute(
+  routes: readonly SavingsPayoutRoute[],
+  registry: ConfidentialSavingsRegistry,
+): SavingsPayoutRoute | null {
+  const rank = (providerId: string) => {
+    try {
+      return MATURITY_RANK[registry.get(providerId).maturity] ?? 9;
+    } catch {
+      return 9;
+    }
+  };
+  return (
+    [...routes]
+      .filter((route) => route.ready)
+      .sort((a, b) => rank(a.providerId) - rank(b.providerId) || a.providerId.localeCompare(b.providerId))[0] ?? null
+  );
 }
 
 function unavailableAccount(provider: ConfidentialSavingsProvider, ctx: SavingsContext, err: unknown): SavingsAccountDescriptor {
@@ -162,6 +224,7 @@ function unavailableAccount(provider: ConfidentialSavingsProvider, ctx: SavingsC
     privacyMode: 'confidential',
     asset: { symbol: 'USDC', decimals: 6, contract: null, issuer: null },
     balanceSource: 'LEDGER',
+    balanceRole: ctx.scope === 'BUSINESS' ? 'LEDGER_BACKING' : 'PRODUCT_BALANCE',
     custody: 'DEVICE_KEYS',
     maturity: provider.maturity,
     deviceFlow: 'unavailable',
@@ -180,6 +243,7 @@ function emptyBalance(account: SavingsAccountDescriptor, reason: string): Saving
     pendingUnits: null,
     confirmedUnits: null,
     source: account.balanceSource,
+    role: account.balanceRole,
     verifiedAt: null,
     stale: true,
     unavailableReason: reason,

@@ -517,3 +517,96 @@ describe('scheduled paydays from the Business Treasury', () => {
     clock = startClock;
   });
 });
+
+describe('choosing a confidential provider before the payroll is prepared', () => {
+  const asked: Array<{ businessId: string; callerUid: string; references: string[] }> = [];
+
+  const routedPayroll = (
+    answer: (uid: string | null) => { providerId: string | null; ready: boolean; reason: string | null } | 'throw',
+  ) =>
+    new Payroll(team, NO_RELAY, NO_PROVER, alerts, {
+      now,
+      token: TOKEN,
+      batchSize: 8,
+      maxUnits: 100_000_000_000n,
+      funding: 'treasury',
+      confidentialRoutes: async (request) => {
+        asked.push({
+          businessId: request.businessId,
+          callerUid: request.callerUid,
+          references: request.recipients.map((r) => r.reference),
+        });
+        return request.recipients.map((recipient) => {
+          const out = answer(recipient.uid);
+          if (out === 'throw') throw new Error('provider down');
+          return { reference: recipient.reference, ...out };
+        });
+      },
+    });
+
+  beforeEach(() => {
+    asked.length = 0;
+  });
+
+  test('records the provider that will deliver each confidential payment', async () => {
+    const p = routedPayroll(() => ({ providerId: 'stellar-confidential', ready: true, reason: null }));
+    const run = await p.prepare(caller('owner'), business, period(), [
+      { employeeId: employees.ama!, units: '1000000000' },
+      { employeeId: employees.kofi!, units: '500000000' },
+    ], true, undefined, 'confidential');
+    const rows = await conf('SELECT employee_id, provider_id FROM payroll_items WHERE run_id = $1 ORDER BY employee_id', [run.runId]);
+    expect(rows.every((r) => r.provider_id === 'stellar-confidential')).toBe(true);
+    expect(asked).toHaveLength(1);
+    expect(asked[0]!.businessId).toBe(canonical);
+    expect(asked[0]!.callerUid).toBe(uid('owner'));
+    expect(asked[0]!.references.sort()).toEqual([employees.ama!, employees.kofi!].sort());
+  });
+
+  test('refuses the whole payroll when someone cannot be paid confidentially', async () => {
+    const p = routedPayroll((u) =>
+      u === uid('kofi') ? { providerId: null, ready: false, reason: 'recipient_setup' } : { providerId: 'stellar-confidential', ready: true, reason: null },
+    );
+    const chosen = period();
+    await expect(
+      p.prepare(caller('owner'), business, chosen, [
+        { employeeId: employees.ama!, units: '1000000000' },
+        { employeeId: employees.kofi!, units: '500000000' },
+      ], true, undefined, 'confidential'),
+    ).rejects.toMatchObject({ code: 'RECIPIENT_NOT_READY' });
+    expect(await conf('SELECT employee_id FROM payroll_entitlements WHERE business_id = $1 AND period = $2', [business, chosen])).toEqual([]);
+  });
+
+  test('never quietly pays that person publicly instead', async () => {
+    const p = routedPayroll(() => ({ providerId: null, ready: false, reason: 'recipient_setup' }));
+    const chosen = period();
+    await expect(
+      p.prepare(caller('owner'), business, chosen, [{ employeeId: employees.ama!, units: '1000000000' }], true, undefined, 'confidential'),
+    ).rejects.toMatchObject({ code: 'RECIPIENT_NOT_READY' });
+    expect(await conf('SELECT id FROM payroll_runs WHERE business_id = $1 AND period = $2', [business, chosen])).toEqual([]);
+  });
+
+  test('leaves a public payroll alone', async () => {
+    const p = routedPayroll(() => ({ providerId: null, ready: false, reason: 'recipient_setup' }));
+    const run = await p.prepare(caller('owner'), business, period(), [{ employeeId: employees.ama!, units: '1000000000' }], true, undefined, 'public');
+    expect(run.privacy).toBe('public');
+    expect(asked).toHaveLength(0);
+  });
+
+  test('does not route external wallet payouts through a confidential provider', async () => {
+    const p = routedPayroll(() => ({ providerId: 'stellar-confidential', ready: true, reason: null }));
+    const run = await p.prepare(caller('owner'), business, period(), [
+      { employeeId: employees.ama!, units: '1000000000' },
+      { employeeId: employees.wally!, units: '200000000', expectedAccount: WALLET },
+    ], true, undefined, 'confidential');
+    expect(asked[0]!.references).toEqual([employees.ama!]);
+    const wally = await conf('SELECT provider_id, privacy FROM payroll_items WHERE run_id = $1 AND employee_id = $2', [run.runId, employees.wally!]);
+    expect(wally[0]).toMatchObject({ provider_id: null, privacy: 'public' });
+  });
+
+  test('stops rather than guesses when provider routing is unreachable', async () => {
+    const p = routedPayroll(() => 'throw');
+    await expect(
+      p.prepare(caller('owner'), business, period(), [{ employeeId: employees.ama!, units: '1000000000' }], true, undefined, 'confidential'),
+    ).rejects.toMatchObject({ code: 'ROUTE_UNAVAILABLE' });
+  });
+});

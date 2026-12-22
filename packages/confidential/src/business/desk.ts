@@ -137,6 +137,28 @@ export class PayrollDesk {
     });
   }
 
+  async confidentialPayoutTargets(
+    caller: VerifiedCaller,
+    businessId: string,
+    employeeIds: string[],
+  ): Promise<Array<{ employeeId: string; uid: string | null; name: string; payable: boolean }>> {
+    if (employeeIds.length === 0 || employeeIds.length > 500 || employeeIds.some((value) => !UUID.test(value))) {
+      throw new BusinessError('INVALID_INPUT', 'Review the selected recipients');
+    }
+    const business = await this.view(businessId, caller, 'payroll.prepare');
+    const { rows } = await this.db.query(
+      `SELECT id, uid, name, recipient_kind, state FROM employees
+        WHERE business_id = $1 AND id = ANY($2::uuid[])`,
+      [business.id, employeeIds],
+    );
+    return rows.map((row) => ({
+      employeeId: String(row.id),
+      uid: row.state === 'linked' && row.recipient_kind !== 'external_wallet' ? (row.uid as string | null) : null,
+      name: String(row.name),
+      payable: row.state === 'linked' && row.recipient_kind !== 'external_wallet',
+    }));
+  }
+
   async discardDraft(caller: VerifiedCaller, businessId: string, draftId: string, version: number) {
     const business = await this.view(businessId, caller, 'payroll.prepare');
     const result = await this.db.query('DELETE FROM payroll_drafts WHERE id=$1 AND business_id=$2 AND author=$3 AND version=$4', [id(draftId), business.id, caller.uid, version]);

@@ -4,6 +4,7 @@ import {
   aggregateSavingsBalances,
   canTransitionSavingsOperation,
   mergeSavingsHistory,
+  reconcileLedgerBacking,
   rescaleUnits,
   type ConfidentialSavingsProvider,
   type SavingsAccountDescriptor,
@@ -11,11 +12,13 @@ import {
   type SavingsContext,
   type SavingsHistoryEntry,
   type SavingsOperationHandle,
+  type SavingsPayoutRecipient,
+  type SavingsPayoutRoute,
   type SavingsProviderCapabilities,
   type SavingsVerb,
 } from '../src/savings';
 
-const ctx: SavingsContext = { uid: 'uid-1', scope: 'PERSONAL', businessId: null, email: null, emailVerified: true, authTime: 1766361600 };
+const ctx: SavingsContext = { uid: 'uid-1', scope: 'PERSONAL', businessId: null, businessActions: [], email: null, emailVerified: true, authTime: 1766361600 };
 
 const caps = (over: Partial<SavingsProviderCapabilities> = {}): SavingsProviderCapabilities => ({
   supportsDeposits: true,
@@ -41,6 +44,7 @@ function account(over: Partial<SavingsAccountDescriptor> & { providerId: string 
     privacyMode: 'confidential',
     asset: { symbol: 'USDC', decimals: 6, contract: null, issuer: null },
     balanceSource: 'LEDGER',
+    balanceRole: 'PRODUCT_BALANCE',
     custody: 'DEVICE_KEYS',
     maturity: 'testnet_ready',
     deviceFlow: 'fake-v1',
@@ -59,6 +63,7 @@ function balance(over: Partial<SavingsBalance> & { providerId: string }): Saving
     pendingUnits: '0',
     confirmedUnits: null,
     source: 'LEDGER',
+    role: 'PRODUCT_BALANCE',
     verifiedAt: '2026-12-22T00:00:00.000Z',
     stale: false,
     unavailableReason: null,
@@ -323,5 +328,177 @@ describe('savings operation states', () => {
     expect(canTransitionSavingsOperation('SUBMITTED', 'CONFIRMED')).toBe(true);
     expect(canTransitionSavingsOperation('CONFIRMED', 'SUBMITTED')).toBe(false);
     expect(canTransitionSavingsOperation('FAILED', 'CONFIRMED')).toBe(false);
+  });
+});
+
+class PayoutProvider implements ConfidentialSavingsProvider {
+  asked: SavingsPayoutRecipient[] = [];
+
+  constructor(
+    readonly id: string,
+    readonly chain: string,
+    readonly maturity: SavingsAccountDescriptor['maturity'],
+    private readonly outcome: (recipient: SavingsPayoutRecipient) => SavingsPayoutRoute | Error,
+  ) {}
+
+  readonly capabilities = caps();
+
+  async describeAccount(c: SavingsContext): Promise<SavingsAccountDescriptor> {
+    return account({ providerId: this.id, scope: c.scope, balanceRole: 'LEDGER_BACKING', supportedVerbs: [] });
+  }
+
+  async readBalance(): Promise<SavingsBalance> {
+    return balance({ providerId: this.id, role: 'LEDGER_BACKING' });
+  }
+
+  async readHistory(): Promise<SavingsHistoryEntry[]> {
+    return [];
+  }
+
+  async prepareOperation(): Promise<SavingsOperationHandle> {
+    throw new SavingsError('UNSUPPORTED_VERB', 'business accounts do not prepare savings operations');
+  }
+
+  async resolvePayoutRoute(_c: SavingsContext, recipient: SavingsPayoutRecipient): Promise<SavingsPayoutRoute> {
+    this.asked.push(recipient);
+    const out = this.outcome(recipient);
+    if (out instanceof Error) throw out;
+    return out;
+  }
+}
+
+const businessCtx: SavingsContext = {
+  uid: 'uid-admin',
+  scope: 'BUSINESS',
+  businessId: 'a1b2c3d4e5f6a1b2c3d4e5f6',
+  businessActions: ['business.view', 'payroll.prepare'],
+  email: null,
+  emailVerified: true,
+  authTime: 1766361600,
+};
+
+const payoutRoute = (over: Partial<SavingsPayoutRoute> & { providerId: string; reference: string }): SavingsPayoutRoute => ({
+  recipientRef: null,
+  rail: 'rail',
+  ready: false,
+  requiresRecipientSetup: false,
+  unavailableReason: null,
+  ...over,
+});
+
+describe('business backing never becomes a second balance', () => {
+  it('keeps ledger backing out of the product total', () => {
+    const aggregate = aggregateSavingsBalances([
+      balance({ providerId: 'device', role: 'PRODUCT_BALANCE', availableUnits: '1000000', pendingUnits: '0' }),
+      balance({ providerId: 'treasury', role: 'LEDGER_BACKING', availableUnits: '9000000', pendingUnits: '500000' }),
+    ]);
+    expect(aggregate.availableUnits).toBe('1000000');
+    expect(aggregate.totalUnits).toBe('1000000');
+    expect(aggregate.backingUnits).toBe('9500000');
+    expect(aggregate.sources.find((s) => s.providerId === 'treasury')!.counted).toBe(false);
+    expect(aggregate.complete).toBe(true);
+  });
+
+  it('reports no product balance at all when every source is backing', () => {
+    const aggregate = aggregateSavingsBalances([
+      balance({ providerId: 'treasury', role: 'LEDGER_BACKING', availableUnits: '9000000', pendingUnits: '0' }),
+    ]);
+    expect(aggregate.availableUnits).toBe('0');
+    expect(aggregate.totalUnits).toBe('0');
+    expect(aggregate.confirmedUnits).toBeNull();
+    expect(aggregate.complete).toBe(false);
+    expect(aggregate.backingComplete).toBe(true);
+  });
+
+  it('withholds the backing figure when one backing source cannot be read', () => {
+    const aggregate = aggregateSavingsBalances([
+      balance({ providerId: 'a', role: 'LEDGER_BACKING', availableUnits: '1000000', pendingUnits: '0' }),
+      balance({ providerId: 'b', role: 'LEDGER_BACKING', availableUnits: null, pendingUnits: null, stale: true, unavailableReason: 'omnibus_custody' }),
+    ]);
+    expect(aggregate.backingUnits).toBeNull();
+    expect(aggregate.backingComplete).toBe(false);
+  });
+});
+
+describe('reconcileLedgerBacking', () => {
+  const ledger = { decimals: 6, availableUnits: '4000000', reservedUnits: '1000000' };
+
+  it('compares the ledger with the backing at the finer scale', () => {
+    const aggregate = aggregateSavingsBalances([
+      balance({ providerId: 'treasury', role: 'LEDGER_BACKING', decimals: 7, availableUnits: '50000000', pendingUnits: '0' }),
+    ]);
+    const out = reconcileLedgerBacking(ledger, aggregate);
+    expect(out).toMatchObject({ decimals: 7, ledgerUnits: '50000000', backingUnits: '50000000', driftUnits: '0', verdict: 'IN_SYNC', complete: true });
+  });
+
+  it('calls a shortfall short and a surplus over', () => {
+    const short = reconcileLedgerBacking(
+      ledger,
+      aggregateSavingsBalances([balance({ providerId: 't', role: 'LEDGER_BACKING', availableUnits: '4000000', pendingUnits: '0' })]),
+    );
+    expect(short).toMatchObject({ verdict: 'SHORT', driftUnits: '-1000000' });
+    const over = reconcileLedgerBacking(
+      ledger,
+      aggregateSavingsBalances([balance({ providerId: 't', role: 'LEDGER_BACKING', availableUnits: '6000000', pendingUnits: '0' })]),
+    );
+    expect(over).toMatchObject({ verdict: 'OVER', driftUnits: '1000000' });
+  });
+
+  it('says unknown rather than guessing when the backing is not observable', () => {
+    const aggregate = aggregateSavingsBalances([
+      balance({ providerId: 't', role: 'LEDGER_BACKING', availableUnits: null, pendingUnits: null, stale: true, unavailableReason: 'omnibus_custody' }),
+    ]);
+    expect(reconcileLedgerBacking(ledger, aggregate)).toMatchObject({ verdict: 'UNKNOWN', backingUnits: null, driftUnits: null, complete: false });
+  });
+});
+
+describe('confidential payout routing', () => {
+  const ready = (id: string) => new PayoutProvider(id, id, 'testnet_ready', (r) => payoutRoute({ providerId: id, reference: r.reference, ready: true, recipientRef: 'personal:confidential' }));
+
+  it('refuses to route for a personal scope', async () => {
+    const registry = new ConfidentialSavingsRegistry([ready('one')]);
+    await expect(registry.resolvePayoutRoutes(ctx, [{ reference: 'e1', uid: 'uid-2', handle: null }])).rejects.toThrow(SavingsError);
+  });
+
+  it('prefers the more mature provider and stays deterministic', async () => {
+    const mature = new PayoutProvider('zeta', 'zeta', 'production_ready', (r) => payoutRoute({ providerId: 'zeta', reference: r.reference, ready: true }));
+    const registry = new ConfidentialSavingsRegistry([ready('alpha'), mature]);
+    const [decision] = await registry.resolvePayoutRoutes(businessCtx, [{ reference: 'e1', uid: 'uid-2', handle: null }]);
+    expect(decision!.chosen!.providerId).toBe('zeta');
+    expect(decision!.routes).toHaveLength(2);
+  });
+
+  it('chooses nobody when no provider is ready and says the recipient needs setup', async () => {
+    const notReady = new PayoutProvider('alpha', 'alpha', 'testnet_ready', (r) =>
+      payoutRoute({ providerId: 'alpha', reference: r.reference, ready: false, requiresRecipientSetup: true, unavailableReason: 'recipient_setup' }),
+    );
+    const registry = new ConfidentialSavingsRegistry([notReady]);
+    const [decision] = await registry.resolvePayoutRoutes(businessCtx, [{ reference: 'e1', uid: 'uid-2', handle: null }]);
+    expect(decision!.chosen).toBeNull();
+    expect(decision!.routes[0]).toMatchObject({ requiresRecipientSetup: true, unavailableReason: 'recipient_setup' });
+    expect(() => registry.choosePayoutRoute(decision!.routes)).toThrow(SavingsError);
+  });
+
+  it('survives a provider that throws and never reports it ready', async () => {
+    const broken = new PayoutProvider('alpha', 'alpha', 'testnet_ready', () => new Error('boom'));
+    const registry = new ConfidentialSavingsRegistry([broken, ready('beta')]);
+    const [decision] = await registry.resolvePayoutRoutes(businessCtx, [{ reference: 'e1', uid: 'uid-2', handle: null }]);
+    expect(decision!.routes.find((r) => r.providerId === 'alpha')).toMatchObject({ ready: false, unavailableReason: 'unreachable' });
+    expect(decision!.chosen!.providerId).toBe('beta');
+  });
+
+  it('answers every recipient it was asked about, in order', async () => {
+    const provider = new PayoutProvider('alpha', 'alpha', 'testnet_ready', (r) =>
+      payoutRoute({ providerId: 'alpha', reference: r.reference, ready: r.uid !== null, unavailableReason: r.uid ? null : 'recipient_unknown' }),
+    );
+    const registry = new ConfidentialSavingsRegistry([provider]);
+    const decisions = await registry.resolvePayoutRoutes(businessCtx, [
+      { reference: 'e1', uid: 'uid-2', handle: null },
+      { reference: 'e2', uid: null, handle: null },
+    ]);
+    expect(decisions.map((d) => [d.reference, d.chosen !== null])).toEqual([
+      ['e1', true],
+      ['e2', false],
+    ]);
   });
 });

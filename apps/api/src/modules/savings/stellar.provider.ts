@@ -7,6 +7,8 @@ import type {
   SavingsHistoryEntry,
   SavingsOperationHandle,
   SavingsOperationRequest,
+  SavingsPayoutRecipient,
+  SavingsPayoutRoute,
   SavingsProviderCapabilities,
   SavingsRecipientResolution,
 } from '@obiba/intents';
@@ -15,6 +17,8 @@ import type { PrivateBalances } from '../private-balance.resolver';
 
 export const STELLAR_SAVINGS_PROVIDER_ID = 'stellar-confidential';
 export const STELLAR_SAVINGS_DEVICE_FLOW = 'stellar-personal-v1';
+export const STELLAR_SAVINGS_TREASURY_FLOW = 'stellar-custody-shield-v1';
+export const STELLAR_CONFIDENTIAL_PAYOUT_RAIL = 'shield_desk';
 const STELLAR_DECIMALS = 7;
 
 const CAPABILITIES: SavingsProviderCapabilities = {
@@ -50,10 +54,11 @@ export class StellarSavingsProvider implements ConfidentialSavingsProvider {
     account: string | null,
     unavailableReason: string | null = null,
   ): SavingsAccountDescriptor {
+    const business = ctx.scope === 'BUSINESS';
     return {
       providerId: this.id,
       accountRef: account,
-      accountAddress: account,
+      accountAddress: business ? null : account,
       status,
       scope: ctx.scope,
       chain: this.chain,
@@ -65,18 +70,30 @@ export class StellarSavingsProvider implements ConfidentialSavingsProvider {
         contract: this.config.PRIVATE_BALANCE_TOKEN ?? null,
         issuer: null,
       },
-      balanceSource: 'DEVICE',
-      custody: 'DEVICE_KEYS',
+      balanceSource: business ? 'CUSTODY' : 'DEVICE',
+      balanceRole: business ? 'LEDGER_BACKING' : 'PRODUCT_BALANCE',
+      custody: business ? 'SERVER_CUSTODY' : 'DEVICE_KEYS',
       maturity: this.maturity,
-      deviceFlow: STELLAR_SAVINGS_DEVICE_FLOW,
+      deviceFlow: business ? STELLAR_SAVINGS_TREASURY_FLOW : STELLAR_SAVINGS_DEVICE_FLOW,
       addableUnits: null,
-      supportedVerbs: status === 'ACTIVE' ? ['ADD', 'SEND', 'WITHDRAW'] : [],
+      supportedVerbs: business || status !== 'ACTIVE' ? [] : ['ADD', 'SEND', 'WITHDRAW'],
       unavailableReason,
     };
   }
 
+  private async describeBusinessAccount(ctx: SavingsContext): Promise<SavingsAccountDescriptor> {
+    const service = this.balances.service;
+    if (!service) return this.descriptor('ABSENT', ctx, null, 'not_configured');
+    if (!ctx.businessId) return this.descriptor('ABSENT', ctx, null, 'business_unknown');
+    const ref = `treasury:${ctx.businessId}`;
+    const state = await service.desk.inspectBusinessPrivacy(ctx.businessId).catch(() => null);
+    if (!state) return this.descriptor('FAILED', ctx, ref, 'unreachable');
+    if (!state.exists) return this.descriptor('ABSENT', ctx, null, 'business_unknown');
+    return this.descriptor('ACTIVE', ctx, ref, null);
+  }
+
   async describeAccount(ctx: SavingsContext): Promise<SavingsAccountDescriptor> {
-    if (ctx.scope !== 'PERSONAL') return this.descriptor('ABSENT', ctx, null, 'personal_only');
+    if (ctx.scope === 'BUSINESS') return this.describeBusinessAccount(ctx);
     const service = this.balances.service;
     if (!service) return this.descriptor('ABSENT', ctx, null, 'not_configured');
     const view = await service.personal.view(this.caller(ctx)).catch(() => null);
@@ -92,7 +109,8 @@ export class StellarSavingsProvider implements ConfidentialSavingsProvider {
     return this.descriptor(status, ctx, view.account, status === 'ACTIVE' ? null : view.state);
   }
 
-  async readBalance(_ctx: SavingsContext, account: SavingsAccountDescriptor): Promise<SavingsBalance> {
+  async readBalance(ctx: SavingsContext, account: SavingsAccountDescriptor): Promise<SavingsBalance> {
+    const business = ctx.scope === 'BUSINESS';
     return {
       providerId: this.id,
       accountRef: account.accountRef,
@@ -100,11 +118,34 @@ export class StellarSavingsProvider implements ConfidentialSavingsProvider {
       availableUnits: null,
       pendingUnits: null,
       confirmedUnits: null,
-      source: 'DEVICE',
+      source: business ? 'CUSTODY' : 'DEVICE',
+      role: account.balanceRole,
       verifiedAt: null,
       stale: true,
-      unavailableReason: 'device_only',
+      unavailableReason: business ? 'omnibus_custody' : 'device_only',
     };
+  }
+
+  async resolvePayoutRoute(ctx: SavingsContext, recipient: SavingsPayoutRecipient): Promise<SavingsPayoutRoute> {
+    const route = (ready: boolean, unavailableReason: string | null, requiresRecipientSetup = false): SavingsPayoutRoute => ({
+      providerId: this.id,
+      reference: recipient.reference,
+      recipientRef: ready ? 'personal:confidential' : null,
+      rail: STELLAR_CONFIDENTIAL_PAYOUT_RAIL,
+      ready,
+      requiresRecipientSetup,
+      unavailableReason,
+    });
+    const service = this.balances.service;
+    if (!service) return route(false, 'not_configured');
+    if (!recipient.uid) return route(false, 'recipient_unknown');
+    const view = await service.personal
+      .view({ uid: recipient.uid, email: null, emailVerified: false, authTime: ctx.authTime })
+      .catch(() => null);
+    if (!view) return route(false, 'recipient_setup', true);
+    if (view.state === 'failed') return route(false, 'recipient_setup', true);
+    if (view.state !== 'active') return route(false, 'recipient_setup', true);
+    return route(true, null);
   }
 
   async readHistory(): Promise<SavingsHistoryEntry[]> {

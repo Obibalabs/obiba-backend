@@ -1801,9 +1801,11 @@ type Query {
   sandboxOp(id: String!): SandboxReceiptView
   sandboxOps(first: Int! = 20): [SandboxReceiptView!]!
   sandboxQuote(input: SandboxRequestInput!): SandboxQuoteView!
-  savingsAccount: SavingsAccountView!
+  savingsAccount(businessId: ID): SavingsAccountView!
   savingsBalance: SavingsBalanceView!
+  savingsDelivery(businessId: ID!, limit: Int! = 25): SavingsDeliveryView!
   savingsHistory(limit: Int! = 25): [SavingsActivityView!]!
+  savingsPayoutRoutes(businessId: ID!, employeeIds: [ID!]!): [SavingsPayoutDecisionView!]!
   savingsRecipient(query: String!): SavingsRecipientView!
   savingsRecipientRoutes(query: String!): SavingsRoutesView!
   savingsViewingKeyCustody: [SavingsCustodyView!]!
@@ -2187,6 +2189,38 @@ type SavingsCustodyView {
   unavailableReason: String
 }
 
+type SavingsDeliveryItemView {
+  amountUnits: String!
+  completedAt: String
+  createdAt: String!
+  decimals: Int!
+  failure: String
+  id: ID!
+  providerId: String
+  runId: ID!
+  settled: Boolean!
+  status: String!
+  updatedAt: String!
+  waitReason: String
+}
+
+type SavingsDeliveryView {
+  decimals: Int!
+  deliveredCount: Int!
+  deliveredUnits: String!
+  failedCount: Int!
+  inFlightCount: Int!
+  inFlightUnits: String!
+  items: [SavingsDeliveryItemView!]!
+  needsDecision: Boolean!
+  oldestInFlight: String
+  reconciled: Boolean!
+  reconciliation: String
+  treasuryAvailableUnits: String
+  treasuryReservedUnits: String
+  waitingCount: Int!
+}
+
 input SavingsOperationInput {
   amountUnits: String!
   providerId: String
@@ -2204,6 +2238,24 @@ type SavingsOperationView {
   requiresDeviceAuthorization: Boolean!
   state: String!
   verb: String!
+}
+
+type SavingsPayoutDecisionView {
+  displayName: String
+  providerId: String
+  ready: Boolean!
+  reference: String!
+  requiresRecipientSetup: Boolean!
+  routes: [SavingsPayoutRouteView!]!
+  unavailableReason: String
+}
+
+type SavingsPayoutRouteView {
+  providerId: String!
+  ready: Boolean!
+  reference: String!
+  requiresRecipientSetup: Boolean!
+  unavailableReason: String
 }
 
 type SavingsProviderView {
