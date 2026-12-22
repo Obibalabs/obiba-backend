@@ -753,6 +753,7 @@ type Mutation {
   activateStarknetSavings(input: ActivateStarknetSavingsInput!): String!
   addPersonalContactToBusiness(businessId: ID!, category: String, department: String, payrollId: String, personalContactId: ID!): BusinessContact!
   approvePayrollSchedule(approvalJson: String, businessId: ID!, externalApproved: Boolean! = false, scheduleHash: String!, version: Int!): PayrollSchedule!
+  approveStrk20Allowance(operationId: ID!): Boolean!
   approveStrk20Operation(input: Strk20ApprovalInput!): Boolean!
   authorizeNetworkDraw(input: AuthorizeNetworkDrawInput!): NetworkDrawView!
   beginCheckoutApproval(checkoutId: String!, sourceAccountId: String!): PaymentApproval!

@@ -21,6 +21,8 @@ import { classifyRecipient } from './recipients';
 import { identityOf, type ObibaRequest } from '../security/request';
 import { StarknetBackendService } from './starknet.service';
 
+const EXECUTE_GRACE_MS = 4_000;
+const ALLOWANCE_WAIT_MS = 90_000;
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 @ObjectType()
@@ -814,8 +816,35 @@ export class StarknetResolver {
     const { uid } = identityOf(req);
     if (!uuidPattern.test(operationId)) throw appError('BAD_INPUT', 'operationId');
     const agent = this.strk20Agent();
-    void agent.execute(operationId, uid).catch(() => undefined);
-    await this.audit.record({ actor: uid, action: 'starknet.strk20.execute', target: operationId, outcome: 'ALLOWED' });
+    return this.startAgentStep(uid, operationId, 'starknet.strk20.execute', agent.execute(operationId, uid));
+  }
+
+  @Mutation(() => Boolean)
+  @RateLimit('money')
+  async approveStrk20Allowance(
+    @Context('req') req: ObibaRequest,
+    @Args('operationId', { type: () => ID }) operationId: string,
+  ): Promise<boolean> {
+    const { uid } = identityOf(req);
+    if (!uuidPattern.test(operationId)) throw appError('BAD_INPUT', 'operationId');
+    const agent = this.strk20Agent();
+    return this.startAgentStep(uid, operationId, 'starknet.strk20.allowance',
+      agent.approveAllowance(operationId, uid, 'USDC'), ALLOWANCE_WAIT_MS);
+  }
+
+  private async startAgentStep(uid: string, operationId: string, action: string, step: Promise<unknown>,
+    waitMs = EXECUTE_GRACE_MS): Promise<boolean> {
+    let failed = false;
+    const running = step.then(() => undefined, () => { failed = true; });
+    await Promise.race([running, new Promise((resolve) => setTimeout(resolve, waitMs))]);
+    const record = (outcome: 'ALLOWED' | 'DENIED') =>
+      this.audit.record({ actor: uid, action, target: operationId, outcome });
+    if (failed) {
+      await record('DENIED');
+      throw appError('SERVICE_PAUSED', 'savings');
+    }
+    void running.then(() => { if (failed) void record('DENIED').catch(() => undefined); });
+    await record('ALLOWED');
     return true;
   }
 
