@@ -148,7 +148,7 @@ export class RpcStarknetClient implements StarknetChainClient {
 
   async submitSignedInvoke(transaction: import('./strk20-invoke').Strk20Invoke): Promise<string> {
     try {
-      const result = await this.rpc<{ transaction_hash: string }>('starknet_addInvokeTransaction', [{ invoke_transaction: transaction }]);
+      const result = await this.rpc<{ transaction_hash: string }>('starknet_addInvokeTransaction', [transaction]);
       return normalizeHex(result.transaction_hash);
     } catch (error) {
       throw new Error('STRK20 submission delivery unknown', { cause: error });
