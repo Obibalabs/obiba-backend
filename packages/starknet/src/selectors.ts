@@ -43,6 +43,14 @@ export const SELECTORS: Record<string, string> = {
   pool_config: '0x81bc235bb46215cefef930fced09b8dd9bf6f759290e88efd189ef9f90b4f4',
   details: '0x37e66cf188cdb375a81f323e742c916b5e3db89ab2f5bc1c9d835e5ceddfdf3',
   epoch_state: '0x2382bb42f5c16fdfd9084ef1e745f860ad106355dfed6aef3a562b53653793',
+  get_note: '0x415b4dc014f2ddfa618072aa2ac01257ef9600c971c994ac51d1fb5d842e95',
+  get_channel_info: '0x5b86d7ff60597b6bd1284f0bc518ad9acd0a212a29567811b3ff3ac6772c34',
+  get_num_of_channels: '0x3dd96f9f4c6d6e8a31f13b4f6bddb32618aaea7439310de036bc5c244a43c3d',
+  channel_exists: '0x38882f5dabe5f35d250ca7b1773f5ff7c8f907f9793471b65768054edcb81f3',
+  subchannel_exists: '0x3947e824d87f31e3d6f833e7d8fc03ca26726e4fe8731f7436fda475c9800a8',
+  get_subchannel_info: '0x215875c9e841a5529f9fca6df315a24863c5761a6f3e68205d58c8264b8bf04',
+  get_outgoing_channel_info: '0x370dd943689af261ab3d41a825201a637729aabfe599d1f22921a04c2ace70d',
+  nullifier_exists: '0x3371a74900885340266b1e194ace6c3bcb8d208db1798719f826b140098475c',
 };
 
 export const EVENT_KEYS = {

@@ -113,7 +113,8 @@ export class MemoryStarknetStore implements StarknetStore {
     accountClass?: StarknetAccountClass,
   ): Promise<StarknetAccountRecord[]> {
     return [...this.accounts.values()]
-      .filter((a) => a.ownerUid === ownerUid && (!accountClass || a.accountClass === accountClass))
+      .filter((a) => a.ownerUid === ownerUid && a.status !== 'ARCHIVED' &&
+        (!accountClass || a.accountClass === accountClass))
       .map((a) => ({ ...a, retiredTongoKeys: [...a.retiredTongoKeys] }));
   }
 
@@ -422,12 +423,14 @@ export class PgStarknetStore implements StarknetStore {
   ): Promise<StarknetAccountRecord[]> {
     const res = accountClass
       ? await db.query(
-          'select * from starknet.accounts where owner_uid = $1 and account_class = $2 order by created_at desc',
+          `select * from starknet.accounts where owner_uid = $1 and account_class = $2
+             and status <> 'ARCHIVED' order by created_at desc`,
           [ownerUid, accountClass],
         )
-      : await db.query('select * from starknet.accounts where owner_uid = $1 order by created_at desc', [
-          ownerUid,
-        ]);
+      : await db.query(
+          "select * from starknet.accounts where owner_uid = $1 and status <> 'ARCHIVED' order by created_at desc",
+          [ownerUid],
+        );
     return res.rows.map((r) => this.mapAccount(r));
   }
 

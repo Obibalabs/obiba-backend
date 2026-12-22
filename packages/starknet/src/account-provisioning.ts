@@ -100,12 +100,24 @@ export class StarknetAccountProvisioning {
       if (!hexEquals(await this.chain.getChainId(), this.chainId)) throw new Error('Starknet provisioning chain mismatch');
 
       await db.query(
+        `update starknet.account_provisioning p
+         set salt = gen_random_uuid(), passkey_id = null, deployment_address = null, deployment_tx_hash = null,
+             deployment_retry_at = null, account_id = null, admission_tx_hash = null, admission_retry_at = null,
+             next_attempt_at = $3
+         from starknet.accounts a
+         where a.id = p.account_id and a.status = 'ARCHIVED'
+           and p.chain_id = $1 and p.asset_contract = $2`,
+        [this.chainId, this.asset, this.now()],
+      );
+
+      await db.query(
         `insert into starknet.account_provisioning (owner_uid, chain_id, asset_contract, next_attempt_at)
          select u.uid, $1, $2, $3 from identity.users u where u.status = 'active'
            and not exists (select 1 from starknet.account_provisioning p
              where p.owner_uid = u.uid and p.chain_id = $1 and p.asset_contract = $2)
            and not exists (select 1 from starknet.accounts a
-             where a.owner_uid = u.uid and a.account_class = 'PERSONAL' and a.asset_contract = $2)
+             where a.owner_uid = u.uid and a.account_class = 'PERSONAL' and a.asset_contract = $2
+               and a.status <> 'ARCHIVED')
          order by u.uid limit 100
          on conflict (owner_uid, chain_id, asset_contract) do nothing`,
         [this.chainId, this.asset, this.now()],

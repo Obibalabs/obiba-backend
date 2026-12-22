@@ -195,5 +195,27 @@ describePg('Starknet account provisioning on PostgreSQL', () => {
       await session.query('rollback');
       session.release();
     }
+
+    const firstAddress = deployed;
+    await admin.query("update starknet.accounts set status = 'ARCHIVED' where id = $1", [accountId]);
+    expect(await store.listAccountsByOwner(uid)).toEqual([]);
+    admitted = false;
+    submitted.mockImplementationOnce(async (request) => {
+      const call = request.calls[0]!;
+      const [, salt, , , ...constructor] = call.calldata;
+      deployed = normalizeHex(hash.calculateContractAddressFromHash(salt!, classHash, constructor, '0x0'));
+      if (automaticAdmission) admitted = true;
+      return { txHash: '0x6001' };
+    });
+    currentTime = new Date(currentTime.getTime() + 61_000);
+    await provisioner.run();
+    expect(deployed).not.toBe(firstAddress);
+    currentTime = new Date(currentTime.getTime() + 61_000);
+    await expect(provisioner.run()).resolves.toEqual({ linked: 1, failed: 0 });
+    expect(await store.listAccountsByOwner(uid)).toMatchObject([
+      { ownerUid: uid, smartAccountAddress: deployed, starkPublicKey: '0x0', passkeyEnabled: true },
+    ]);
+    expect((await admin.query('select status from starknet.accounts where id = $1', [accountId])).rows)
+      .toEqual([{ status: 'ARCHIVED' }]);
   });
 });

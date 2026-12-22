@@ -692,6 +692,23 @@ export class StarknetResolver {
     return this.strk20Client;
   }
 
+  private async strk20OperationAccount(uid: string, operationId: string): Promise<string | null> {
+    const rows = await withUserTx(this.pool, uid, (client) => client.query<{ account_id: string }>(
+      'select account_id from starknet.strk20_operations where id = $1', [operationId],
+    )).catch(() => null);
+    return rows?.rows[0]?.account_id ?? null;
+  }
+
+  private async recordStrk20Notes(uid: string, accountId: string): Promise<void> {
+    const rows = await withUserTx(this.pool, uid, (client) => client.query<{ max_pool_fee: string }>(
+      `select max_pool_fee from starknet.strk20_operations where account_id = $1
+       order by created_at desc limit 1`, [accountId],
+    )).catch(() => null);
+    const maxPoolFee = rows?.rows[0]?.max_pool_fee;
+    if (!maxPoolFee) return;
+    await this.strk20Agent().refresh(accountId, uid, BigInt(maxPoolFee));
+  }
+
   private async strk20Account(uid: string, accountId: string) {
     const s = this.starknet.requireEnabled();
     if (!hexEquals(s.config.chainId, STARKNET_SEPOLIA_CHAIN_ID)) throw appError('NOT_FOUND', 'accountId');
@@ -721,6 +738,7 @@ export class StarknetResolver {
     const account = await this.strk20Account(uid, input.accountId);
     const { accepted } = await this.strk20Agent()
       .sealViewingKey(account.smartAccountAddress, { epk: input.epk, iv: input.iv, ct: input.ct });
+    if (accepted === true) void this.recordStrk20Notes(uid, account.id).catch(() => undefined);
     return accepted === true;
   }
 
@@ -827,7 +845,12 @@ export class StarknetResolver {
     const { uid } = identityOf(req);
     if (!uuidPattern.test(operationId)) throw appError('BAD_INPUT', 'operationId');
     const agent = this.strk20Agent();
-    return this.startAgentStep(uid, operationId, 'starknet.strk20.execute', agent.execute(operationId, uid));
+    return this.startAgentStep(uid, operationId, 'starknet.strk20.execute',
+      agent.execute(operationId, uid).then(async (result) => {
+        const accountId = await this.strk20OperationAccount(uid, operationId);
+        if (accountId) await this.recordStrk20Notes(uid, accountId).catch(() => undefined);
+        return result;
+      }));
   }
 
   @Mutation(() => Boolean)
