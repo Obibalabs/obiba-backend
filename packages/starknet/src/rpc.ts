@@ -45,9 +45,11 @@ export class RpcStarknetClient implements StarknetChainClient {
       if (!res.ok) {
         throw new Error('RPC request failed');
       }
-      const json = (await res.json()) as { result?: T; error?: { code?: number; message?: string } };
+      const json = (await res.json()) as { result?: T; error?: { code?: number; message?: string; data?: unknown } };
       if (json.error) {
-        throw new StarknetRpcError(json.error.message || 'RPC error', json.error.code);
+        const data = json.error.data;
+        const detail = data === undefined ? '' : ' ' + (typeof data === 'string' ? data : JSON.stringify(data));
+        throw new StarknetRpcError(((json.error.message || 'RPC error') + detail).slice(0, 400), json.error.code);
       }
       return json.result as T;
     } finally {
@@ -148,8 +150,8 @@ export class RpcStarknetClient implements StarknetChainClient {
     try {
       const result = await this.rpc<{ transaction_hash: string }>('starknet_addInvokeTransaction', [{ invoke_transaction: transaction }]);
       return normalizeHex(result.transaction_hash);
-    } catch {
-      throw new Error('STRK20 submission delivery unknown');
+    } catch (error) {
+      throw new Error('STRK20 submission delivery unknown', { cause: error });
     }
   }
 
