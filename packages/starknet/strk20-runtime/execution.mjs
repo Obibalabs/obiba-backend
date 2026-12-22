@@ -128,8 +128,8 @@ export async function loadStrk20Execution(sdkDirectory) {
       if (txHash !== digest) throw new Error('STRK20 transaction hash mismatch');
       await operations.confirmSubmission(operation.id, txHash);
       return { transactionHash: txHash, status: 'SUBMITTED' };
-    } catch {
-      throw new Error('STRK20 operation could not be submitted');
+    } catch (error) {
+      throw new Error('STRK20 operation could not be submitted', { cause: error });
     }
   };
 }
@@ -158,7 +158,7 @@ export async function submitStrk20Allowance({ operationId, userId, accountClassH
     const txHash = strk20Felt(await submission.broadcast(signed));
     if (txHash !== digest) throw new Error('STRK20 allowance hash mismatch');
     return { transactionHash: txHash, status: 'SUBMITTED' };
-  } catch {
-    throw new Error('STRK20 allowance could not be submitted');
+  } catch (error) {
+    throw new Error('STRK20 allowance could not be submitted', { cause: error });
   }
 }

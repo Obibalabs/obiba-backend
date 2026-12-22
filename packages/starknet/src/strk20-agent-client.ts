@@ -68,7 +68,9 @@ export class Strk20AgentClient {
         signal: controller.signal,
       });
       const payload = (await res.json()) as T & { error?: string };
-      if (!res.ok || payload?.error) throw new Error('Private Savings is unavailable right now');
+      if (!res.ok || payload?.error) {
+        throw new Error('Private Savings is unavailable right now', { cause: payload?.error ?? `status ${res.status}` });
+      }
       return payload;
     } finally {
       clearTimeout(timer);

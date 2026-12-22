@@ -25,6 +25,17 @@ const EXECUTE_GRACE_MS = 4_000;
 const ALLOWANCE_WAIT_MS = 90_000;
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+function agentReason(error: unknown): string {
+  const parts: string[] = [];
+  let current: unknown = error;
+  while (current instanceof Error && parts.length < 4) {
+    parts.push(current.message);
+    current = current.cause;
+  }
+  if (typeof current === 'string') parts.push(current);
+  return (parts.join(' <- ') || 'failed').slice(0, 200);
+}
+
 @ObjectType()
 export class StarknetConfigView {
   @Field() enabled!: boolean;
@@ -835,15 +846,16 @@ export class StarknetResolver {
   private async startAgentStep(uid: string, operationId: string, action: string, step: Promise<unknown>,
     waitMs = EXECUTE_GRACE_MS): Promise<boolean> {
     let failed = false;
-    const running = step.then(() => undefined, () => { failed = true; });
+    let reason = '';
+    const running = step.then(() => undefined, (error: unknown) => { failed = true; reason = agentReason(error); });
     await Promise.race([running, new Promise((resolve) => setTimeout(resolve, waitMs))]);
-    const record = (outcome: 'ALLOWED' | 'DENIED') =>
-      this.audit.record({ actor: uid, action, target: operationId, outcome });
+    const record = (outcome: 'ALLOWED' | 'DENIED', details?: Record<string, string | number | boolean | null>) =>
+      this.audit.record({ actor: uid, action, target: operationId, outcome, ...(details ? { details } : {}) });
     if (failed) {
-      await record('DENIED');
+      await record('DENIED', { reason });
       throw appError('SERVICE_PAUSED', 'savings');
     }
-    void running.then(() => { if (failed) void record('DENIED').catch(() => undefined); });
+    void running.then(() => { if (failed) void record('DENIED', { reason, late: true }).catch(() => undefined); });
     await record('ALLOWED');
     return true;
   }

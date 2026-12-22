@@ -12,6 +12,16 @@ function constantTimeEquals(a, b) {
   return left.length === right.length && timingSafeEqual(left, right);
 }
 
+function reasonChain(error) {
+  const parts = [];
+  let current = error;
+  while (current instanceof Error && parts.length < 4) {
+    parts.push(current.message);
+    current = current.cause;
+  }
+  return parts.join(' <- ').slice(0, 200) || 'failed';
+}
+
 async function readJson(req) {
   const chunks = [];
   let size = 0;
@@ -107,7 +117,7 @@ export async function startStrk20Agent(options) {
       }
       return reply(200, await route(body, url));
     } catch (error) {
-      note('request.failed', { route: key });
+      note('request.failed', { route: key, reason: reasonChain(error) });
       return reply(400, { error: error instanceof Error ? error.message : 'failed' });
     }
   });
