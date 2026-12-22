@@ -7,7 +7,7 @@ import Redis from 'ioredis';
 import pino, { type Logger } from 'pino';
 import type { Pool } from 'pg';
 import { createPool } from '@obiba/db';
-import { INGEST_QUEUE, MAIL_QUEUE, MAIN_QUEUE, TOPICS, killSwitchKey, publishUserEvents, UNCAPPED_USD, type KillSwitchName, type AccountCallJob, type NotifyEmailJob, type ProvisionJob, type RecoveryJob, type RelayJob } from '@obiba/domain';
+import { INGEST_QUEUE, MAIL_QUEUE, MAIN_QUEUE, TOPICS, emailJob, enqueueEmail, killSwitchKey, publishUserEvents, UNCAPPED_USD, type KillSwitchName, type AccountCallJob, type NotifyEmailJob, type ProvisionJob, type RecoveryJob, type RelayJob } from '@obiba/domain';
 import { FastNearTxIndex, KmsSigner, LocalSigner, NearRpc, RedisNonceSource, StorageSponsor, TX_INDEX_URLS, type ExpectedCode, type Signer } from '@obiba/near';
 import { base58 } from '@scure/base';
 import type { WorkerConfig } from './config';
@@ -38,6 +38,9 @@ import type { SettledDeposit } from '@obiba/starknet-service';
 import { Strk20WorkerLoop } from './strk20-loop';
 import { DEFAULT_SEPOLIA_USDC, RpcStarknetWithdrawalChain, StarknetWithdrawalWorker } from './starknet-withdrawals';
 import { PayrollIntentsQuoter } from './payroll-intents';
+
+const STARKNET_ASSET_DECIMALS = 6;
+const STARKNET_DEPOSIT_METHOD = 'Direct transfer on Starknet';
 
 export const REDACT = ['*.signed_delegate', '*.signedDelegate', '*.seed', '*.secret', '*.authorization', '*.privateKey', '*.private_key'];
 
@@ -459,6 +462,17 @@ export class WorkerRuntime {
           "select ops.record_notification($1, 'DEPOSIT_CONFIRMED', $2, 'Deposit completed', 'Your funds have been added to your account.', '/activity', 'deposit', $3)",
           [settled.ownerUid, settled.depositId, scope],
         );
+        if (!settled.businessId) {
+          await enqueueEmail(this.pool, emailJob('DEPOSIT_CONFIRMED', { uid: settled.ownerUid }, `starknet:${settled.depositId}:CREDITED`, {
+            units: settled.amountUnits,
+            decimals: STARKNET_ASSET_DECIMALS,
+            currency: 'USDC',
+            reference: settled.txHash,
+            method: STARKNET_DEPOSIT_METHOD,
+            from: null,
+            at: new Date().toISOString(),
+          }));
+        }
       } else {
         await this.pool.query(
           "select ops.record_notification($1, 'DEPOSIT_FAILED', $2, 'Deposit failed', 'Your deposit could not be completed.', '/activity', 'deposit', $3)",
