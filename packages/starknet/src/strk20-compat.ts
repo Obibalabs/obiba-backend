@@ -40,6 +40,7 @@ export class Strk20CompatibilityMonitor {
     private readonly pool: Strk20Pool,
     private readonly fetchImpl: typeof fetch = fetch,
     private readonly timeoutMs = 10_000,
+    private readonly runtimeMajor: string | null = process.versions.node.split('.')[0],
   ) {}
 
   private async proverHealth(): Promise<string> {
@@ -68,7 +69,7 @@ export class Strk20CompatibilityMonitor {
       this.node.getClassHashAt(this.pool.address, 'latest').catch(() => null),
       this.proverHealth(),
     ]);
-    checks.push(compare('node.runtime', STRK20_PINS.nodeRuntimeMajor, process.versions.node.split('.')[0]));
+    if (this.runtimeMajor !== null) checks.push(compare('node.runtime', STRK20_PINS.nodeRuntimeMajor, this.runtimeMajor));
     checks.push(compare('node.specVersion', STRK20_PINS.specVersions.join(' | '), spec,
       STRK20_PINS.specVersions.includes(spec)));
     if (protocol) blockNumber = protocol.number;

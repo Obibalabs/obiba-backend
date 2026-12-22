@@ -41,6 +41,7 @@ export function makeStrk20Submission(primaryUrl, witnessUrl, bounds, poolConfig 
   if (endpoints[0].origin === endpoints[1].origin || endpoints.some((url) =>
     (url.protocol !== 'https:' && !insecureLoopback(url)) || url.username || url.password || url.hash)) throw new Error('Invalid STRK20 submission configuration');
   const [primary, witness] = endpoints.map((url) => new RpcStarknetClient(url.toString()));
+  const resolveBounds = typeof bounds === 'function' ? bounds : async () => bounds;
   const nonce = async (account, block) => {
     const [first, second] = await Promise.all([primary.getNonceAt(account, block), witness.getNonceAt(account, block)]);
     if (strk20Felt(first) !== strk20Felt(second)) throw new Error('STRK20 nonce unavailable');
@@ -48,7 +49,7 @@ export function makeStrk20Submission(primaryUrl, witnessUrl, bounds, poolConfig 
   };
   return {
     poolNonce: (block) => nonce(strk20Felt(poolConfig.address), { block_hash: block.hash }),
-    bounds: async (account) => ({ nonce: await nonce(account, 'latest'), bounds: structuredClone(bounds) }),
+    bounds: async (account) => ({ nonce: await nonce(account, 'latest'), bounds: structuredClone(await resolveBounds()) }),
     async broadcast(transaction) {
       const chains = await Promise.all([primary.getChainId(), witness.getChainId()]);
       if (chains.some((id) => strk20Felt(id) !== STARKNET_SEPOLIA_CHAIN_ID)) throw new Error('STRK20 requires Starknet Sepolia');

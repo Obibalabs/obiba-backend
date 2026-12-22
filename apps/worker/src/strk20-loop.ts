@@ -38,6 +38,9 @@ export class Strk20WorkerLoop {
       cfg.proverUrl,
       { release: cfg.proverRelease, gitSha: cfg.proverGitSha, circuitRevision: cfg.proverCircuitRevision },
       strk20Pool(cfg.poolAddress, cfg.poolClassHash),
+      fetch,
+      10_000,
+      null,
     );
   }
 
@@ -48,13 +51,22 @@ export class Strk20WorkerLoop {
   async run(): Promise<void> {
     this.tickCount += 1;
     if (this.tickCount % 10 === 1 || this.compatible !== true) {
-      const report = await this.compatibility.report();
-      if (report.compatible !== this.compatible) {
-        const failing = this.failing(report.checks);
-        if (report.compatible) this.log.info({ blockNumber: report.blockNumber }, 'strk20 runtime compatible');
+      const [report, health] = await Promise.all([
+        this.compatibility.report(),
+        this.agent.health().catch(() => null),
+      ]);
+      const failing = [
+        ...this.failing(report.checks),
+        ...(health === null ? ['agent.reachable'] : []),
+        ...(health !== null && health.status !== 'ok' ? ['agent.status'] : []),
+        ...(health !== null && health.compatible === false ? this.failing(health.checks).map((name) => `agent.${name}`) : []),
+      ];
+      const compatible = report.compatible && failing.length === 0;
+      if (compatible !== this.compatible) {
+        if (compatible) this.log.info({ blockNumber: report.blockNumber }, 'strk20 runtime compatible');
         else this.log.error({ failing, blockNumber: report.blockNumber }, 'strk20 runtime pin mismatch');
       }
-      this.compatible = report.compatible;
+      this.compatible = compatible;
     }
     if (!this.compatible) return;
     const shielded = await this.autoShield.run((intent) => this.agent.prepare(intent));

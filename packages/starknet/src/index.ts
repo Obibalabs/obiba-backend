@@ -16,6 +16,7 @@ export * from './compliance';
 export * from './deposit-tracking';
 export * from './strk20-pool';
 export * from './strk20-compat';
+export * from './strk20-agent-config';
 export * from './strk20-custody';
 export * from './strk20-screener';
 export * from './strk20-sepolia';

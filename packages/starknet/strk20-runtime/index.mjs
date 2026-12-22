@@ -10,7 +10,7 @@ const officialPoolStartBlock = 8_271_125;
 
 export async function createStrk20SavingsRuntime(config) {
   const { rpcUrls, workerPool, sdkDirectory, accountClassHash, resourceBounds, proverEndpoint, proverAuthorize,
-    compilerEndpoint, compilerAuthorize, viewingKey, passkeyApproval, screener = null } = config;
+    compilerEndpoint, compilerAuthorize, compilerTrustedHosts = [], viewingKey, passkeyApproval, screener = null } = config;
   const proofBlockWaitMs = config.proofBlockWaitMs ?? 180_000;
   const proofBlockPollMs = config.proofBlockPollMs ?? 15_000;
   const pool = config.pool ? strk20Pool(config.pool.address, config.pool.classHash) : resolveStrk20Pool();
@@ -25,8 +25,8 @@ export async function createStrk20SavingsRuntime(config) {
   const peers = rpcUrls.map((url) => new RpcStarknetClient(url));
   const chain = new Strk20SepoliaPool(...peers, pool);
   const recovery = new Strk20SubmissionRecovery(...peers, pool);
-  const prover = new Strk20SepoliaProver(proverEndpoint, proverAuthorize, fetch, pool);
-  const privateCompiler = makeStrk20PrivateCompiler(compilerEndpoint, compilerAuthorize, fetch, pool);
+  const prover = new Strk20SepoliaProver(proverEndpoint, proverAuthorize, pool, fetch);
+  const privateCompiler = makeStrk20PrivateCompiler(compilerEndpoint, compilerAuthorize, fetch, pool, compilerTrustedHosts);
   const submission = makeStrk20Submission(...rpcUrls, resourceBounds, pool);
   const [discovery, execute] = await Promise.all([
     loadStrk20Discovery(sdkDirectory, ...rpcUrls.map((url) => makeStrk20DiscoveryRpc(url, pool)), pool),

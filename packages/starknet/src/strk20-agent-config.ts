@@ -1,0 +1,167 @@
+import type { Pool } from 'pg';
+import { normalizeHex } from './assets';
+import { STRK20_PINS } from './strk20-compat';
+import { strk20Felt, type Strk20GasBounds } from './strk20-invoke';
+import { isOfficialStrk20PoolAddress, strk20Pool, type Strk20Pool } from './strk20-pool';
+import type { Strk20ScreeningBackend } from './strk20-screener';
+
+const loopbackHosts = new Set(['127.0.0.1', '::1', 'localhost']);
+const FELT_LIMIT = (1n << 251n) + (17n << 192n) + 1n;
+const ADDRESS_LIMIT = (1n << 251n) - 256n;
+
+export type Strk20AgentEnvironment = Record<string, string | undefined>;
+
+export type Strk20AgentConfig = {
+  host: string;
+  port: number;
+  token: string;
+  keyTtlMs: number;
+  approvalTimeoutMs: number;
+  databaseUrl: string;
+  network: 'starknet-sepolia';
+  rpcUrls: [string, string];
+  proverEndpoint: string;
+  proverToken: string;
+  compilerEndpoint: string;
+  compilerToken: string;
+  compilerTrustedHosts: string[];
+  sdkDirectory: string;
+  accountClassHash: string;
+  pool: Strk20Pool;
+  poolStartBlock: number;
+  screeningKey: string;
+  screeningMaxAgeSeconds: number;
+  prover: { release: string; gitSha: string; circuitRevision: string };
+  bounds: Strk20GasBounds;
+  gasPriceFactor: number;
+  gasPriceRefreshMs: number;
+  proofBlockWaitMs: number;
+  proofBlockPollMs: number;
+};
+
+function invalid(name: string): never {
+  throw new Error(`Invalid STRK20 agent configuration (${name})`);
+}
+
+function text(env: Strk20AgentEnvironment, name: string): string {
+  const value = env[name];
+  if (typeof value !== 'string' || value.trim() === '') invalid(name);
+  return value.trim();
+}
+
+function integer(env: Strk20AgentEnvironment, name: string, min: number, max: number, fallback?: number): number {
+  const raw = env[name];
+  if (raw === undefined || raw.trim() === '') {
+    if (fallback === undefined) invalid(name);
+    return fallback;
+  }
+  const value = Number(raw.trim());
+  if (!Number.isSafeInteger(value) || value < min || value > max) invalid(name);
+  return value;
+}
+
+function felt(env: Strk20AgentEnvironment, name: string, limit: bigint): string {
+  const value = text(env, name);
+  if (!/^0x[0-9a-fA-F]{1,64}$/.test(value) || BigInt(value) === 0n || BigInt(value) >= limit) invalid(name);
+  return normalizeHex(value);
+}
+
+function endpoint(env: Strk20AgentEnvironment, name: string, value = text(env, name)): string {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return invalid(name);
+  }
+  const onLoopback = loopbackHosts.has(url.hostname) || url.hostname === '[::1]';
+  if ((url.protocol !== 'https:' && !(url.protocol === 'http:' && onLoopback)) ||
+      url.username || url.password || url.search || url.hash) invalid(name);
+  return url.toString();
+}
+
+function gasBound(env: Strk20AgentEnvironment, resource: string, amountFallback: string): { max_amount: string; max_price_per_unit: string } {
+  const amount = env[`STRK20_${resource}_MAX_AMOUNT`]?.trim() || amountFallback;
+  const price = text(env, `STRK20_${resource}_MAX_PRICE`);
+  for (const value of [amount, price]) {
+    if (!/^0x[0-9a-fA-F]{1,16}$/.test(value) || BigInt(value) === 0n) invalid(`STRK20_${resource}_MAX_PRICE`);
+  }
+  return { max_amount: strk20Felt(amount, 1n << 64n), max_price_per_unit: strk20Felt(price, 1n << 128n) };
+}
+
+export function readStrk20AgentConfig(env: Strk20AgentEnvironment = process.env): Strk20AgentConfig {
+  const host = env.STRK20_AGENT_HOST?.trim() || '127.0.0.1';
+  if (host !== '127.0.0.1' && host !== '::1') invalid('STRK20_AGENT_HOST');
+  const token = text(env, 'STRK20_AGENT_TOKEN');
+  if (token.length < 32 || token.length > 256) invalid('STRK20_AGENT_TOKEN');
+  const pool = strk20Pool(felt(env, 'STRK20_POOL_CONTRACT', ADDRESS_LIMIT), felt(env, 'STRK20_POOL_CLASS_HASH', FELT_LIMIT));
+  if (isOfficialStrk20PoolAddress(pool.address)) invalid('STRK20_POOL_CONTRACT');
+  const primary = endpoint(env, 'STARKNET_RPC_URL');
+  const witness = endpoint(env, 'STRK20_WITNESS_RPC_URL');
+  if (new URL(primary).origin === new URL(witness).origin) invalid('STRK20_WITNESS_RPC_URL');
+  const compiler = endpoint(env, 'STRK20_COMPILER_URL', env.STRK20_COMPILER_URL?.trim() || primary);
+  const trusted = (env.STRK20_COMPILER_TRUSTED_HOSTS?.trim() || '').split(',').map((host) => host.trim().toLowerCase()).filter(Boolean);
+  const compilerHost = new URL(compiler).hostname;
+  if (!loopbackHosts.has(compilerHost) && !trusted.includes(compilerHost.toLowerCase())) invalid('STRK20_COMPILER_TRUSTED_HOSTS');
+  const proverRelease = text(env, 'STRK20_PROVER_RELEASE');
+  const proverGitSha = text(env, 'STRK20_PROVER_GIT_SHA');
+  const proverCircuitRevision = text(env, 'STRK20_PROVER_CIRCUIT_REVISION');
+  if (!/^[A-Za-z0-9._-]{1,64}$/.test(proverRelease)) invalid('STRK20_PROVER_RELEASE');
+  if (!/^[0-9a-f]{8,40}$/.test(proverGitSha)) invalid('STRK20_PROVER_GIT_SHA');
+  if (!/^[0-9a-f]{40}$/.test(proverCircuitRevision)) invalid('STRK20_PROVER_CIRCUIT_REVISION');
+  const bounds: Strk20GasBounds = {
+    l1_gas: gasBound(env, 'L1_GAS', '0x800'),
+    l1_data_gas: gasBound(env, 'L1_DATA_GAS', '0x2000'),
+    l2_gas: gasBound(env, 'L2_GAS', '0x5f5e100'),
+  };
+  if (BigInt(bounds.l2_gas.max_amount) < 100_000_000n) invalid('STRK20_L2_GAS_MAX_AMOUNT');
+  return {
+    host,
+    port: integer(env, 'STRK20_AGENT_PORT', 1_024, 65_535),
+    token,
+    keyTtlMs: integer(env, 'STRK20_AGENT_KEY_TTL_MS', 60_000, 3_600_000, 300_000),
+    approvalTimeoutMs: integer(env, 'STRK20_AGENT_APPROVAL_TIMEOUT_MS', 30_000, 600_000, 120_000),
+    databaseUrl: text(env, 'DATABASE_URL'),
+    network: 'starknet-sepolia',
+    rpcUrls: [primary, witness],
+    proverEndpoint: endpoint(env, 'STRK20_PROVER_URL'),
+    proverToken: text(env, 'STRK20_PROVER_TOKEN'),
+    compilerEndpoint: compiler,
+    compilerToken: text(env, 'STRK20_COMPILER_TOKEN'),
+    compilerTrustedHosts: trusted,
+    sdkDirectory: text(env, 'STRK20_SDK_DIR'),
+    accountClassHash: felt(env, 'STARKNET_PERSONAL_CLASS_HASH', FELT_LIMIT),
+    pool,
+    poolStartBlock: integer(env, 'STRK20_POOL_START_BLOCK', 1, Number.MAX_SAFE_INTEGER),
+    screeningKey: felt(env, 'STRK20_SCREENER_KEY', FELT_LIMIT),
+    screeningMaxAgeSeconds: integer(env, 'STRK20_SCREENING_MAX_AGE_SECONDS', 60, 3_600, 300),
+    prover: { release: proverRelease, gitSha: proverGitSha, circuitRevision: proverCircuitRevision },
+    bounds,
+    gasPriceFactor: integer(env, 'STRK20_GAS_PRICE_FACTOR', 1, 20, 4),
+    gasPriceRefreshMs: integer(env, 'STRK20_GAS_PRICE_REFRESH_MS', 15_000, 600_000, 60_000),
+    proofBlockWaitMs: integer(env, 'STRK20_PROOF_BLOCK_WAIT_MS', 30_000, 900_000, 180_000),
+    proofBlockPollMs: integer(env, 'STRK20_PROOF_BLOCK_POLL_MS', 5_000, 60_000, 15_000),
+  };
+}
+
+export function strk20AgentPinMismatches(config: Strk20AgentConfig): string[] {
+  const mismatches: string[] = [];
+  if (config.prover.release !== STRK20_PINS.proverRelease) mismatches.push('prover.release');
+  if (!STRK20_PINS.proverGitSha.startsWith(config.prover.gitSha) &&
+      !config.prover.gitSha.startsWith(STRK20_PINS.proverGitSha)) mismatches.push('prover.gitSha');
+  if (config.prover.circuitRevision !== STRK20_PINS.proverCircuitRevision) mismatches.push('prover.circuitRevision');
+  return mismatches;
+}
+
+export function createStrk20ScreeningBackend(db: Pool): Strk20ScreeningBackend {
+  return {
+    async review(request) {
+      const { rows } = await db.query<{ ok: boolean }>(
+        `select (gateway_admitted and can_shielded_fund and not frozen) as ok
+           from starknet.accounts
+          where smart_account_address = $1 and account_class = 'PERSONAL' and asset_contract = $2`,
+        [normalizeHex(request.depositor), normalizeHex(request.asset)],
+      );
+      return rows.length === 1 && rows[0].ok === true;
+    },
+  };
+}

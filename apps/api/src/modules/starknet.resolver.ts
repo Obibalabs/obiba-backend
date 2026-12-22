@@ -17,6 +17,7 @@ import { appError } from '../errors';
 import { AuditService } from '../infra/audit';
 import { PG_POOL } from '../infra/tokens';
 import { RateLimit } from '../security/decorators';
+import { classifyRecipient } from './recipients';
 import { identityOf, type ObibaRequest } from '../security/request';
 import { StarknetBackendService } from './starknet.service';
 
@@ -192,6 +193,14 @@ function depositView(row: TrackedDeposit, inserted = false): StarknetDepositResu
     finalityStatus: row.finality_status, executionStatus: row.execution_status,
     verifiedEventIndices: row.event_indices, failureCode: row.failure_code,
   };
+}
+
+@ObjectType()
+export class SavingsRecipientView {
+  @Field(() => ID, { nullable: true }) accountId!: string | null;
+  @Field(() => String, { nullable: true }) displayName!: string | null;
+  @Field(() => String, { nullable: true }) handle!: string | null;
+  @Field() ready!: boolean;
 }
 
 @ObjectType()
@@ -856,5 +865,42 @@ export class StarknetResolver {
         pendingCount: row.pending_count,
       };
     });
+  }
+
+  @Query(() => SavingsRecipientView)
+  @RateLimit('lookup')
+  async savingsRecipient(
+    @Context('req') req: ObibaRequest,
+    @Args('query') query: string,
+  ): Promise<SavingsRecipientView> {
+    const { uid } = identityOf(req);
+    const asked = classifyRecipient(query);
+    const empty = { accountId: null, displayName: null, handle: null, ready: false };
+    const found = await withUserTx(this.pool, uid, async (client) => {
+      let account = asked.value;
+      if (asked.by !== 'account') {
+        const fn = asked.by === 'handle' ? 'ops.resolve_recipient' : 'ops.resolve_recipient_by_phone';
+        const { rows } = await client.query<{ account_id: string }>(`select account_id from ${fn}($1)`, [asked.value]);
+        account = rows[0]?.account_id ?? '';
+      }
+      if (!account) return null;
+      const { rows } = await client.query<{
+        savings_account_id: string; display_name: string | null; handle: string | null; account_address: string;
+      }>('select * from starknet.resolve_savings_recipient($1)', [account]);
+      return rows[0] ?? null;
+    });
+    if (!found) return empty;
+    const pool = this.config.STRK20_POOL_CONTRACT;
+    if (!pool) return empty;
+    const s = this.starknet.requireEnabled();
+    const registered = await s.chain
+      .callContract(pool, 'get_public_key', [found.account_address])
+      .catch(() => { throw appError('SERVICE_PAUSED'); });
+    return {
+      accountId: found.savings_account_id,
+      displayName: found.display_name,
+      handle: found.handle,
+      ready: typeof registered[0] === 'string' && BigInt(registered[0]) !== 0n,
+    };
   }
 }
