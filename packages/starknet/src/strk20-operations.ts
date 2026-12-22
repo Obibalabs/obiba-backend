@@ -131,7 +131,8 @@ export class Strk20Operations {
         return this.view(client, prior);
       }
       const active = await client.query(
-        `select 1 from starknet.strk20_operations where account_id = $1 and state in ('PREPARED', 'SUBMISSION_UNKNOWN', 'SUBMITTED')`,
+        `select 1 from starknet.strk20_operations where account_id = $1
+         and state in ('PREPARED', 'SUBMISSION_UNKNOWN', 'SUBMITTED') and l2_confirmed_at is null`,
         [accountId],
       );
       if (active.rowCount) throw new Error('STRK20 operation already in progress');
@@ -145,7 +146,7 @@ export class Strk20Operations {
              where n.account_id = $1 and n.spent_block is null and n.created_block <= $2::bigint - 10
                and n.verified_block = $2 and n.verified_block_hash = $3
                and not exists (select 1 from starknet.strk20_operations pending where pending.transaction_hash = n.created_tx_hash
-                 and pending.state in ('SUBMISSION_UNKNOWN', 'SUBMITTED'))
+                 and pending.state in ('SUBMISSION_UNKNOWN', 'SUBMITTED') and pending.l2_confirmed_at is null)
                and not exists (select 1 from starknet.strk20_note_reservations r where r.note_id = n.note_id)
              order by n.amount_units desc, n.note_id limit 64 for update
            ), chosen as (
