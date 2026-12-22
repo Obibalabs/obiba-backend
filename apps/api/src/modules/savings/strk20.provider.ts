@@ -1,0 +1,354 @@
+import type { Pool } from 'pg';
+import type {
+  ConfidentialSavingsProvider,
+  SavingsAccountDescriptor,
+  SavingsAuthorizationChallenge,
+  SavingsAuthorizationInput,
+  SavingsBalance,
+  SavingsContext,
+  SavingsHistoryEntry,
+  SavingsOperationHandle,
+  SavingsOperationRequest,
+  SavingsOperationState,
+  SavingsProviderCapabilities,
+  SavingsRecipientResolution,
+  SavingsReconciliation,
+  SavingsVerb,
+  SavingsViewingKeyCustody,
+  SavingsViewingKeyEnvelope,
+} from '@obiba/intents';
+import { STARKNET_SEPOLIA_CHAIN_ID, Strk20AgentClient, hexEquals } from '@obiba/starknet-service';
+import { withUserTx } from '@obiba/db';
+import type { AppConfig } from '../../config';
+import { classifyRecipient } from '../recipients';
+import type { StarknetBackendService } from '../starknet.service';
+
+export const STRK20_SAVINGS_PROVIDER_ID = 'starknet-strk20';
+export const STRK20_SAVINGS_DEVICE_FLOW = 'strk20-v1';
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export const STRK20_FEE_CEILING = { maxGasFee: 4000000000000000000n, maxPoolFee: 2000000000000000000n } as const;
+
+const CAPABILITIES: SavingsProviderCapabilities = {
+  supportsDeposits: true,
+  supportsPrivateTransfers: true,
+  supportsWithdrawals: true,
+  supportsViewingKeyCustody: true,
+  supportsViewingKeyRecovery: false,
+  requiresDeviceAuthorization: true,
+  serverObservableBalance: true,
+  serverObservableHistory: true,
+  supportsReconciliation: true,
+};
+
+const STATES: Record<string, SavingsOperationState> = {
+  PREPARED: 'PREPARED',
+  AUTHORIZED: 'AUTHORIZED',
+  SUBMITTED: 'SUBMITTED',
+  SUBMISSION_UNKNOWN: 'SUBMISSION_UNKNOWN',
+  RECONCILED: 'CONFIRMED',
+  REVERTED: 'FAILED',
+  EXPIRED: 'EXPIRED',
+  SUPERSEDED: 'SUPERSEDED',
+};
+
+const VERBS: Record<string, SavingsVerb | 'RECEIVE'> = {
+  SHIELD: 'ADD',
+  TRANSFER: 'SEND',
+  WITHDRAW: 'WITHDRAW',
+  RECEIVED: 'RECEIVE',
+};
+
+const DIRECTIONS: Record<SavingsVerb, 'SHIELD' | 'TRANSFER' | 'WITHDRAW'> = {
+  ADD: 'SHIELD',
+  SEND: 'TRANSFER',
+  WITHDRAW: 'WITHDRAW',
+};
+
+export class Strk20SavingsProvider implements ConfidentialSavingsProvider {
+  readonly id = STRK20_SAVINGS_PROVIDER_ID;
+  readonly chain = 'starknet';
+  readonly maturity = 'testnet_ready' as const;
+  readonly capabilities = CAPABILITIES;
+  private client: Strk20AgentClient | null = null;
+
+  constructor(
+    private readonly starknet: StarknetBackendService,
+    private readonly pool: Pool,
+    private readonly config: AppConfig,
+  ) {}
+
+  private live(): boolean {
+    return (
+      this.config.NEAR_NETWORK !== 'mainnet' &&
+      this.starknet.enabled &&
+      Boolean(this.config.STRK20_AGENT_URL && this.config.STRK20_AGENT_TOKEN && this.config.STRK20_POOL_CONTRACT) &&
+      hexEquals(this.starknet.config?.chainId ?? '0x0', STARKNET_SEPOLIA_CHAIN_ID)
+    );
+  }
+
+  private agent(): Strk20AgentClient {
+    this.client ??= new Strk20AgentClient(this.config.STRK20_AGENT_URL!, this.config.STRK20_AGENT_TOKEN!);
+    return this.client;
+  }
+
+  private explorer(txHash: string | null): string | null {
+    if (!txHash) return null;
+    return (this.config.NEAR_NETWORK === 'mainnet' ? 'https://voyager.online/tx/' : 'https://sepolia.voyager.online/tx/') + txHash;
+  }
+
+  private descriptor(
+    ctx: SavingsContext,
+    status: SavingsAccountDescriptor['status'],
+    account: { id: string; smartAccountAddress: string; publicBalanceUnits?: bigint } | null,
+    unavailableReason: string | null,
+  ): SavingsAccountDescriptor {
+    const asset = this.starknet.config?.asset;
+    return {
+      providerId: this.id,
+      accountRef: account?.id ?? null,
+      accountAddress: account?.smartAccountAddress ?? null,
+      status,
+      scope: ctx.scope,
+      chain: this.chain,
+      network: 'sepolia',
+      privacyMode: 'confidential',
+      asset: {
+        symbol: asset?.symbol ?? 'USDC',
+        decimals: asset?.decimals ?? 6,
+        contract: asset?.address ?? null,
+        issuer: null,
+      },
+      balanceSource: 'LEDGER',
+      custody: 'DEVICE_KEYS_SERVER_RELAY',
+      maturity: this.maturity,
+      deviceFlow: STRK20_SAVINGS_DEVICE_FLOW,
+      addableUnits: account?.publicBalanceUnits !== undefined ? account.publicBalanceUnits.toString() : null,
+      supportedVerbs: status === 'ACTIVE' ? ['ADD', 'SEND', 'WITHDRAW'] : [],
+      unavailableReason,
+    };
+  }
+
+  async describeAccount(ctx: SavingsContext): Promise<SavingsAccountDescriptor> {
+    if (ctx.scope !== 'PERSONAL') return this.descriptor(ctx, 'ABSENT', null, 'personal_only');
+    if (!this.live() || !this.starknet.store) return this.descriptor(ctx, 'ABSENT', null, 'not_configured');
+    const store = this.starknet.store;
+    const rows = await withUserTx(this.pool, ctx.uid, (client) => store.listAccountsByOwner(ctx.uid, 'PERSONAL', client)).catch(
+      () => null,
+    );
+    if (rows === null) return this.descriptor(ctx, 'FAILED', null, 'unreachable');
+    const asset = this.starknet.config!.asset.address;
+    const account = rows.find((row) => !row.businessId && hexEquals(row.assetContract, asset)) ?? null;
+    if (!account) return this.descriptor(ctx, 'ABSENT', null, null);
+    const ref = { id: account.id, smartAccountAddress: account.smartAccountAddress, publicBalanceUnits: account.publicBalanceUnits };
+    if (account.frozen) return this.descriptor(ctx, 'SUSPENDED', ref, 'frozen');
+    if (account.status !== 'ACTIVE') return this.descriptor(ctx, 'PROVISIONING', ref, account.status.toLowerCase());
+    if (!account.gatewayAdmitted) return this.descriptor(ctx, 'PROVISIONING', ref, 'awaiting_admission');
+    return this.descriptor(ctx, 'ACTIVE', ref, null);
+  }
+
+  async readBalance(ctx: SavingsContext, account: SavingsAccountDescriptor): Promise<SavingsBalance> {
+    const decimals = account.asset.decimals;
+    const unavailable = (reason: string): SavingsBalance => ({
+      providerId: this.id,
+      accountRef: account.accountRef,
+      decimals,
+      availableUnits: null,
+      pendingUnits: null,
+      confirmedUnits: null,
+      source: 'LEDGER',
+      verifiedAt: null,
+      stale: true,
+      unavailableReason: reason,
+    });
+    if (!account.accountRef || !UUID.test(account.accountRef)) return unavailable('no_account');
+    const row = await withUserTx(this.pool, ctx.uid, async (client) => {
+      const { rows } = await client.query<{
+        available_units: string | null;
+        pending_units: string | null;
+        confirmed_units: string | null;
+        verified_at: Date | null;
+      }>('select * from starknet.strk20_savings_balance_split($1)', [account.accountRef]);
+      return rows[0] ?? null;
+    }).catch(() => null);
+    if (!row) return unavailable('unreachable');
+    if (row.available_units === null || row.pending_units === null) return unavailable('syncing');
+    return {
+      providerId: this.id,
+      accountRef: account.accountRef,
+      decimals,
+      availableUnits: row.available_units,
+      pendingUnits: row.pending_units,
+      confirmedUnits: row.confirmed_units,
+      source: 'LEDGER',
+      verifiedAt: row.verified_at?.toISOString() ?? null,
+      stale: false,
+      unavailableReason: null,
+    };
+  }
+
+  async readHistory(ctx: SavingsContext, account: SavingsAccountDescriptor, limit: number): Promise<SavingsHistoryEntry[]> {
+    if (!account.accountRef || !UUID.test(account.accountRef)) return [];
+    const rows = await withUserTx(this.pool, ctx.uid, async (client) => {
+      const { rows } = await client.query<{
+        id: string;
+        direction: string;
+        amount_units: string;
+        state: string;
+        tx_hash: string | null;
+        updated_at: Date;
+      }>('select * from starknet.strk20_savings_history($1)', [account.accountRef]);
+      return rows;
+    }).catch(() => []);
+    return rows.slice(0, Math.max(1, limit)).map((row) => ({
+      id: row.id,
+      providerId: this.id,
+      verb: VERBS[row.direction] ?? 'ADD',
+      amountUnits: row.amount_units,
+      decimals: account.asset.decimals,
+      state: STATES[row.state] ?? 'PREPARED',
+      txRef: row.tx_hash,
+      explorerUrl: this.explorer(row.tx_hash),
+      occurredAt: row.updated_at.toISOString(),
+    }));
+  }
+
+  async resolveRecipient(ctx: SavingsContext, query: string): Promise<SavingsRecipientResolution> {
+    const empty: SavingsRecipientResolution = {
+      providerId: this.id,
+      accountRef: null,
+      handle: null,
+      displayName: null,
+      ready: false,
+      unavailableReason: this.live() ? null : 'not_configured',
+    };
+    if (!this.live()) return empty;
+    const asked = classifyRecipient(query);
+    const found = await withUserTx(this.pool, ctx.uid, async (client) => {
+      let account = asked.value;
+      if (asked.by !== 'account') {
+        const fn = asked.by === 'handle' ? 'ops.resolve_recipient' : 'ops.resolve_recipient_by_phone';
+        const { rows } = await client.query<{ account_id: string }>(`select account_id from ${fn}($1)`, [asked.value]);
+        account = rows[0]?.account_id ?? '';
+      }
+      if (!account) return null;
+      const { rows } = await client.query<{
+        savings_account_id: string;
+        display_name: string | null;
+        handle: string | null;
+        account_address: string;
+      }>('select * from starknet.resolve_savings_recipient($1)', [account]);
+      return rows[0] ?? null;
+    }).catch(() => null);
+    if (!found) return empty;
+    const registered = await this.starknet
+      .requireEnabled()
+      .chain.callContract(this.config.STRK20_POOL_CONTRACT!, 'get_public_key', [found.account_address])
+      .catch(() => null);
+    if (registered === null) return { ...empty, unavailableReason: 'unreachable' };
+    return {
+      providerId: this.id,
+      accountRef: found.savings_account_id,
+      handle: found.handle,
+      displayName: found.display_name,
+      ready: typeof registered[0] === 'string' && BigInt(registered[0]) !== 0n,
+      unavailableReason: null,
+    };
+  }
+
+  async prepareOperation(
+    ctx: SavingsContext,
+    account: SavingsAccountDescriptor,
+    request: SavingsOperationRequest,
+  ): Promise<SavingsOperationHandle> {
+    const prepared = await this.agent().prepare({
+      uid: ctx.uid,
+      accountId: account.accountRef!,
+      requestKey: request.requestKey,
+      direction: DIRECTIONS[request.verb],
+      amountUnits: BigInt(request.amountUnits),
+      maxGasFee: STRK20_FEE_CEILING.maxGasFee,
+      maxPoolFee: STRK20_FEE_CEILING.maxPoolFee,
+      recipientId: request.recipientAccountRef ?? undefined,
+    });
+    return {
+      providerId: this.id,
+      operationId: prepared.operationId,
+      state: 'PREPARED',
+      verb: request.verb,
+      amountUnits: request.amountUnits,
+      decimals: account.asset.decimals,
+      requiresDeviceAuthorization: true,
+      deviceFlow: STRK20_SAVINGS_DEVICE_FLOW,
+      txRef: null,
+      explorerUrl: null,
+    };
+  }
+
+  async pendingAuthorization(ctx: SavingsContext): Promise<SavingsAuthorizationChallenge | null> {
+    if (!this.live()) return null;
+    const { challenge } = await this.agent().approvalChallenge(ctx.uid);
+    if (!challenge) return null;
+    return {
+      providerId: this.id,
+      requestId: challenge.requestId,
+      digest: challenge.digest,
+      stage: challenge.stage,
+      expiresAt: new Date(Date.now() + 600_000).toISOString(),
+      payload: challenge as unknown as Record<string, unknown>,
+    };
+  }
+
+  async authorizeOperation(ctx: SavingsContext, input: SavingsAuthorizationInput): Promise<boolean> {
+    const { accepted } = await this.agent().approve(ctx.uid, input.digest, [...input.signature]);
+    return accepted === true;
+  }
+
+  async declineAuthorization(ctx: SavingsContext): Promise<boolean> {
+    const { denied } = await this.agent().deny(ctx.uid);
+    return denied === true;
+  }
+
+  async executeOperation(ctx: SavingsContext, operationId: string): Promise<boolean> {
+    const result = await this.agent().execute(operationId, ctx.uid);
+    return typeof result.transactionHash === 'string' && result.transactionHash.length > 0;
+  }
+
+  async describeViewingKeyCustody(): Promise<SavingsViewingKeyCustody> {
+    if (!this.live()) {
+      return { providerId: this.id, custodianPublicKey: null, compatible: false, unavailableReason: 'not_configured' };
+    }
+    const health = await this.agent().health().catch(() => null);
+    if (!health || health.status !== 'ok' || !health.viewingKeyPublic) {
+      return { providerId: this.id, custodianPublicKey: null, compatible: false, unavailableReason: 'unreachable' };
+    }
+    return {
+      providerId: this.id,
+      custodianPublicKey: health.viewingKeyPublic,
+      compatible: health.compatible !== false,
+      unavailableReason: null,
+    };
+  }
+
+  async submitViewingKey(ctx: SavingsContext, envelope: SavingsViewingKeyEnvelope): Promise<boolean> {
+    const account = await this.describeAccount(ctx);
+    if (account.status !== 'ACTIVE' || account.accountRef !== envelope.accountRef || !account.accountAddress) return false;
+    const { epk, iv, ct } = envelope.payload;
+    if (!epk || !iv || !ct) return false;
+    const { accepted } = await this.agent().sealViewingKey(account.accountAddress, { epk, iv, ct });
+    return accepted === true;
+  }
+
+  async reconcile(ctx: SavingsContext, operationId: string): Promise<SavingsReconciliation> {
+    const account = await this.describeAccount(ctx);
+    const history = account.status === 'ACTIVE' ? await this.readHistory(ctx, account, 50) : [];
+    const entry = history.find((row) => row.id === operationId);
+    if (!entry) return { reconciled: false, operationId, retryable: true, reason: 'unknown_operation' };
+    if (entry.state === 'CONFIRMED') return { reconciled: true, operationId, state: entry.state, txRef: entry.txRef };
+    if (entry.state === 'FAILED' || entry.state === 'EXPIRED' || entry.state === 'SUPERSEDED') {
+      return { reconciled: false, operationId, retryable: false, reason: entry.state.toLowerCase() };
+    }
+    return { reconciled: false, operationId, retryable: true, reason: 'pending' };
+  }
+}

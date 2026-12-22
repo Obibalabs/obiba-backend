@@ -45,6 +45,16 @@ type AccountView {
   usdcContract: String!
 }
 
+input ActivateStarknetSavingsInput {
+  accountId: ID!
+  expires: Int!
+  nonce: String!
+  proof: [String!]!
+  signature: [String!]!
+  wrapIv: String!
+  wrappedKey: String!
+}
+
 type ActivityItem {
   amount: String!
   counterparty: String
@@ -70,6 +80,16 @@ type AuditEntry {
   subject: String
 }
 
+input AuthorizeNetworkDrawInput {
+  accountId: ID!
+  businessId: ID
+  depositId: ID
+  expires: Int!
+  nonce: String!
+  signature: [String!]!
+  units: String!
+}
+
 type Balance {
   available: String!
   currency: String!
@@ -90,6 +110,41 @@ type BusinessCommerceView {
   links: [CheckoutView!]
   payments: [CheckoutPaymentView!]
   rate: String
+}
+
+type BusinessContact {
+  asset: String
+  category: String!
+  createdAt: Float!
+  department: String
+  email: String
+  handle: String
+  id: ID!
+  inPayroll: Boolean!
+  kind: String!
+  name: String!
+  network: String
+  note: String
+  payoutReady: Boolean!
+  payrollId: String
+  sourcePersonalContactId: ID
+  updatedAt: Float!
+  wallet: String
+}
+
+input BusinessContactInput {
+  asset: String
+  category: String
+  department: String
+  email: String
+  id: ID
+  kind: String!
+  name: String!
+  network: String
+  note: String
+  payrollId: String
+  tag: String
+  wallet: String
 }
 
 type BusinessMemberView {
@@ -160,6 +215,20 @@ type BusinessPrivacyTransitionView {
   transitionId: ID!
   updatedAt: String!
   verifiedAt: String
+}
+
+type BusinessTreasury {
+  asset: String!
+  availableUnits: String!
+  canApprove: Boolean!
+  canFund: Boolean!
+  canTransfer: Boolean!
+  decimals: Int!
+  maxTransferUnits: String!
+  pendingCount: Int!
+  requiresApproval: Boolean!
+  reservedUnits: String!
+  transfers: [TreasuryTransfer!]!
 }
 
 type BusinessView {
@@ -304,6 +373,24 @@ type CommerceView {
   requests: [CheckoutView!]!
 }
 
+type CountryConfigView {
+  callingCode: String!
+  countryCode: String!
+  countryName: String!
+  currency: String!
+  currencyDecimals: Int!
+  currencySymbol: String!
+  everydayServiceKinds: [String!]!
+  features: RegionalFeaturesView!
+  nationalDigitsMax: Int!
+  nationalDigitsMin: Int!
+  offRampMethods: [String!]!
+  phoneExample: String!
+  phoneVerificationRequired: Boolean!
+  region: String!
+  usdcReferenceOneToOne: Boolean!
+}
+
 input CreateAccountInput {
   displayName: String!
   email: String!
@@ -319,145 +406,6 @@ input CreateBusinessInput {
   name: String!
   privacyMode: String
   supportEmail: String!
-}
-
-type DepositRecoveryCase {
-  amount: String!
-  chainId: Int!
-  createdAt: String!
-  depositId: String!
-  id: ID!
-  reason: String!
-  status: String!
-  token: String!
-  txHash: String
-}
-
-type ObibaReceiveId {
-  creditsAccountId: ID
-  creditsAccountLabel: String
-  handle: String!
-}
-
-input PersonalPaymentInput {
-  amount: String!
-  clientRef: String!
-  requestId: String
-  sourceAccountId: ID!
-  toAccount: String
-  toHandle: String
-}
-
-type PersonalPaymentResult {
-  amount: String!
-  paymentId: ID
-  recipientHandle: String
-  recipientName: String
-  status: String!
-}
-
-input PersonalRouteWithdrawalInput {
-  amount: String!
-  clientRef: String
-  destination: String!
-  recipientAddress: String!
-  sourceAccountId: ID!
-}
-
-input PersonalWithdrawalInput {
-  amount: String!
-  clientRef: String!
-  destination: String!
-  memo: String
-  sourceAccountId: ID!
-}
-
-type PersonalWithdrawalOptions {
-  asset: String!
-  assetIssuer: String
-  decimals: Float!
-  enabled: Boolean!
-  feeUnits: String!
-  maxUnits: String!
-  minUnits: String!
-  network: String!
-  networkName: String!
-  roomUnits: String!
-  routeEnabled: Boolean!
-  routeRoomUnits: String!
-}
-
-type PersonalWithdrawalResult {
-  status: String!
-  withdrawal: PersonalWithdrawalView
-}
-
-type PersonalWithdrawalView {
-  amount: String!
-  completedAt: String
-  createdAt: String!
-  destination: String!
-  destinationTx: String
-  failure: String
-  memo: String
-  network: String!
-  received: String
-  route: String!
-  sourceAccountId: ID!
-  state: String!
-  targetAmountOut: String
-  targetDecimals: Int
-  targetNetworkName: String
-  targetRecipient: String
-  targetSymbol: String
-  txHash: String
-  withdrawalId: ID!
-}
-
-type ReceiveActivity {
-  amount: String
-  creditedAt: String
-  depositId: ID
-  detectedAt: String!
-  id: ID!
-  state: String!
-  txHash: String!
-}
-
-type ReceiveOptions {
-  accountId: ID!
-  accountKind: String!
-  accountLabel: String!
-  obibaId: ObibaReceiveId
-  otherNetworks: Boolean!
-  privacy: String!
-  routes: [ReceiveRoute!]!
-}
-
-type ReceiveRoute {
-  adapter: String!
-  address: String
-  assetDecimals: Int!
-  assetIssuer: String
-  assetSymbol: String!
-  attribution: String!
-  available: Boolean!
-  chain: String!
-  memo: String
-  memoType: String
-  minAmount: String!
-  network: String!
-  networkName: String!
-  routeId: ID
-  unavailableReason: String
-}
-
-input RequestBusinessPrivacyTransitionInput {
-  businessId: ID!
-  clientRequestId: String
-  disclosureAccepted: Boolean! = false
-  fundHandling: String
-  targetMode: String!
 }
 
 input CreateInvoiceInput {
@@ -482,6 +430,11 @@ input CreatePaymentLinkInput {
   reference: String!
 }
 
+input CreatePersonalAccountInput {
+  accountType: String!
+  label: String
+}
+
 type CreatedInvoice {
   amount: String!
   expiresAtNs: String!
@@ -490,6 +443,11 @@ type CreatedInvoice {
   payerAccount: String
   paymentUrl: String!
   signature: String!
+}
+
+input DeactivatePersonalAccountInput {
+  accountId: ID!
+  activeAccountId: ID
 }
 
 enum Decision {
@@ -597,6 +555,18 @@ type DepositOption {
   tokenAddress: String
 }
 
+type DepositRecoveryCase {
+  amount: String!
+  chainId: Int!
+  createdAt: String!
+  depositId: String!
+  id: ID!
+  reason: String!
+  status: String!
+  token: String!
+  txHash: String
+}
+
 type DepositRefund {
   amount: String
   status: String!
@@ -617,261 +587,6 @@ type DeviceView {
   publicKey: String!
   status: String!
   usableAt: String
-}
-
-input CreatePersonalAccountInput {
-  accountType: String!
-  label: String
-}
-
-input RenamePersonalAccountInput {
-  accountId: ID!
-  label: String!
-}
-
-input DeactivatePersonalAccountInput {
-  accountId: ID!
-  activeAccountId: ID
-}
-
-input RequestPersonalAccountDeletionInput {
-  accountId: ID!
-  activeAccountId: ID
-  confirmationText: String!
-  finalizeImmediately: Boolean! = true
-}
-
-input QuotePersonalTransferInput {
-  amount: String!
-  destinationAccountId: ID!
-  sourceAccountId: ID!
-}
-
-input InitiatePersonalTransferInput {
-  amount: String!
-  clientRequestId: String
-  destinationAccountId: ID!
-  disclosureAccepted: Boolean! = false
-  sourceAccountId: ID!
-  withdrawInvocation: InvocationInput
-}
-
-type PersonalAccountBalance {
-  available: String!
-  currency: String!
-  decimals: Int!
-  held: String!
-  posted: String!
-  source: String!
-}
-
-type PendingPrivateClaim {
-  paymentId: String!
-  state: String!
-  status: String!
-}
-
-type PendingPrivateItem {
-  amount: String!
-  counterparty: String
-  createdAt: String!
-  direction: String!
-  expiresAt: String!
-  paymentId: String!
-  state: String!
-  txHash: String
-}
-
-type PendingPrivatePayment {
-  expiresAt: Float!
-  paymentId: String!
-  state: String!
-}
-
-type PendingPrivateRecipient {
-  account: String!
-  auditorKey: String!
-  viewingKey: String!
-}
-
-type PendingPrivateTarget {
-  expiresAt: Float!
-  paymentId: String!
-  recipient: PendingPrivateRecipient
-  state: String!
-  units: String!
-}
-
-type PersonalAccount {
-  accountType: String!
-  archivedAt: String
-  asset: String!
-  assetDecimals: Int!
-  balance: PersonalAccountBalance
-  capabilities: [String!]!
-  createdAt: String!
-  deactivatedAt: String
-  deletionRequestedAt: String
-  id: ID!
-  label: String!
-  network: String!
-  networkName: String!
-  slot: Int!
-  status: String!
-  statusReason: String
-  suspendedAt: String
-  walletAddress: String
-}
-
-type PersonalAccountEvent {
-  accountId: ID!
-  createdAt: String!
-  eventType: String!
-  fromLabel: String
-  fromStatus: String
-  id: ID!
-  reason: String
-  toLabel: String
-  toStatus: String
-}
-
-type PersonalAccountDeletionBlockerView {
-  code: String!
-  message: String!
-}
-
-type PersonalAccountDeletionCheck {
-  accountId: ID!
-  accountStatus: String!
-  balanceAvailable: String!
-  balanceHeld: String!
-  blockers: [PersonalAccountDeletionBlockerView!]!
-  eligible: Boolean!
-  otherActiveCount: Int!
-  pendingDepositCount: Int!
-  pendingOpCount: Int!
-  pendingTransferCount: Int!
-  pendingWithdrawalCount: Int!
-}
-
-type PersonalAccountLimits {
-  canCreateConfidential: Boolean!
-  canCreatePublic: Boolean!
-  confidentialCount: Int!
-  maxConfidential: Int!
-  maxPublic: Int!
-  publicCount: Int!
-}
-
-type PersonalAccountsSummary {
-  accounts: [PersonalAccount!]!
-  limits: PersonalAccountLimits!
-}
-
-type PersonalUnifiedOverview {
-  accounts: [PersonalAccount!]!
-  hasMore: Boolean!
-  limits: PersonalAccountLimits!
-  nextCursor: String
-  transactions: [PersonalUnifiedTransaction!]!
-}
-
-type PersonalUnifiedTransaction {
-  accountId: ID!
-  accountLabel: String!
-  accountType: String!
-  amount: String!
-  asset: String!
-  completedAt: String
-  counterpartyAccountId: ID
-  counterpartyAccountLabel: String
-  counterpartyLabel: String
-  createdAt: String!
-  decimals: Int!
-  direction: String!
-  errorMessage: String
-  explorerUrl: String
-  feeAmount: String!
-  id: ID!
-  kind: String!
-  network: String!
-  status: String!
-  transferId: ID
-  txHash: String
-}
-
-type PersonalAccountTransaction {
-  accountId: ID!
-  amount: String!
-  counterparty: String
-  createdAt: String!
-  currency: String!
-  decimals: Int!
-  direction: String!
-  explorerUrl: String
-  id: ID!
-  kind: String!
-  status: String!
-  transferId: String
-  txHash: String
-}
-
-type PersonalAccountTransfer {
-  amount: String!
-  asset: String!
-  completedAt: String
-  createdAt: String!
-  destinationAccountId: ID!
-  destinationAmount: String
-  destinationDecimals: Int!
-  destinationLabel: String
-  destinationNetwork: String!
-  destinationTxHash: String
-  direction: String!
-  disclosureAccepted: Boolean!
-  errorCode: String
-  errorMessage: String
-  executionMethod: String!
-  feeAmount: String!
-  journalId: String
-  providerRef: String
-  shieldingTxHash: String
-  sourceAccountId: ID!
-  sourceDecimals: Int!
-  sourceLabel: String
-  sourceNetwork: String!
-  sourceTxHash: String
-  status: String!
-  transferId: ID!
-  updatedAt: String!
-}
-
-type PersonalAccountDetail {
-  account: PersonalAccount!
-  transactions: [PersonalAccountTransaction!]!
-  transfers: [PersonalAccountTransfer!]!
-}
-
-type PersonalTransferQuote {
-  amount: String!
-  asset: String!
-  availableBalance: String
-  destinationAccountId: ID!
-  destinationDecimals: Int!
-  destinationNetwork: String!
-  direction: String!
-  disclosureText: String
-  estimatedDestinationAmount: String
-  executionMethod: String!
-  feeAmount: String!
-  requiresDisclosure: Boolean!
-  sourceAccountId: ID!
-  sourceDecimals: Int!
-  sourceNetwork: String!
-  sufficientBalance: Boolean!
-  supported: Boolean!
-  unavailableReason: String
-  withdrawDestination: String
 }
 
 type DirectDeposit {
@@ -925,6 +640,15 @@ type IndicativeRate {
   source: String!
 }
 
+input InitiatePersonalTransferInput {
+  amount: String!
+  clientRequestId: String
+  destinationAccountId: ID!
+  disclosureAccepted: Boolean! = false
+  sourceAccountId: ID!
+  withdrawInvocation: InvocationInput
+}
+
 type InternalTestPayment {
   op: PreparedOp!
   receipt: SandboxReceiptView!
@@ -970,118 +694,6 @@ type InvoiceView {
   requiresObiba: Boolean!
   status: String!
   token: String!
-}
-
-type RegionalFeaturesView {
-  businessAccounts: Boolean!
-  deposits: Boolean!
-  everydayServices: Boolean!
-  offRampSimulation: Boolean!
-  payroll: Boolean!
-  transfers: Boolean!
-}
-
-type CountryConfigView {
-  callingCode: String!
-  countryCode: String!
-  countryName: String!
-  currency: String!
-  currencyDecimals: Int!
-  currencySymbol: String!
-  everydayServiceKinds: [String!]!
-  features: RegionalFeaturesView!
-  nationalDigitsMax: Int!
-  nationalDigitsMin: Int!
-  offRampMethods: [String!]!
-  phoneExample: String!
-  phoneVerificationRequired: Boolean!
-  region: String!
-  usdcReferenceOneToOne: Boolean!
-}
-
-type OffRampSimulationQuoteView {
-  countryCode: String!
-  countryName: String!
-  currencyDecimals: Int!
-  currencySymbol: String!
-  disclosure: String!
-  exchangeRate: String
-  isSimulation: Boolean!
-  localAmount: String
-  localCurrency: String!
-  payoutMethods: [String!]!
-  rateAsOf: String
-  rateSource: String
-  status: String!
-  usdcAmount: String!
-}
-
-type SimulatedOffRampView {
-  countryCode: String!
-  createdAt: String!
-  destinationLabel: String!
-  disclosure: String!
-  exchangeRate: String
-  id: ID!
-  isSimulation: Boolean!
-  localAmount: String
-  localCurrency: String!
-  payoutMethod: String!
-  rateAsOf: String
-  rateSource: String
-  status: String!
-  usdcAmount: String!
-}
-
-input SimulateOffRampInput {
-  countryCode: String
-  destinationLabel: String!
-  payoutMethod: String!
-  usdcAmount: String!
-}
-
-type StellarDeposit {
-  asset: String!
-  autoRoute: Boolean!
-  closedAt: Int!
-  id: String!
-  kind: String!
-  routeDepositId: String
-  routeState: String
-  routeTx: String
-  sender: String!
-  shieldTx: String
-  state: String!
-  txHash: String!
-  units: String!
-}
-
-type StellarShieldDraft {
-  args: [String!]!
-  auth: String!
-  contract: String!
-  id: String!
-  latestLedger: Int!
-  units: String!
-}
-
-type StellarTrustlineDraft {
-  envelope: String!
-  networkPassphrase: String!
-}
-
-type StellarWalletStatus {
-  address: String
-  assetCode: String!
-  assetIssuer: String!
-  failure: String
-  needsSignature: Boolean!
-  state: String!
-}
-
-input UpdateCountryInput {
-  countryCode: String!
-  phone: String
 }
 
 type Me {
@@ -1138,18 +750,23 @@ type MoneyRequestView {
 
 type Mutation {
   acceptInvitation(token: String!): AcceptResult!
+  activateStarknetSavings(input: ActivateStarknetSavingsInput!): String!
+  addPersonalContactToBusiness(businessId: ID!, category: String, department: String, payrollId: String, personalContactId: ID!): BusinessContact!
   approvePayrollSchedule(approvalJson: String, businessId: ID!, externalApproved: Boolean! = false, scheduleHash: String!, version: Int!): PayrollSchedule!
+  approveStrk20Operation(input: Strk20ApprovalInput!): Boolean!
+  authorizeNetworkDraw(input: AuthorizeNetworkDrawInput!): NetworkDrawView!
   beginCheckoutApproval(checkoutId: String!, sourceAccountId: String!): PaymentApproval!
   beginCommercePayoutApproval(businessId: String!, units: String!): PaymentApproval!
   beginPasskeyApproval(publicKey: String, purpose: String!): PasskeySignInOptions!
   beginPasskeyRegistration: PasskeyRegistrationOptions!
   beginPasskeySignIn(newPublicKey: String!): PasskeySignInOptions!
-  beginPrivateKeyUnlock: PasskeySignInOptions!
-  beginPersonalPaymentApproval(input: PersonalPaymentInput!): PaymentApproval!
-  beginPersonalRouteWithdrawalApproval(input: PersonalRouteWithdrawalInput!): PaymentApproval!
-  beginPersonalWithdrawalApproval(input: PersonalWithdrawalInput!): PaymentApproval!
   beginPayrollApproval(businessId: ID!, instructionHash: String!, runId: ID!): PaymentApproval!
   beginPayrollScheduleApproval(businessId: ID!, scheduleHash: String!): PaymentApproval!
+  beginPersonalPaymentApproval(input: PersonalPaymentInput!): PaymentApproval!
+  beginPersonalRouteWithdrawalApproval(input: PersonalRouteWithdrawalInput!): PaymentApproval!
+  beginPersonalStarknetWithdrawalApproval(input: PersonalStarknetWithdrawalInput!): PaymentApproval!
+  beginPersonalWithdrawalApproval(input: PersonalWithdrawalInput!): PaymentApproval!
+  beginPrivateKeyUnlock: PasskeySignInOptions!
   beginTreasuryDecisionApproval(businessId: ID!, instructionHash: String!, transferId: ID!): PaymentApproval!
   beginTreasuryFundApproval(businessId: ID!, clientId: String!, sourceAccountId: ID, units: String!): PaymentApproval!
   beginTreasuryTransferApproval(businessId: ID!, clientId: String!, kind: TreasuryTransferKind!, recipientTag: String, units: String!): PaymentApproval!
@@ -1157,25 +774,17 @@ type Mutation {
   buildDelegate(input: BuildDelegateInput!): UnsignedDelegateView!
   cancelBusinessPrivacyTransition(businessId: ID!, transitionId: ID!): BusinessPrivacyTransitionView!
   cancelMoneyRequest(requestId: String!): String!
-  cancelPendingPrivatePayment(paymentId: String!): String!
-  claimPendingPrivatePayment(paymentId: String, token: String): PendingPrivateClaim!
-  createPendingPrivatePayment(clientId: String!, to: String!, units: String!): PendingPrivatePayment!
-  payoutCommerceBalance(approvalJson: String, businessId: String!, clientId: String!, units: String!): CommercePayoutResult!
-  prepareStellarRoute(id: String!): StellarTrustlineDraft
-  prepareStellarShield(id: String!): StellarShieldDraft
-  prepareStellarTrustline: StellarTrustlineDraft
-  quotePersonalWithdrawal(input: PersonalRouteWithdrawalInput!): QuoteView!
-  requestBusinessPrivacyTransition(input: RequestBusinessPrivacyTransitionInput!): BusinessPrivacyTransitionView!
-  requestPersonalRouteWithdrawal(approvalJson: String, input: PersonalRouteWithdrawalInput!): PersonalWithdrawalResult!
-  requestPersonalWithdrawal(approvalJson: String, input: PersonalWithdrawalInput!): PersonalWithdrawalResult!
-  retryBusinessPrivacyTransition(businessId: ID!, transitionId: ID!): BusinessPrivacyTransitionView!
   cancelPaymentLink(checkoutId: String!): String!
   cancelPayroll(businessId: ID!, runId: ID!): Int!
+  cancelPendingPrivatePayment(paymentId: String!): String!
+  cancelPersonalAccountDeletion(accountId: ID!): PersonalAccount!
   cancelRecovery(signedDelegate: String!): RecoveryView!
   cancelRecoveryDelegate(accountId: String!, publicKey: String!): UnsignedDelegateView!
   cancelRecoveryWithDevice(accountId: String!, signedDelegate: String!): Boolean!
   cancelSupportRecovery: SupportCaseView!
   changeHandle(handle: String!): Me!
+  claimPendingPrivatePayment(paymentId: String, token: String): PendingPrivateClaim!
+  completePersonalAccountDeletion(accountId: ID!): PersonalAccount!
   confirmPhone: Boolean!
   confirmSecurityCode(code: String!): Boolean!
   confirmSupportRecovery(newPublicKey: String!, token: String!): SupportRequestReceipt!
@@ -1184,14 +793,26 @@ type Mutation {
   createInvoice(input: CreateInvoiceInput!): CreatedInvoice!
   createMoneyRequest(input: CreateMoneyRequestInput!): MoneyRequestView!
   createPaymentLink(input: CreatePaymentLinkInput!): CheckoutView!
+  createPendingPrivatePayment(clientId: String!, to: String!, units: String!): PendingPrivatePayment!
+  createPersonalAccount(input: CreatePersonalAccountInput!): PersonalAccount!
+  createTreasuryTransfer(approvalJson: String, businessId: ID!, clientId: String!, kind: TreasuryTransferKind!, note: String, recipientTag: String, units: String!): TreasuryTransfer!
+  deactivatePersonalAccount(input: DeactivatePersonalAccountInput!): PersonalAccount!
   decidePayroll(approvalJson: String, businessId: ID!, decision: Decision!, externalApproved: Boolean! = false, instructionHash: String!, runId: ID!): Boolean!
+  decideTreasuryTransfer(approvalJson: String, businessId: ID!, decision: Decision!, instructionHash: String!, transferId: ID!): TreasuryTransfer!
   declineCheckout(checkoutId: String!): String!
   declineMoneyRequest(requestId: String!): String!
+  declineStrk20Operation: Boolean!
+  deleteBusinessContact(businessId: ID!, contactId: ID!): Boolean!
+  deletePersonalContact(contactId: ID!): Boolean!
   discardPayrollDraft(businessId: ID!, draft: PayrollDraftRevision!): Boolean!
   dismissTip(tip: String!): Boolean!
   editEmployeeDetails(businessId: ID!, department: String!, employeeId: ID!, payrollId: String!): Boolean!
+  executeSavingsOperation(operationId: ID!, providerId: String!): Boolean!
+  executeStrk20Operation(operationId: ID!): Boolean!
   finishPasskeyRegistration(input: FinishPasskeyRegistrationInput!): AccountCall!
   finishPasskeySignIn(label: String, responseJson: String!): PasskeySignInGrant!
+  fundBusinessTreasury(approvalJson: String, businessId: ID!, clientId: String!, note: String, sourceAccountId: ID, units: String!): TreasuryTransfer!
+  initiatePersonalAccountTransfer(input: InitiatePersonalTransferInput!): PersonalAccountTransfer!
   inviteEmployee(businessId: ID!, email: String!, name: String!): InvitationIssued!
   markNotificationRead(id: ID!): Boolean!
   markNotificationsRead(upToId: String!): Int!
@@ -1199,53 +820,63 @@ type Mutation {
   openSupportRecovery(newPublicKey: String!): SupportCaseView!
   payCheckout(approvalJson: String, checkoutId: String!, sourceAccountId: String): CheckoutPayResult!
   payCheckoutWithWallet(checkoutId: String!, wallet: String!): CheckoutPayResult!
+  payoutCommerceBalance(approvalJson: String, businessId: String!, clientId: String!, units: String!): CommercePayoutResult!
   prepareInternalTestPayment(input: SandboxRequestInput!): InternalTestPayment!
   prepareInvoicePayment(invoiceId: String!): PreparedOp!
+  prepareNetworkDraw(input: PrepareNetworkDrawInput!): NetworkDrawChallengeView!
   preparePayroll(approveDays: Int, approverUids: [ID!], businessId: ID!, draft: PayrollDraftRevision, externalApproved: Boolean! = false, lines: [PayrollLineInput!], period: String!, prepareDays: Int, privacy: PrivacyMode, requiredApprovals: Int): PreparedPayroll!
   prepareRemoveDevice(approvalJson: String, publicKey: String!): AccountCall!
+  prepareSavingsOperation(input: SavingsOperationInput!): SavingsOperationView!
+  prepareStarknetSavings(input: StarknetSavingsProofInput!): StarknetSavingsChallengeView!
+  prepareStellarRoute(id: String!): StellarTrustlineDraft
+  prepareStellarShield(id: String!): StellarShieldDraft
+  prepareStellarTrustline: StellarTrustlineDraft
+  prepareStrk20Operation(input: Strk20OperationInput!): Strk20OperationView!
   prepareTokenEnable(token: String!): AccountCall!
   prepareTransfer(input: PrepareTransferInput!): PreparedOp!
   prepareWithdrawal(input: PrepareWithdrawalInput!): PreparedWithdrawal!
   previewRecipients(businessId: ID!, rows: [RecipientInput!]!): [RecipientPreview!]!
   provisionBusiness(businessId: ID!): Boolean!
   quoteDeposit(input: StartDepositInput!): QuoteView!
+  quotePersonalAccountTransfer(input: QuotePersonalTransferInput!): PersonalTransferQuote!
+  quotePersonalWithdrawal(input: PersonalRouteWithdrawalInput!): QuoteView!
   quoteWithdrawal(input: PrepareWithdrawalInput!): QuoteView!
+  reactivatePersonalAccount(accountId: ID!): PersonalAccount!
+  recordStarknetDeposit(input: RecordStarknetDepositInput!): StarknetDepositResult!
   refundCheckoutPayment(amount: String!, paymentId: String!, reason: String!): CheckoutPayResult!
   registerDevice(publicKey: String!): DeviceResult!
   registerPrivateBalance(invocation: InvocationInput!): PrivateAccount!
   registerProfile(input: RegisterProfileInput!): Me!
-  sendFromPersonalAccount(approvalJson: String, input: PersonalPaymentInput!): PersonalPaymentResult!
-  settlePendingPrivatePayment(amountProof: String!, invocation: InvocationInput!, paymentId: String!): PrivatePayment!
-  simulateOffRamp(input: SimulateOffRampInput!): SimulatedOffRampView!
-  startCheckoutWalletPayment(checkoutId: String!, origin: String!, refundAddress: String!): CheckoutWalletPayment!
-  submitStellarRoute(envelope: String!, id: String!): StellarDeposit!
-  submitStellarShield(id: String!, invocation: InvocationInput!): StellarDeposit!
-  submitStellarTrustline(envelope: String!): StellarWalletStatus!
-  updateCountry(input: UpdateCountryInput!): Me!
   registerRecoveryKit(devicePublicKey: String!, deviceSignature: String!, kitPublicKey: String!): RecoveryKitStatus!
+  registerStarknetAccount(input: RegisterStarknetAccountInput!): StarknetAccountView!
   removeEmployee(businessId: ID!, employeeId: ID!): Boolean!
   removePayrollSchedule(businessId: ID!, version: Int!): Boolean!
+  renamePersonalAccount(input: RenamePersonalAccountInput!): PersonalAccount!
   reportCheckoutPayment(detail: String!, paymentId: String!, reason: String!): String!
+  requestBusinessPrivacyTransition(input: RequestBusinessPrivacyTransitionInput!): BusinessPrivacyTransitionView!
   requestCosign(deviceSignature: String!, opId: String!): PreparedOp!
   requestPasswordReset(email: String!): Boolean!
+  requestPersonalAccountDeletion(input: RequestPersonalAccountDeletionInput!): PersonalAccount!
+  requestPersonalRouteWithdrawal(approvalJson: String, input: PersonalRouteWithdrawalInput!): PersonalWithdrawalResult!
+  requestPersonalStarknetWithdrawal(approvalJson: String, input: PersonalStarknetWithdrawalInput!): PersonalWithdrawalResult!
+  requestPersonalWithdrawal(approvalJson: String, input: PersonalWithdrawalInput!): PersonalWithdrawalResult!
   requestSupportRecovery(email: String!, newPhone: String!): Boolean!
   requestTestMoney: TestMoney!
   requoteCheckout(checkoutId: String!): PublicCheckoutView
   resendInvitation(businessId: ID!, employeeId: ID!): InvitationIssued!
   respondToMoneyRequest(decision: String!, requestId: String!): MoneyRequestView!
+  retryBusinessPrivacyTransition(businessId: ID!, transitionId: ID!): BusinessPrivacyTransitionView!
+  retryDepositShielding(depositId: ID!): DepositInstructions!
+  retryPersonalAccountTransfer(transferId: ID!): PersonalAccountTransfer!
   revokeRequestPermission(id: String!): Boolean!
   sandboxSubmit(input: SandboxRequestInput!): SandboxReceiptView!
+  saveBusinessContact(businessId: ID!, input: BusinessContactInput!): BusinessContact!
   savePayrollDraft(businessId: ID!, draft: PayrollDraftRevision, lines: [PayrollDraftLineInput!]!, payDate: String!): ID!
   savePayrollSchedule(businessId: ID!, input: PayrollScheduleInput!, version: Int): PayrollSchedule!
-  addPersonalContactToBusiness(businessId: ID!, category: String, department: String, payrollId: String, personalContactId: ID!): BusinessContact!
-  createTreasuryTransfer(approvalJson: String, businessId: ID!, clientId: String!, kind: TreasuryTransferKind!, note: String, recipientTag: String, units: String!): TreasuryTransfer!
-  decideTreasuryTransfer(approvalJson: String, businessId: ID!, decision: Decision!, instructionHash: String!, transferId: ID!): TreasuryTransfer!
-  deleteBusinessContact(businessId: ID!, contactId: ID!): Boolean!
-  deletePersonalContact(contactId: ID!): Boolean!
-  fundBusinessTreasury(approvalJson: String, businessId: ID!, clientId: String!, note: String, sourceAccountId: ID, units: String!): TreasuryTransfer!
-  saveBusinessContact(businessId: ID!, input: BusinessContactInput!): BusinessContact!
   savePersonalContact(input: PersonalContactInput!): PersonalContact!
+  savePrivateKeyBackup(account: String!, credentialId: String!, iv: String!, wrappedSecret: String!): Boolean!
   saveRecipients(businessId: ID!, externalApproved: Boolean! = false, rows: [RecipientInput!]!): [ID!]!
+  sendFromPersonalAccount(approvalJson: String, input: PersonalPaymentInput!): PersonalPaymentResult!
   sendPhoneVerificationCode: PhoneCode!
   sendPrivatePayment(clientId: String!, invocation: InvocationInput!, requestId: String, requestProof: String, to: String!): PrivatePayment!
   sendSecurityCode: PhoneCode!
@@ -1254,29 +885,108 @@ type Mutation {
   setCompensation(businessId: ID!, employeeId: ID!, units: String!): Boolean!
   setPayrollApprovals(approvals: Int!, businessId: ID!): PayrollTerms!
   setPayrollScheduleState(businessId: ID!, state: ScheduleState!, version: Int!): PayrollSchedule!
+  setStrk20AutoShield(input: Strk20AutoShieldInput!): Boolean!
   setTreasury(account: String!, businessId: ID!): Boolean!
-  savePrivateKeyBackup(account: String!, credentialId: String!, iv: String!, wrappedSecret: String!): Boolean!
+  settlePendingPrivatePayment(amountProof: String!, invocation: InvocationInput!, paymentId: String!): PrivatePayment!
   setupPrivateBalance(account: String!, spendingKey: String!, viewingKey: String!): PrivateSetup!
-  retryDepositShielding(depositId: ID!): DepositInstructions!
-  createPersonalAccount(input: CreatePersonalAccountInput!): PersonalAccount!
-  renamePersonalAccount(input: RenamePersonalAccountInput!): PersonalAccount!
-  deactivatePersonalAccount(input: DeactivatePersonalAccountInput!): PersonalAccount!
-  reactivatePersonalAccount(accountId: ID!): PersonalAccount!
-  requestPersonalAccountDeletion(input: RequestPersonalAccountDeletionInput!): PersonalAccount!
-  completePersonalAccountDeletion(accountId: ID!): PersonalAccount!
-  cancelPersonalAccountDeletion(accountId: ID!): PersonalAccount!
-  quotePersonalAccountTransfer(input: QuotePersonalTransferInput!): PersonalTransferQuote!
-  initiatePersonalAccountTransfer(input: InitiatePersonalTransferInput!): PersonalAccountTransfer!
-  retryPersonalAccountTransfer(transferId: ID!): PersonalAccountTransfer!
   signOutEverywhere: Boolean!
+  simulateOffRamp(input: SimulateOffRampInput!): SimulatedOffRampView!
+  startCheckoutWalletPayment(checkoutId: String!, origin: String!, refundAddress: String!): CheckoutWalletPayment!
   startDeposit(input: StartDepositInput!): DepositInstructions!
   startInvoicePayment(input: StartInvoicePaymentInput!): InvoicePayment!
   startRecovery(kitSignature: String, newPublicKey: String!): RecoveryView!
   submitAccountCall(callId: String!, signedDelegate: String!): AccountCall!
+  submitSavingsViewingKey(input: SavingsViewingKeyInput!): Boolean!
   submitSignedOp(idempotencyKey: String!, opId: String!, signedDelegate: String!): SubmitResult!
+  submitStellarRoute(envelope: String!, id: String!): StellarDeposit!
+  submitStellarShield(id: String!, invocation: InvocationInput!): StellarDeposit!
+  submitStellarTrustline(envelope: String!): StellarWalletStatus!
+  submitStrk20ViewingKey(input: Strk20ViewingKeyInput!): Boolean!
   unblockRequester(id: String!): Boolean!
+  updateCountry(input: UpdateCountryInput!): Me!
   verifyPhoneNumber(code: String!): Boolean!
   withdrawInvitation(businessId: ID!, employeeId: ID!, reason: WithdrawReason!): Boolean!
+}
+
+type MyPayroll {
+  asset: String!
+  decimals: Int!
+  employers: [MyPayrollEmployer!]!
+  involved: Boolean!
+  needsSetup: Boolean!
+  payments: [MyPayrollPayment!]!
+  today: String!
+  totalReceivedUnits: String!
+}
+
+type MyPayrollEmployer {
+  asset: String!
+  businessId: ID!
+  businessName: String!
+  decimals: Int!
+  department: String
+  nextPayDate: String
+  payoutReady: Boolean!
+  payrollId: String
+  privacy: String
+  scheduleApproved: Boolean!
+  scheduleFirstPayDate: String
+  scheduleFrequency: String
+  scheduleIntervalCount: Int
+  scheduleIntervalUnit: String
+  scheduleMonthLast: Boolean!
+  scheduledUnits: String
+  state: String!
+  usualPayUnits: String
+}
+
+type MyPayrollPayment {
+  asset: String!
+  businessName: String!
+  createdAt: Float!
+  decimals: Int!
+  id: ID!
+  paidAt: Float
+  payDate: String
+  period: String!
+  privacy: String!
+  runId: ID!
+  runState: String!
+  stage: String
+  state: String!
+  txHash: String
+  units: String!
+}
+
+type NetworkDrawChallengeView {
+  accountId: ID!
+  credentialId: String!
+  custodyAddress: String!
+  digest: String!
+  expires: Int!
+  nonce: String!
+  units: String!
+}
+
+type NetworkDrawView {
+  businessId: String
+  createdAt: String!
+  creditUnits: String!
+  drawId: ID!
+  network: String!
+  settledAt: String
+  state: String!
+  txHash: String
+  units: String!
+}
+
+type NetworkFundingView {
+  accountId: ID
+  blockedUnits: String!
+  decimals: Int!
+  drawableUnits: String!
+  enabled: Boolean!
+  pendingUnits: String!
 }
 
 type NotificationView {
@@ -1290,6 +1000,29 @@ type NotificationView {
   ref: String
   scope: String!
   title: String
+}
+
+type ObibaReceiveId {
+  creditsAccountId: ID
+  creditsAccountLabel: String
+  handle: String!
+}
+
+type OffRampSimulationQuoteView {
+  countryCode: String!
+  countryName: String!
+  currencyDecimals: Int!
+  currencySymbol: String!
+  disclosure: String!
+  exchangeRate: String
+  isSimulation: Boolean!
+  localAmount: String
+  localCurrency: String!
+  payoutMethods: [String!]!
+  rateAsOf: String
+  rateSource: String
+  status: String!
+  usdcAmount: String!
 }
 
 type OpView {
@@ -1341,6 +1074,32 @@ type PaymentApproval {
   optionsJson: String
 }
 
+type PayoutNetworkView {
+  available: Boolean!
+  chain: String!
+  executionRail: String!
+  maxFeeBps: Int!
+  minFeeBufferUnits: String!
+  minUnits: String!
+  network: String!
+  networkName: String!
+  usdcDecimals: Int!
+}
+
+type PayrollApprovalRecord {
+  approvedAt: Float!
+  displayName: String
+  handle: String
+  uid: ID!
+}
+
+type PayrollApprover {
+  displayName: String!
+  handle: String
+  role: String!
+  uid: ID!
+}
+
 type PayrollDraft {
   id: ID!
   lines: [PayrollDraftLine!]!
@@ -1386,20 +1145,6 @@ input PayrollLineInput {
   units: String!
 }
 
-type PayrollApprovalRecord {
-  approvedAt: Float!
-  displayName: String
-  handle: String
-  uid: ID!
-}
-
-type PayrollApprover {
-  displayName: String!
-  handle: String
-  role: String!
-  uid: ID!
-}
-
 type PayrollRun {
   approvals: [PayrollApprovalRecord!]!
   approveBy: String
@@ -1425,56 +1170,6 @@ type PayrollRun {
   state: String!
   summary: PayrollSummary
   total: String
-}
-
-type MyPayroll {
-  asset: String!
-  decimals: Int!
-  employers: [MyPayrollEmployer!]!
-  involved: Boolean!
-  needsSetup: Boolean!
-  payments: [MyPayrollPayment!]!
-  today: String!
-  totalReceivedUnits: String!
-}
-
-type MyPayrollEmployer {
-  asset: String!
-  businessId: ID!
-  businessName: String!
-  decimals: Int!
-  department: String
-  nextPayDate: String
-  payoutReady: Boolean!
-  payrollId: String
-  privacy: String
-  scheduleApproved: Boolean!
-  scheduleFirstPayDate: String
-  scheduleFrequency: String
-  scheduleIntervalCount: Int
-  scheduleIntervalUnit: String
-  scheduleMonthLast: Boolean!
-  scheduledUnits: String
-  state: String!
-  usualPayUnits: String
-}
-
-type MyPayrollPayment {
-  asset: String!
-  businessName: String!
-  createdAt: Float!
-  decimals: Int!
-  id: ID!
-  paidAt: Float
-  payDate: String
-  period: String!
-  privacy: String!
-  runId: ID!
-  runState: String!
-  stage: String
-  state: String!
-  txHash: String
-  units: String!
 }
 
 type PayrollSchedule {
@@ -1565,10 +1260,345 @@ type PendingItem {
   status: String!
 }
 
+type PendingPrivateClaim {
+  paymentId: String!
+  state: String!
+  status: String!
+}
+
+type PendingPrivateItem {
+  amount: String!
+  counterparty: String
+  createdAt: String!
+  direction: String!
+  expiresAt: String!
+  paymentId: String!
+  state: String!
+  txHash: String
+}
+
+type PendingPrivatePayment {
+  expiresAt: Float!
+  paymentId: String!
+  state: String!
+}
+
+type PendingPrivateRecipient {
+  account: String!
+  auditorKey: String!
+  viewingKey: String!
+}
+
+type PendingPrivateTarget {
+  expiresAt: Float!
+  paymentId: String!
+  recipient: PendingPrivateRecipient
+  state: String!
+  units: String!
+}
+
+type PersonalAccount {
+  accountType: String!
+  archivedAt: String
+  asset: String!
+  assetDecimals: Int!
+  balance: PersonalAccountBalance
+  capabilities: [String!]!
+  createdAt: String!
+  deactivatedAt: String
+  deletionRequestedAt: String
+  id: ID!
+  label: String!
+  network: String!
+  networkName: String!
+  slot: Int!
+  status: String!
+  statusReason: String
+  suspendedAt: String
+  walletAddress: String
+}
+
+type PersonalAccountBalance {
+  available: String!
+  currency: String!
+  decimals: Int!
+  held: String!
+  posted: String!
+  source: String!
+}
+
+type PersonalAccountDeletionBlockerView {
+  code: String!
+  message: String!
+}
+
+type PersonalAccountDeletionCheck {
+  accountId: ID!
+  accountStatus: String!
+  balanceAvailable: String!
+  balanceHeld: String!
+  blockers: [PersonalAccountDeletionBlockerView!]!
+  eligible: Boolean!
+  otherActiveCount: Int!
+  pendingDepositCount: Int!
+  pendingOpCount: Int!
+  pendingTransferCount: Int!
+  pendingWithdrawalCount: Int!
+}
+
+type PersonalAccountDetail {
+  account: PersonalAccount!
+  transactions: [PersonalAccountTransaction!]!
+  transfers: [PersonalAccountTransfer!]!
+}
+
+type PersonalAccountEvent {
+  accountId: ID!
+  createdAt: String!
+  eventType: String!
+  fromLabel: String
+  fromStatus: String
+  id: ID!
+  reason: String
+  toLabel: String
+  toStatus: String
+}
+
+type PersonalAccountLimits {
+  canCreateConfidential: Boolean!
+  canCreatePublic: Boolean!
+  confidentialCount: Int!
+  maxConfidential: Int!
+  maxPublic: Int!
+  publicCount: Int!
+}
+
+type PersonalAccountTransaction {
+  accountId: ID!
+  amount: String!
+  counterparty: String
+  createdAt: String!
+  currency: String!
+  decimals: Int!
+  direction: String!
+  explorerUrl: String
+  id: ID!
+  kind: String!
+  status: String!
+  transferId: String
+  txHash: String
+}
+
+type PersonalAccountTransfer {
+  amount: String!
+  asset: String!
+  completedAt: String
+  createdAt: String!
+  destinationAccountId: ID!
+  destinationAmount: String
+  destinationDecimals: Int!
+  destinationLabel: String
+  destinationNetwork: String!
+  destinationTxHash: String
+  direction: String!
+  disclosureAccepted: Boolean!
+  errorCode: String
+  errorMessage: String
+  executionMethod: String!
+  feeAmount: String!
+  journalId: String
+  providerRef: String
+  shieldingTxHash: String
+  sourceAccountId: ID!
+  sourceDecimals: Int!
+  sourceLabel: String
+  sourceNetwork: String!
+  sourceTxHash: String
+  status: String!
+  transferId: ID!
+  updatedAt: String!
+}
+
+type PersonalAccountsSummary {
+  accounts: [PersonalAccount!]!
+  limits: PersonalAccountLimits!
+}
+
+type PersonalContact {
+  asset: String
+  createdAt: Float!
+  handle: String
+  id: ID!
+  kind: String!
+  name: String!
+  network: String
+  note: String
+  payoutReady: Boolean!
+  updatedAt: Float!
+  wallet: String
+}
+
+input PersonalContactInput {
+  asset: String
+  id: ID
+  kind: String!
+  name: String!
+  network: String
+  note: String
+  tag: String
+  wallet: String
+}
+
+input PersonalPaymentInput {
+  amount: String!
+  clientRef: String!
+  requestId: String
+  sourceAccountId: ID!
+  toAccount: String
+  toHandle: String
+}
+
+type PersonalPaymentResult {
+  amount: String!
+  paymentId: ID
+  recipientHandle: String
+  recipientName: String
+  status: String!
+}
+
+input PersonalRouteWithdrawalInput {
+  amount: String!
+  clientRef: String
+  destination: String!
+  recipientAddress: String!
+  sourceAccountId: ID!
+}
+
+input PersonalStarknetWithdrawalInput {
+  amount: String!
+  clientRef: String!
+  destination: String!
+  sourceAccountId: ID!
+}
+
+type PersonalTransferQuote {
+  amount: String!
+  asset: String!
+  availableBalance: String
+  destinationAccountId: ID!
+  destinationDecimals: Int!
+  destinationNetwork: String!
+  direction: String!
+  disclosureText: String
+  estimatedDestinationAmount: String
+  executionMethod: String!
+  feeAmount: String!
+  requiresDisclosure: Boolean!
+  sourceAccountId: ID!
+  sourceDecimals: Int!
+  sourceNetwork: String!
+  sufficientBalance: Boolean!
+  supported: Boolean!
+  unavailableReason: String
+  withdrawDestination: String
+}
+
+type PersonalUnifiedOverview {
+  accounts: [PersonalAccount!]!
+  hasMore: Boolean!
+  limits: PersonalAccountLimits!
+  nextCursor: String
+  transactions: [PersonalUnifiedTransaction!]!
+}
+
+type PersonalUnifiedTransaction {
+  accountId: ID!
+  accountLabel: String!
+  accountType: String!
+  amount: String!
+  asset: String!
+  completedAt: String
+  counterpartyAccountId: ID
+  counterpartyAccountLabel: String
+  counterpartyLabel: String
+  createdAt: String!
+  decimals: Int!
+  direction: String!
+  errorMessage: String
+  explorerUrl: String
+  feeAmount: String!
+  id: ID!
+  kind: String!
+  network: String!
+  status: String!
+  transferId: ID
+  txHash: String
+}
+
+input PersonalWithdrawalInput {
+  amount: String!
+  clientRef: String!
+  destination: String!
+  memo: String
+  sourceAccountId: ID!
+}
+
+type PersonalWithdrawalOptions {
+  asset: String!
+  assetIssuer: String
+  decimals: Float!
+  enabled: Boolean!
+  feeUnits: String!
+  maxUnits: String!
+  minUnits: String!
+  network: String!
+  networkName: String!
+  roomUnits: String!
+  routeEnabled: Boolean!
+  routeRoomUnits: String!
+  starknetEnabled: Boolean!
+  starknetNetwork: String!
+  starknetNetworkName: String!
+  starknetRoomUnits: String!
+  starknetUsdcContract: String
+}
+
+type PersonalWithdrawalResult {
+  status: String!
+  withdrawal: PersonalWithdrawalView
+}
+
+type PersonalWithdrawalView {
+  amount: String!
+  completedAt: String
+  createdAt: String!
+  destination: String!
+  destinationTx: String
+  failure: String
+  memo: String
+  network: String!
+  received: String
+  route: String!
+  sourceAccountId: ID!
+  state: String!
+  targetAmountOut: String
+  targetDecimals: Int
+  targetNetworkName: String
+  targetRecipient: String
+  targetSymbol: String
+  txHash: String
+  withdrawalId: ID!
+}
+
 type PhoneCode {
   expiresAt: Float!
   resendAfter: Float!
   sentTo: String!
+}
+
+input PrepareNetworkDrawInput {
+  amountUnits: String
+  businessId: ID
 }
 
 input PrepareTransferInput {
@@ -1634,6 +1664,14 @@ type PrivateEvent {
   value: String!
 }
 
+type PrivateKeyBackup {
+  account: String!
+  credentialId: String!
+  iv: String!
+  updatedAt: Int!
+  wrappedSecret: String!
+}
+
 type PrivatePayment {
   kind: String!
   operationId: String!
@@ -1656,14 +1694,6 @@ type PrivateSetup {
   auditorId: Int!
   latestLedger: Int!
   state: String!
-}
-
-type PrivateKeyBackup {
-  account: String!
-  credentialId: String!
-  iv: String!
-  updatedAt: Int!
-  wrappedSecret: String!
 }
 
 type PrivateWallet {
@@ -1697,8 +1727,10 @@ type Query {
   auditLog(before: ID, businessId: ID!): [AuditEntry!]!
   balances: [Balance!]!
   businessCommerce(businessId: String!): BusinessCommerceView!
+  businessContacts(businessId: ID!): [BusinessContact!]!
   businessMembers(businessId: String!): [BusinessMemberView!]!
   businessPrivacyStatus(businessId: ID!): BusinessPrivacyStatusView!
+  businessTreasury(businessId: ID!): BusinessTreasury!
   cancelRecoveryCall: CancelRecoveryCall!
   checkoutPaymentAssets: [DepositOption!]!
   checkoutWalletPayment(checkoutId: String!, depositId: String!): CheckoutWalletPayment
@@ -1707,35 +1739,16 @@ type Query {
   demoBalance: Balance!
   deposit(id: String!): DepositInstructions
   depositDestinations: [DepositDestination!]!
-  depositRecoveryCases: [DepositRecoveryCase!]!
-  pendingPrivatePayments: [PendingPrivateItem!]!
-  pendingPrivateTarget(paymentId: String!): PendingPrivateTarget!
-  personalAccounts(includeArchived: Boolean! = false): PersonalAccountsSummary!
-  personalUnifiedOverview(cursor: String, first: Int! = 25): PersonalUnifiedOverview!
-  personalAccount(accountId: ID!, before: String, first: Int! = 20): PersonalAccountDetail!
-  personalAccountDeletionCheck(accountId: ID!, activeAccountId: ID): PersonalAccountDeletionCheck!
-  personalAccountEvents(accountId: ID!): [PersonalAccountEvent!]!
-  personalAccountTransfers(accountId: ID, first: Int! = 25): [PersonalAccountTransfer!]!
-  personalAccountTransfer(transferId: ID!): PersonalAccountTransfer
   depositHistory(id: String!): [DepositEvent!]!
   depositNetworks: [DepositNetwork!]!
   depositOptions: [DepositOption!]!
+  depositRecoveryCases: [DepositRecoveryCase!]!
   deposits(businessId: String, first: Int! = 20): [DepositInstructions!]!
   devices: [DeviceView!]!
   directDeposit: DirectDeposit!
   dismissedTips: [String!]!
   handleAvailability(handle: String!): HandleAvailability!
   indicativeRate(currency: String): IndicativeRate
-  myCountryConfig: CountryConfigView!
-  offRampSimulationQuote(countryCode: String, usdcAmount: String!): OffRampSimulationQuoteView!
-  personalWithdrawalOptions: PersonalWithdrawalOptions!
-  personalWithdrawals: [PersonalWithdrawalView!]!
-  receiveActivity(routeId: ID!): [ReceiveActivity!]!
-  receiveOptions(businessId: String, personalAccountId: ID): ReceiveOptions!
-  simulatedOffRamps(first: Int! = 10): [SimulatedOffRampView!]!
-  stellarDeposits: [StellarDeposit!]!
-  stellarWallet: StellarWalletStatus
-  supportedCountries: [CountryConfigView!]!
   invoice(invoiceId: String!): InvoiceView
   invoicePayOptions: [DepositOption!]!
   invoicePayment(paymentId: String!): InvoicePayment
@@ -1743,25 +1756,40 @@ type Query {
   merchantInvoices(before: String, first: Int! = 20): [MerchantInvoice!]!
   moneyRequests(first: Int! = 50): [MoneyRequestView!]!
   myBusinesses: [BusinessMembershipView!]!
+  myCountryConfig: CountryConfigView!
   myPayroll: MyPayroll!
+  networkDraws(first: Int! = 10): [NetworkDrawView!]!
+  networkFunding: NetworkFundingView!
   notifications(first: Int! = 20): [NotificationView!]!
-  unreadNotificationCount: Int!
+  offRampSimulationQuote(countryCode: String, usdcAmount: String!): OffRampSimulationQuoteView!
   op(opId: String!): OpView
   passkeys: [PasskeyView!]!
-  businessContacts(businessId: ID!): [BusinessContact!]!
-  businessTreasury(businessId: ID!): BusinessTreasury!
+  payoutNetworks: [PayoutNetworkView!]!
   payrollDrafts(businessId: ID!): [PayrollDraft!]!
-  personalContacts: [PersonalContact!]!
   payrollRun(businessId: ID!, runId: ID!): PayrollRun
   payrollRuns(businessId: ID!): [PayrollRun!]!
   payrollSchedule(businessId: ID!): PayrollSchedule
   payrollTerms(businessId: ID!): PayrollTerms!
   pendingActivity: [PendingItem!]!
+  pendingPrivatePayments: [PendingPrivateItem!]!
+  pendingPrivateTarget(paymentId: String!): PendingPrivateTarget!
+  personalAccount(accountId: ID!, before: String, first: Int! = 20): PersonalAccountDetail!
+  personalAccountDeletionCheck(accountId: ID!, activeAccountId: ID): PersonalAccountDeletionCheck!
+  personalAccountEvents(accountId: ID!): [PersonalAccountEvent!]!
+  personalAccountTransfer(transferId: ID!): PersonalAccountTransfer
+  personalAccountTransfers(accountId: ID, first: Int! = 25): [PersonalAccountTransfer!]!
+  personalAccounts(includeArchived: Boolean! = false): PersonalAccountsSummary!
+  personalContacts: [PersonalContact!]!
+  personalUnifiedOverview(cursor: String, first: Int! = 25): PersonalUnifiedOverview!
+  personalWithdrawalOptions: PersonalWithdrawalOptions!
+  personalWithdrawals: [PersonalWithdrawalView!]!
   privateKeyBackups: [PrivateKeyBackup!]!
   privatePayment(operationId: String!): PrivatePayment
   privateRecipient(handle: String!): PrivateRecipient!
   privateWallet(after: String): PrivateWallet
   publicCheckout(key: String!): PublicCheckoutView
+  receiveActivity(routeId: ID!): [ReceiveActivity!]!
+  receiveOptions(businessId: String, personalAccountId: ID): ReceiveOptions!
   recipient(query: String!): Recipient
   recovery: RecoveryView
   recoveryAlert(accountId: String!): RecoveryAlert!
@@ -1773,13 +1801,34 @@ type Query {
   sandboxOp(id: String!): SandboxReceiptView
   sandboxOps(first: Int! = 20): [SandboxReceiptView!]!
   sandboxQuote(input: SandboxRequestInput!): SandboxQuoteView!
+  savingsAccount: SavingsAccountView!
+  savingsBalance: SavingsBalanceView!
+  savingsHistory(limit: Int! = 25): [SavingsActivityView!]!
+  savingsRecipient(query: String!): SavingsRecipientView!
+  savingsRecipientRoutes(query: String!): SavingsRoutesView!
+  savingsViewingKeyCustody: [SavingsCustodyView!]!
+  simulatedOffRamps(first: Int! = 10): [SimulatedOffRampView!]!
   spendingLimit: SpendingLimit!
+  spendingPlan(amountUnits: String!, sourceAccountId: ID!): SpendingPlanView!
+  starknetAccounts(accountClass: String, includePendingSetup: Boolean): [StarknetAccountView!]!
+  starknetConfig: StarknetConfigView!
+  starknetDeposits(accountId: ID!): [StarknetDepositResult!]!
+  starknetOperations(accountId: ID!, first: Int! = 25): [StarknetOperationView!]!
+  starknetSavingsSetup(accountId: ID!): StarknetSavingsSetupView!
+  stellarDeposits: [StellarDeposit!]!
+  stellarWallet: StellarWalletStatus
+  strk20Approval: Strk20ApprovalView
+  strk20AutoShieldState(accountId: ID!): Strk20AutoShieldView!
+  strk20Custody: Strk20CustodyView!
+  strk20SavingsState(accountId: ID!): Strk20SavingsStateView!
   supportCase: SupportCaseView
   supportLink(token: String!): SupportLinkView
   supportRequestStatus(caseId: String!, statusToken: String!): SupportRequestStatus
+  supportedCountries: [CountryConfigView!]!
   team(businessId: ID!): [Employee!]!
   tokensToEnable: [String!]!
   transaction(id: String!): TransactionView
+  unreadNotificationCount: Int!
   withdrawal(id: String!): WithdrawalView
   withdrawalOptions: [WithdrawalOption!]!
   withdrawals(first: Int! = 20): [WithdrawalView!]!
@@ -1791,6 +1840,12 @@ type QuoteFees {
   appFeeBps: Int!
   providerSpreadUsd: String
   source: String!
+}
+
+input QuotePersonalTransferInput {
+  amount: String!
+  destinationAccountId: ID!
+  sourceAccountId: ID!
 }
 
 type QuoteView {
@@ -1810,6 +1865,44 @@ type QuoteView {
   sourceSymbol: String
   timeEstimateSeconds: Int
   totalDebit: String!
+}
+
+type ReceiveActivity {
+  amount: String
+  creditedAt: String
+  depositId: ID
+  detectedAt: String!
+  id: ID!
+  state: String!
+  txHash: String!
+}
+
+type ReceiveOptions {
+  accountId: ID!
+  accountKind: String!
+  accountLabel: String!
+  obibaId: ObibaReceiveId
+  otherNetworks: Boolean!
+  privacy: String!
+  routes: [ReceiveRoute!]!
+}
+
+type ReceiveRoute {
+  adapter: String!
+  address: String
+  assetDecimals: Int!
+  assetIssuer: String
+  assetSymbol: String!
+  attribution: String!
+  available: Boolean!
+  chain: String!
+  memo: String
+  memoType: String
+  minAmount: String!
+  network: String!
+  networkName: String!
+  routeId: ID
+  unavailableReason: String
 }
 
 type Recipient {
@@ -1850,6 +1943,16 @@ type RecipientPreview {
   wallet: String
 }
 
+input RecordStarknetDepositInput {
+  accountId: ID!
+  amountUnits: String!
+  businessId: ID
+  eventIndex: Int! = 0
+  senderAddress: String!
+  shieldingMode: String! = "DIRECT_GATEWAY"
+  txHash: String!
+}
+
 type RecoveryAlert {
   executableAt: String
   pending: Boolean!
@@ -1875,13 +1978,31 @@ type RecoveryView {
   status: String!
 }
 
+type RegionalFeaturesView {
+  businessAccounts: Boolean!
+  deposits: Boolean!
+  everydayServices: Boolean!
+  offRampSimulation: Boolean!
+  payroll: Boolean!
+  transfers: Boolean!
+}
+
 input RegisterProfileInput {
   accountName: String
   countryCode: String
   displayName: String!
   handle: String
   phone: String
-  privacy: PrivacyMode = PUBLIC
+  privacy: PrivacyMode! = PUBLIC
+}
+
+input RegisterStarknetAccountInput {
+  accountClass: String! = "PERSONAL"
+  businessId: String
+  passkeyX: String
+  passkeyY: String
+  smartAccountAddress: String!
+  starkPublicKey: String!
 }
 
 type RemittanceCorridor {
@@ -1905,12 +2026,32 @@ type RemittanceMethod {
   type: String!
 }
 
+input RenamePersonalAccountInput {
+  accountId: ID!
+  label: String!
+}
+
+input RequestBusinessPrivacyTransitionInput {
+  businessId: ID!
+  clientRequestId: String
+  disclosureAccepted: Boolean! = false
+  fundHandling: String
+  targetMode: String!
+}
+
 type RequestContactView {
   handle: String
   id: ID!
   kind: String!
   name: String!
   since: String!
+}
+
+input RequestPersonalAccountDeletionInput {
+  accountId: ID!
+  activeAccountId: ID
+  confirmationText: String!
+  finalizeImmediately: Boolean! = true
 }
 
 type SandboxCatalog {
@@ -1999,9 +2140,142 @@ input SandboxRequestInput {
   target: String!
 }
 
+type SavingsAccountView {
+  decimals: Int!
+  providers: [SavingsProviderView!]!
+  ready: Boolean!
+}
+
+type SavingsActivityView {
+  amountUnits: String!
+  decimals: Int!
+  explorerUrl: String
+  id: ID!
+  occurredAt: String!
+  providerId: String!
+  state: String!
+  txRef: String
+  verb: String!
+}
+
+type SavingsBalanceSourceView {
+  availableUnits: String
+  confirmedUnits: String
+  counted: Boolean!
+  decimals: Int!
+  pendingUnits: String
+  providerId: String!
+  source: String!
+  unavailableReason: String
+  verifiedAt: String
+}
+
+type SavingsBalanceView {
+  availableUnits: String!
+  complete: Boolean!
+  confirmedUnits: String
+  decimals: Int!
+  pendingUnits: String!
+  sources: [SavingsBalanceSourceView!]!
+  totalUnits: String!
+}
+
+type SavingsCustodyView {
+  compatible: Boolean!
+  custodianPublicKey: String
+  providerId: String!
+  unavailableReason: String
+}
+
+input SavingsOperationInput {
+  amountUnits: String!
+  providerId: String
+  recipientAccountRef: ID
+  requestKey: String!
+  verb: String!
+}
+
+type SavingsOperationView {
+  amountUnits: String!
+  decimals: Int!
+  deviceFlow: String!
+  operationId: ID!
+  providerId: String!
+  requiresDeviceAuthorization: Boolean!
+  state: String!
+  verb: String!
+}
+
+type SavingsProviderView {
+  accountAddress: String
+  accountRef: ID
+  addableUnits: String
+  balanceSource: String!
+  custody: String!
+  decimals: Int!
+  deviceFlow: String!
+  maturity: String!
+  providerId: String!
+  status: String!
+  supportedVerbs: [String!]!
+  unavailableReason: String
+}
+
+type SavingsRecipientView {
+  accountId: ID
+  displayName: String
+  handle: String
+  ready: Boolean!
+}
+
+type SavingsRouteView {
+  accountRef: ID
+  providerId: String!
+  ready: Boolean!
+}
+
+type SavingsRoutesView {
+  displayName: String
+  handle: String
+  ready: Boolean!
+  routes: [SavingsRouteView!]!
+}
+
+input SavingsViewingKeyInput {
+  accountRef: ID!
+  ct: String!
+  epk: String!
+  iv: String!
+  providerId: String!
+}
+
 enum ScheduleState {
   ACTIVE
   PAUSED
+}
+
+input SimulateOffRampInput {
+  countryCode: String
+  destinationLabel: String!
+  payoutMethod: String!
+  usdcAmount: String!
+}
+
+type SimulatedOffRampView {
+  countryCode: String!
+  createdAt: String!
+  destinationLabel: String!
+  disclosure: String!
+  exchangeRate: String
+  id: ID!
+  isSimulation: Boolean!
+  localAmount: String
+  localCurrency: String!
+  payoutMethod: String!
+  rateAsOf: String
+  rateSource: String
+  status: String!
+  usdcAmount: String!
 }
 
 type SpendingLimit {
@@ -2014,6 +2288,103 @@ type SpendingLimit {
   recoveryExecutableAt: String
   remaining: String!
   spent24h: String!
+}
+
+type SpendingPlanView {
+  decimals: Int!
+  drawUnits: String!
+  drawableUnits: String!
+  ledgerUnits: String!
+  pendingUnits: String!
+  status: String!
+}
+
+type StarknetAccountView {
+  accountClass: String!
+  businessId: String
+  canReceive: Boolean!
+  createdAt: String!
+  depositSetupPending: Boolean!
+  frozen: Boolean!
+  gatewayAdmitted: Boolean!
+  id: ID!
+  lastSyncedBlock: Int!
+  publicBalanceUnits: String!
+  smartAccountAddress: String!
+  status: String!
+  tongoPubX: String
+  tongoPubY: String
+}
+
+type StarknetConfigView {
+  chainId: String
+  complianceRegistryContract: String
+  depositAddress: String
+  enabled: Boolean!
+  explorerTxBaseUrl: String!
+  gatewayContract: String
+  ledgerContract: String
+  network: String!
+  networkName: String!
+  rpcUrl: String
+  shieldedPoolContract: String
+  tongoRate: String!
+  usdcContract: String
+  usdcDecimals: Int!
+  vaultContract: String
+}
+
+type StarknetDepositResult {
+  acceptedAt: String
+  amountUnits: String!
+  balanceSyncedAt: String
+  completedAt: String
+  depositId: ID!
+  detectedAt: String!
+  executionStatus: String
+  failureCode: String
+  finalityStatus: String
+  inserted: Boolean!
+  processingAt: String
+  shieldingMode: String!
+  status: String!
+  submittedAt: String
+  txHash: String!
+  verifiedEventIndices: [Int!]
+}
+
+type StarknetOperationView {
+  accountId: ID!
+  blockNumber: Int
+  createdAt: String!
+  destinationAddress: String
+  id: ID!
+  operationType: String!
+  publicAmountUnits: String
+  status: String!
+  txHash: String
+}
+
+type StarknetSavingsChallengeView {
+  digest: String!
+  expires: Int!
+  nonce: String!
+}
+
+input StarknetSavingsProofInput {
+  accountId: ID!
+  proof: [String!]!
+}
+
+type StarknetSavingsSetupView {
+  accountAddress: String!
+  chainId: String!
+  credentialId: String!
+  gatewayAddress: String!
+  keyNonce: String!
+  prfSalt: String!
+  wrapIv: String
+  wrappedKey: String
 }
 
 input StartDepositInput {
@@ -2032,6 +2403,139 @@ input StartInvoicePaymentInput {
   invoiceId: String!
   origin: String!
   refundAddress: String!
+}
+
+type StellarDeposit {
+  asset: String!
+  autoRoute: Boolean!
+  closedAt: Int!
+  id: String!
+  kind: String!
+  routeDepositId: String
+  routeState: String
+  routeTx: String
+  sender: String!
+  shieldTx: String
+  state: String!
+  txHash: String!
+  units: String!
+}
+
+type StellarShieldDraft {
+  args: [String!]!
+  auth: String!
+  contract: String!
+  id: String!
+  latestLedger: Int!
+  units: String!
+}
+
+type StellarTrustlineDraft {
+  envelope: String!
+  networkPassphrase: String!
+}
+
+type StellarWalletStatus {
+  address: String
+  assetCode: String!
+  assetIssuer: String!
+  failure: String
+  needsSignature: Boolean!
+  state: String!
+}
+
+input Strk20ApprovalInput {
+  digest: String!
+  signature: [String!]!
+}
+
+type Strk20ApprovalView {
+  account: String!
+  amountUnits: String!
+  asset: String!
+  digest: String!
+  direction: String!
+  maxGasFee: String!
+  maxPoolFee: String
+  operationId: ID!
+  recipient: String
+  requestId: String!
+  stage: String!
+  transaction: Strk20TransactionView!
+}
+
+input Strk20AutoShieldInput {
+  accountId: ID!
+  enabled: Boolean!
+  maxGasFee: String!
+  maxPoolFee: String!
+  maxUnits: String!
+  minUnits: String!
+}
+
+type Strk20AutoShieldView {
+  autoShield: Boolean!
+  maxUnits: String!
+  minUnits: String!
+  pendingCount: Int!
+}
+
+type Strk20CustodyView {
+  compatible: Boolean
+  viewingKeyPublic: String!
+}
+
+input Strk20OperationInput {
+  accountId: ID!
+  amountUnits: String!
+  direction: String!
+  maxGasFee: String!
+  maxPoolFee: String!
+  recipientAccountId: ID
+  requestKey: String!
+}
+
+type Strk20OperationView {
+  expiresAt: String!
+  noteCount: Int!
+  operationId: ID!
+}
+
+type Strk20ResourceBoundView {
+  maxAmount: String!
+  maxPricePerUnit: String!
+  name: String!
+}
+
+type Strk20SavingsActivityView {
+  amountUnits: String!
+  direction: String!
+  id: ID!
+  status: String!
+  txHash: String
+  updatedAt: String!
+}
+
+type Strk20SavingsStateView {
+  activity: [Strk20SavingsActivityView!]!
+  availableUnits: String
+  pendingUnits: String
+  verifiedAt: String
+}
+
+type Strk20TransactionView {
+  bounds: [Strk20ResourceBoundView!]!
+  calldata: [String!]!
+  nonce: String!
+  proofFacts: [String!]!
+  senderAddress: String!
+}
+
+input Strk20ViewingKeyInput {
+  accountId: ID!
+  ct: String!
+  epk: String!
+  iv: String!
 }
 
 type SubmitResult {
@@ -2102,6 +2606,33 @@ type TransactionView {
   type: String!
 }
 
+type TreasuryTransfer {
+  asset: String!
+  clientId: String!
+  completedAt: Float
+  createdAt: Float!
+  createdBy: ID!
+  decidedAt: Float
+  decidedBy: ID
+  destinationLabel: String!
+  direction: String!
+  failureReason: String
+  id: ID!
+  instructionHash: String!
+  kind: String!
+  note: String
+  recipientHandle: String
+  recipientName: String
+  sourceLabel: String!
+  state: String!
+  units: String!
+}
+
+enum TreasuryTransferKind {
+  BUSINESS_TO_PERSONAL
+  BUSINESS_TO_RECIPIENT
+}
+
 type UnsignedDelegateView {
   accountId: String!
   delegateBase64: String!
@@ -2119,6 +2650,11 @@ type UpcomingPayroll {
   prepareOn: String!
   runId: ID
   runState: String
+}
+
+input UpdateCountryInput {
+  countryCode: String!
+  phone: String
 }
 
 enum WithdrawReason {
@@ -2157,105 +2693,4 @@ type WithdrawalView {
   status: String!
   timeEstimateSeconds: Int
   withdrawalId: ID!
-}
-
-enum TreasuryTransferKind {
-  BUSINESS_TO_PERSONAL
-  BUSINESS_TO_RECIPIENT
-}
-
-type TreasuryTransfer {
-  asset: String!
-  clientId: String!
-  completedAt: Float
-  createdAt: Float!
-  createdBy: ID!
-  decidedAt: Float
-  decidedBy: ID
-  destinationLabel: String!
-  direction: String!
-  failureReason: String
-  id: ID!
-  instructionHash: String!
-  kind: String!
-  note: String
-  recipientHandle: String
-  recipientName: String
-  sourceLabel: String!
-  state: String!
-  units: String!
-}
-
-type BusinessTreasury {
-  asset: String!
-  availableUnits: String!
-  canApprove: Boolean!
-  canFund: Boolean!
-  canTransfer: Boolean!
-  decimals: Int!
-  maxTransferUnits: String!
-  pendingCount: Int!
-  requiresApproval: Boolean!
-  reservedUnits: String!
-  transfers: [TreasuryTransfer!]!
-}
-
-input PersonalContactInput {
-  asset: String
-  id: ID
-  kind: String!
-  name: String!
-  network: String
-  note: String
-  tag: String
-  wallet: String
-}
-
-type PersonalContact {
-  asset: String
-  createdAt: Float!
-  handle: String
-  id: ID!
-  kind: String!
-  name: String!
-  network: String
-  note: String
-  payoutReady: Boolean!
-  updatedAt: Float!
-  wallet: String
-}
-
-input BusinessContactInput {
-  asset: String
-  category: String
-  department: String
-  email: String
-  id: ID
-  kind: String!
-  name: String!
-  network: String
-  note: String
-  payrollId: String
-  tag: String
-  wallet: String
-}
-
-type BusinessContact {
-  asset: String
-  category: String!
-  createdAt: Float!
-  department: String
-  email: String
-  handle: String
-  id: ID!
-  inPayroll: Boolean!
-  kind: String!
-  name: String!
-  network: String
-  note: String
-  payoutReady: Boolean!
-  payrollId: String
-  sourcePersonalContactId: ID
-  updatedAt: Float!
-  wallet: String
 }

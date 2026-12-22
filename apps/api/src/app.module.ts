@@ -63,6 +63,7 @@ import { BusinessPrivacyService } from './modules/business-privacy.service';
 import { StarknetBackendService } from './modules/starknet.service';
 import { StarknetResolver } from './modules/starknet.resolver';
 import { NetworkDrawsResolver } from './modules/network-draws.resolver';
+import { SavingsProviders, SavingsResolver } from './modules/savings.resolver';
 import { OffRampSimulationResolver } from './modules/offramp-simulation.resolver';
 
 export interface AppOptions {
@@ -160,6 +161,8 @@ export class AppModule {
       StarknetBackendService,
       StarknetResolver,
       NetworkDrawsResolver,
+      SavingsProviders,
+      SavingsResolver,
     ];
     return {
       module: AppModule,

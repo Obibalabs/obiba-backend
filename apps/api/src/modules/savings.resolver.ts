@@ -1,0 +1,384 @@
+import { Inject, Injectable } from '@nestjs/common';
+import { Args, Context, Field, ID, InputType, Int, Mutation, ObjectType, Query, Resolver } from '@nestjs/graphql';
+import type { Pool } from 'pg';
+import {
+  ConfidentialSavingsRegistry,
+  SavingsError,
+  type SavingsAccountDescriptor,
+  type SavingsContext,
+  type SavingsVerb,
+} from '@obiba/intents';
+import { APP_CONFIG, type AppConfig } from '../config';
+import { appError } from '../errors';
+import { AuditService } from '../infra/audit';
+import { PG_POOL, PRIVATE_BALANCES } from '../infra/tokens';
+import { RateLimit } from '../security/decorators';
+import { identityOf, type ObibaRequest } from '../security/request';
+import type { PrivateBalances } from './private-balance.resolver';
+import { StellarSavingsProvider } from './savings/stellar.provider';
+import { Strk20SavingsProvider } from './savings/strk20.provider';
+import { StarknetBackendService } from './starknet.service';
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const UNITS = /^\d{1,38}$/;
+
+@Injectable()
+export class SavingsProviders {
+  readonly registry: ConfidentialSavingsRegistry;
+
+  constructor(
+    @Inject(PRIVATE_BALANCES) balances: PrivateBalances,
+    starknet: StarknetBackendService,
+    @Inject(PG_POOL) pool: Pool,
+    @Inject(APP_CONFIG) config: AppConfig,
+  ) {
+    this.registry = new ConfidentialSavingsRegistry([
+      new StellarSavingsProvider(balances, config),
+      new Strk20SavingsProvider(starknet, pool, config),
+    ]);
+  }
+}
+
+@ObjectType()
+export class SavingsProviderView {
+  @Field() providerId!: string;
+  @Field(() => ID, { nullable: true }) accountRef!: string | null;
+  @Field(() => String, { nullable: true }) accountAddress!: string | null;
+  @Field() status!: string;
+  @Field() deviceFlow!: string;
+  @Field(() => String, { nullable: true }) addableUnits!: string | null;
+  @Field() balanceSource!: string;
+  @Field() custody!: string;
+  @Field() maturity!: string;
+  @Field(() => Int) decimals!: number;
+  @Field(() => [String]) supportedVerbs!: string[];
+  @Field(() => String, { nullable: true }) unavailableReason!: string | null;
+}
+
+@ObjectType()
+export class SavingsAccountView {
+  @Field() ready!: boolean;
+  @Field(() => Int) decimals!: number;
+  @Field(() => [SavingsProviderView]) providers!: SavingsProviderView[];
+}
+
+@ObjectType()
+export class SavingsBalanceSourceView {
+  @Field() providerId!: string;
+  @Field(() => Int) decimals!: number;
+  @Field(() => String, { nullable: true }) availableUnits!: string | null;
+  @Field(() => String, { nullable: true }) pendingUnits!: string | null;
+  @Field(() => String, { nullable: true }) confirmedUnits!: string | null;
+  @Field() source!: string;
+  @Field(() => String, { nullable: true }) verifiedAt!: string | null;
+  @Field() counted!: boolean;
+  @Field(() => String, { nullable: true }) unavailableReason!: string | null;
+}
+
+@ObjectType()
+export class SavingsBalanceView {
+  @Field(() => Int) decimals!: number;
+  @Field() availableUnits!: string;
+  @Field() pendingUnits!: string;
+  @Field(() => String, { nullable: true }) confirmedUnits!: string | null;
+  @Field() totalUnits!: string;
+  @Field() complete!: boolean;
+  @Field(() => [SavingsBalanceSourceView]) sources!: SavingsBalanceSourceView[];
+}
+
+@ObjectType()
+export class SavingsActivityView {
+  @Field(() => ID) id!: string;
+  @Field() providerId!: string;
+  @Field() verb!: string;
+  @Field() amountUnits!: string;
+  @Field(() => Int) decimals!: number;
+  @Field() state!: string;
+  @Field(() => String, { nullable: true }) txRef!: string | null;
+  @Field(() => String, { nullable: true }) explorerUrl!: string | null;
+  @Field() occurredAt!: string;
+}
+
+@ObjectType()
+export class SavingsRouteView {
+  @Field() providerId!: string;
+  @Field(() => ID, { nullable: true }) accountRef!: string | null;
+  @Field() ready!: boolean;
+}
+
+@ObjectType()
+export class SavingsRoutesView {
+  @Field(() => String, { nullable: true }) handle!: string | null;
+  @Field(() => String, { nullable: true }) displayName!: string | null;
+  @Field() ready!: boolean;
+  @Field(() => [SavingsRouteView]) routes!: SavingsRouteView[];
+}
+
+@ObjectType()
+export class SavingsCustodyView {
+  @Field() providerId!: string;
+  @Field(() => String, { nullable: true }) custodianPublicKey!: string | null;
+  @Field() compatible!: boolean;
+  @Field(() => String, { nullable: true }) unavailableReason!: string | null;
+}
+
+@ObjectType()
+export class SavingsOperationView {
+  @Field() providerId!: string;
+  @Field(() => ID) operationId!: string;
+  @Field() state!: string;
+  @Field() verb!: string;
+  @Field() amountUnits!: string;
+  @Field(() => Int) decimals!: number;
+  @Field() requiresDeviceAuthorization!: boolean;
+  @Field() deviceFlow!: string;
+}
+
+@InputType()
+export class SavingsOperationInput {
+  @Field() verb!: string;
+  @Field() amountUnits!: string;
+  @Field() requestKey!: string;
+  @Field(() => ID, { nullable: true }) recipientAccountRef!: string | null;
+  @Field(() => String, { nullable: true }) providerId!: string | null;
+}
+
+@InputType()
+export class SavingsViewingKeyInput {
+  @Field() providerId!: string;
+  @Field(() => ID) accountRef!: string;
+  @Field() epk!: string;
+  @Field() iv!: string;
+  @Field() ct!: string;
+}
+
+@Resolver()
+export class SavingsResolver {
+  constructor(
+    private readonly providers: SavingsProviders,
+    private readonly audit: AuditService,
+  ) {}
+
+  private context(req: ObibaRequest): SavingsContext {
+    const identity = identityOf(req);
+    return {
+      uid: identity.uid,
+      scope: 'PERSONAL',
+      businessId: null,
+      email: identity.email,
+      emailVerified: identity.emailVerified,
+      authTime: identity.authTime,
+    };
+  }
+
+  private providerView(account: SavingsAccountDescriptor): SavingsProviderView {
+    return {
+      providerId: account.providerId,
+      accountRef: account.accountRef,
+      accountAddress: account.accountAddress,
+      status: account.status,
+      deviceFlow: account.deviceFlow,
+      addableUnits: account.addableUnits,
+      balanceSource: account.balanceSource,
+      custody: account.custody,
+      maturity: account.maturity,
+      decimals: account.asset.decimals,
+      supportedVerbs: [...account.supportedVerbs],
+      unavailableReason: account.unavailableReason,
+    };
+  }
+
+  @Query(() => SavingsAccountView)
+  async savingsAccount(@Context('req') req: ObibaRequest): Promise<SavingsAccountView> {
+    const ctx = this.context(req);
+    const { accounts, ready } = await this.providers.registry.describeAccounts(ctx);
+    return {
+      ready,
+      decimals: accounts.reduce((max, a) => Math.max(max, a.asset.decimals), 0) || 6,
+      providers: accounts.map((a) => this.providerView(a)),
+    };
+  }
+
+  @Query(() => SavingsBalanceView)
+  @RateLimit('money')
+  async savingsBalance(@Context('req') req: ObibaRequest): Promise<SavingsBalanceView> {
+    const ctx = this.context(req);
+    const { balance } = await this.providers.registry.aggregate(ctx);
+    return {
+      decimals: balance.decimals,
+      availableUnits: balance.availableUnits,
+      pendingUnits: balance.pendingUnits,
+      confirmedUnits: balance.confirmedUnits,
+      totalUnits: balance.totalUnits,
+      complete: balance.complete,
+      sources: balance.sources.map((s) => ({
+        providerId: s.providerId,
+        decimals: s.decimals,
+        availableUnits: s.availableUnits,
+        pendingUnits: s.pendingUnits,
+        confirmedUnits: s.confirmedUnits,
+        source: s.source,
+        verifiedAt: s.verifiedAt,
+        counted: s.counted,
+        unavailableReason: s.unavailableReason,
+      })),
+    };
+  }
+
+  @Query(() => [SavingsActivityView])
+  async savingsHistory(
+    @Context('req') req: ObibaRequest,
+    @Args('limit', { type: () => Int, defaultValue: 25 }) limit: number,
+  ): Promise<SavingsActivityView[]> {
+    const ctx = this.context(req);
+    const capped = Math.max(1, Math.min(limit, 50));
+    const entries = await this.providers.registry.readHistory(ctx, capped);
+    return entries.map((e) => ({
+      id: e.id,
+      providerId: e.providerId,
+      verb: e.verb,
+      amountUnits: e.amountUnits,
+      decimals: e.decimals,
+      state: e.state,
+      txRef: e.txRef,
+      explorerUrl: e.explorerUrl,
+      occurredAt: e.occurredAt,
+    }));
+  }
+
+  @Query(() => SavingsRoutesView)
+  @RateLimit('lookup')
+  async savingsRecipientRoutes(
+    @Context('req') req: ObibaRequest,
+    @Args('query') query: string,
+  ): Promise<SavingsRoutesView> {
+    const ctx = this.context(req);
+    const resolutions = await this.providers.registry.resolveRecipient(ctx, query);
+    const first = resolutions.find((r) => r.ready) ?? resolutions.find((r) => r.handle !== null) ?? null;
+    return {
+      handle: first?.handle ?? null,
+      displayName: first?.displayName ?? null,
+      ready: resolutions.some((r) => r.ready),
+      routes: resolutions.map((r) => ({ providerId: r.providerId, accountRef: r.accountRef, ready: r.ready })),
+    };
+  }
+
+  @Query(() => [SavingsCustodyView])
+  async savingsViewingKeyCustody(@Context('req') req: ObibaRequest): Promise<SavingsCustodyView[]> {
+    const ctx = this.context(req);
+    const providers = this.providers.registry.list().filter((p) => typeof p.describeViewingKeyCustody === 'function');
+    return Promise.all(
+      providers.map(async (provider) => {
+        const custody = await provider
+          .describeViewingKeyCustody!(ctx)
+          .catch(() => ({ providerId: provider.id, custodianPublicKey: null, compatible: false, unavailableReason: 'unreachable' }));
+        return {
+          providerId: custody.providerId,
+          custodianPublicKey: custody.custodianPublicKey,
+          compatible: custody.compatible,
+          unavailableReason: custody.unavailableReason,
+        };
+      }),
+    );
+  }
+
+  @Mutation(() => Boolean)
+  @RateLimit('money')
+  async submitSavingsViewingKey(
+    @Context('req') req: ObibaRequest,
+    @Args('input') input: SavingsViewingKeyInput,
+  ): Promise<boolean> {
+    const ctx = this.context(req);
+    if (!UUID.test(input.accountRef)) throw appError('BAD_INPUT', 'accountRef');
+    const provider = this.provider(input.providerId);
+    if (!provider.submitViewingKey) throw appError('BAD_INPUT', 'providerId');
+    return provider.submitViewingKey(ctx, {
+      accountRef: input.accountRef,
+      payload: { epk: input.epk, iv: input.iv, ct: input.ct },
+    });
+  }
+
+  @Mutation(() => SavingsOperationView)
+  @RateLimit('money')
+  async prepareSavingsOperation(
+    @Context('req') req: ObibaRequest,
+    @Args('input') input: SavingsOperationInput,
+  ): Promise<SavingsOperationView> {
+    const ctx = this.context(req);
+    const verb = this.verb(input.verb);
+    if (!UNITS.test(input.amountUnits) || BigInt(input.amountUnits) <= 0n) throw appError('BAD_INPUT', 'amountUnits');
+    if (!UUID.test(input.requestKey)) throw appError('BAD_INPUT', 'requestKey');
+    if ((verb === 'SEND') !== Boolean(input.recipientAccountRef)) throw appError('BAD_INPUT', 'recipientAccountRef');
+    if (input.recipientAccountRef && !UUID.test(input.recipientAccountRef)) throw appError('BAD_INPUT', 'recipientAccountRef');
+    const handle = await this.guard(() =>
+      this.providers.registry.prepareOperation(
+        ctx,
+        {
+          verb,
+          amountUnits: input.amountUnits,
+          decimals: 0,
+          requestKey: input.requestKey,
+          recipientAccountRef: input.recipientAccountRef,
+          destinationAddress: null,
+        },
+        input.providerId,
+      ),
+    );
+    await this.audit.record({
+      actor: ctx.uid,
+      action: 'savings.prepare',
+      target: handle.operationId,
+      outcome: 'ALLOWED',
+      details: { providerId: handle.providerId, verb },
+    });
+    return {
+      providerId: handle.providerId,
+      operationId: handle.operationId,
+      state: handle.state,
+      verb: handle.verb,
+      amountUnits: handle.amountUnits,
+      decimals: handle.decimals,
+      requiresDeviceAuthorization: handle.requiresDeviceAuthorization,
+      deviceFlow: handle.deviceFlow,
+    };
+  }
+
+  @Mutation(() => Boolean)
+  @RateLimit('money')
+  async executeSavingsOperation(
+    @Context('req') req: ObibaRequest,
+    @Args('providerId') providerId: string,
+    @Args('operationId', { type: () => ID }) operationId: string,
+  ): Promise<boolean> {
+    const ctx = this.context(req);
+    if (!UUID.test(operationId)) throw appError('BAD_INPUT', 'operationId');
+    const provider = this.provider(providerId);
+    if (!provider.executeOperation) throw appError('BAD_INPUT', 'providerId');
+    return this.guard(() => provider.executeOperation!(ctx, operationId));
+  }
+
+  private verb(raw: string): SavingsVerb {
+    if (raw !== 'ADD' && raw !== 'SEND' && raw !== 'WITHDRAW') throw appError('BAD_INPUT', 'verb');
+    return raw;
+  }
+
+  private provider(providerId: string) {
+    try {
+      return this.providers.registry.get(providerId);
+    } catch {
+      throw appError('BAD_INPUT', 'providerId');
+    }
+  }
+
+  private async guard<T>(run: () => Promise<T>): Promise<T> {
+    try {
+      return await run();
+    } catch (error) {
+      if (error instanceof SavingsError) {
+        if (error.code === 'NO_PROVIDER_FOR_VERB' || error.code === 'ACCOUNT_NOT_READY') throw appError('SERVICE_PAUSED', 'savings');
+        throw appError('BAD_INPUT', 'providerId');
+      }
+      throw error;
+    }
+  }
+}

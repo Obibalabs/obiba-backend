@@ -1,0 +1,221 @@
+import type { AdapterMaturity, PrivacyKind } from '../settlement/types';
+
+export type SavingsVerb = 'ADD' | 'SEND' | 'WITHDRAW';
+
+export type SavingsAccountStatus =
+  | 'ABSENT'
+  | 'PROVISIONING'
+  | 'NEEDS_DEVICE_SETUP'
+  | 'ACTIVE'
+  | 'SUSPENDED'
+  | 'FAILED';
+
+export type SavingsBalanceSource = 'LEDGER' | 'DEVICE';
+
+export type SavingsCustodyModel = 'DEVICE_KEYS' | 'DEVICE_KEYS_SERVER_RELAY';
+
+export type SavingsAccountScope = 'PERSONAL' | 'BUSINESS';
+
+export type SavingsOperationState =
+  | 'PREPARED'
+  | 'AWAITING_AUTHORIZATION'
+  | 'AUTHORIZED'
+  | 'SUBMITTED'
+  | 'SUBMISSION_UNKNOWN'
+  | 'CONFIRMED'
+  | 'FAILED'
+  | 'EXPIRED'
+  | 'SUPERSEDED';
+
+export const SAVINGS_OPERATION_EDGES: Record<SavingsOperationState, readonly SavingsOperationState[]> = {
+  PREPARED: ['AWAITING_AUTHORIZATION', 'AUTHORIZED', 'SUBMITTED', 'FAILED', 'EXPIRED', 'SUPERSEDED'],
+  AWAITING_AUTHORIZATION: ['AUTHORIZED', 'FAILED', 'EXPIRED', 'SUPERSEDED'],
+  AUTHORIZED: ['SUBMITTED', 'SUBMISSION_UNKNOWN', 'FAILED', 'EXPIRED', 'SUPERSEDED'],
+  SUBMITTED: ['CONFIRMED', 'SUBMISSION_UNKNOWN', 'FAILED'],
+  SUBMISSION_UNKNOWN: ['CONFIRMED', 'SUBMITTED', 'FAILED', 'SUPERSEDED'],
+  CONFIRMED: [],
+  FAILED: [],
+  EXPIRED: [],
+  SUPERSEDED: [],
+};
+
+export function canTransitionSavingsOperation(from: SavingsOperationState, to: SavingsOperationState): boolean {
+  return SAVINGS_OPERATION_EDGES[from]?.includes(to) ?? false;
+}
+
+export interface SavingsProviderCapabilities {
+  supportsDeposits: boolean;
+  supportsPrivateTransfers: boolean;
+  supportsWithdrawals: boolean;
+  supportsViewingKeyCustody: boolean;
+  supportsViewingKeyRecovery: boolean;
+  requiresDeviceAuthorization: boolean;
+  serverObservableBalance: boolean;
+  serverObservableHistory: boolean;
+  supportsReconciliation: boolean;
+}
+
+export interface SavingsAssetDescriptor {
+  symbol: string;
+  decimals: number;
+  contract: string | null;
+  issuer: string | null;
+}
+
+export interface SavingsAccountDescriptor {
+  providerId: string;
+  accountRef: string | null;
+  accountAddress: string | null;
+  status: SavingsAccountStatus;
+  scope: SavingsAccountScope;
+  chain: string;
+  network: string;
+  privacyMode: PrivacyKind;
+  asset: SavingsAssetDescriptor;
+  balanceSource: SavingsBalanceSource;
+  custody: SavingsCustodyModel;
+  maturity: AdapterMaturity;
+  deviceFlow: string;
+  addableUnits: string | null;
+  supportedVerbs: readonly SavingsVerb[];
+  unavailableReason: string | null;
+}
+
+export interface SavingsBalance {
+  providerId: string;
+  accountRef: string | null;
+  decimals: number;
+  availableUnits: string | null;
+  pendingUnits: string | null;
+  confirmedUnits: string | null;
+  source: SavingsBalanceSource;
+  verifiedAt: string | null;
+  stale: boolean;
+  unavailableReason: string | null;
+}
+
+export interface SavingsHistoryEntry {
+  id: string;
+  providerId: string;
+  verb: SavingsVerb | 'RECEIVE';
+  amountUnits: string;
+  decimals: number;
+  state: SavingsOperationState;
+  txRef: string | null;
+  explorerUrl: string | null;
+  occurredAt: string;
+}
+
+export interface SavingsRecipientResolution {
+  providerId: string;
+  accountRef: string | null;
+  handle: string | null;
+  displayName: string | null;
+  ready: boolean;
+  unavailableReason: string | null;
+}
+
+export interface SavingsContext {
+  uid: string;
+  scope: SavingsAccountScope;
+  businessId: string | null;
+  email: string | null;
+  emailVerified: boolean;
+  authTime: number;
+}
+
+export interface SavingsOperationRequest {
+  verb: SavingsVerb;
+  amountUnits: string;
+  decimals: number;
+  requestKey: string;
+  recipientAccountRef: string | null;
+  destinationAddress: string | null;
+}
+
+export interface SavingsOperationHandle {
+  providerId: string;
+  operationId: string;
+  state: SavingsOperationState;
+  verb: SavingsVerb;
+  amountUnits: string;
+  decimals: number;
+  requiresDeviceAuthorization: boolean;
+  deviceFlow: string;
+  txRef: string | null;
+  explorerUrl: string | null;
+}
+
+export interface SavingsViewingKeyCustody {
+  providerId: string;
+  custodianPublicKey: string | null;
+  compatible: boolean;
+  unavailableReason: string | null;
+}
+
+export interface SavingsViewingKeyEnvelope {
+  accountRef: string;
+  payload: Record<string, string>;
+}
+
+export interface SavingsAuthorizationChallenge {
+  providerId: string;
+  requestId: string;
+  digest: string;
+  stage: string;
+  expiresAt: string;
+  payload: Record<string, unknown>;
+}
+
+export interface SavingsAuthorizationInput {
+  digest: string;
+  signature: readonly string[];
+}
+
+export type SavingsReconciliation =
+  | { reconciled: true; operationId: string; state: SavingsOperationState; txRef: string | null }
+  | { reconciled: false; operationId: string; retryable: boolean; reason: string };
+
+export interface ConfidentialSavingsProvider {
+  readonly id: string;
+  readonly chain: string;
+  readonly maturity: AdapterMaturity;
+  readonly capabilities: SavingsProviderCapabilities;
+  describeAccount(ctx: SavingsContext): Promise<SavingsAccountDescriptor>;
+  provisionAccount?(ctx: SavingsContext): Promise<SavingsAccountDescriptor>;
+  readBalance(ctx: SavingsContext, account: SavingsAccountDescriptor): Promise<SavingsBalance>;
+  readHistory(ctx: SavingsContext, account: SavingsAccountDescriptor, limit: number): Promise<SavingsHistoryEntry[]>;
+  resolveRecipient?(ctx: SavingsContext, query: string): Promise<SavingsRecipientResolution>;
+  prepareOperation(
+    ctx: SavingsContext,
+    account: SavingsAccountDescriptor,
+    request: SavingsOperationRequest,
+  ): Promise<SavingsOperationHandle>;
+  pendingAuthorization?(ctx: SavingsContext): Promise<SavingsAuthorizationChallenge | null>;
+  authorizeOperation?(ctx: SavingsContext, input: SavingsAuthorizationInput): Promise<boolean>;
+  declineAuthorization?(ctx: SavingsContext): Promise<boolean>;
+  executeOperation?(ctx: SavingsContext, operationId: string): Promise<boolean>;
+  describeViewingKeyCustody?(ctx: SavingsContext): Promise<SavingsViewingKeyCustody>;
+  submitViewingKey?(ctx: SavingsContext, envelope: SavingsViewingKeyEnvelope): Promise<boolean>;
+  reconcile?(ctx: SavingsContext, operationId: string): Promise<SavingsReconciliation>;
+}
+
+export class SavingsError extends Error {
+  constructor(
+    readonly code:
+      | 'PROVIDER_NOT_REGISTERED'
+      | 'PROVIDER_NOT_CONFIGURED'
+      | 'NO_PROVIDER_FOR_VERB'
+      | 'AMBIGUOUS_PROVIDER'
+      | 'ACCOUNT_NOT_READY'
+      | 'UNSUPPORTED_VERB'
+      | 'SCOPE_MISMATCH'
+      | 'DUPLICATE_PROVIDER'
+      | 'ILLEGAL_TRANSITION'
+      | 'BALANCE_UNAVAILABLE',
+    message: string,
+  ) {
+    super(message);
+    this.name = 'SavingsError';
+  }
+}
