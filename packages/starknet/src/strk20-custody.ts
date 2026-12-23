@@ -169,8 +169,11 @@ export function createStrk20Approvals(
     },
     async approve(userId: string, digest: string, signature: string[]) {
       const entry = pending.get(userId);
-      const recorded = store ? await store.approve(userId, digest, signature) : false;
-      if (entry && entry.challenge.digest === digest) {
+      const held = entry && entry.challenge.digest === digest;
+      const recorded = store
+        ? await store.approve(userId, digest, signature).catch((error: unknown) => { if (!held) throw error; return false; })
+        : false;
+      if (held) {
         entry.resolve(signature);
         return;
       }

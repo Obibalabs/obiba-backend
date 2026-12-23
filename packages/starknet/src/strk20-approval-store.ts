@@ -22,6 +22,7 @@ export interface Strk20ApprovalStore {
 }
 
 const SIGNATURE_WORD = /^0x[0-9a-f]{1,64}$/;
+const SIGNATURE_WORDS = 1024;
 
 export function createStrk20ApprovalStore(db: Pool): Strk20ApprovalStore {
   const digestOf = (value: string) => {
@@ -83,7 +84,7 @@ export function createStrk20ApprovalStore(db: Pool): Strk20ApprovalStore {
       return { state: row.state as 'DENIED' | 'SUPERSEDED' | 'EXPIRED' };
     },
     async approve(userId, digest, signature) {
-      if (signature.length === 0 || signature.length > 8 || !signature.every((word) => SIGNATURE_WORD.test(word))) {
+      if (signature.length === 0 || signature.length > SIGNATURE_WORDS || !signature.every((word) => SIGNATURE_WORD.test(word))) {
         throw new Error('STRK20 approval unavailable');
       }
       const { rowCount } = await db.query(
