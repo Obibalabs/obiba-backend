@@ -5,7 +5,7 @@ import { StarknetReconciler } from '../src/reconciler';
 import { verifyReceiptConfirmed } from '../src/rpc';
 import type { StarknetStore } from '../src/store';
 import { strk20Pool } from '../src/strk20-pool';
-import { Strk20SepoliaPool } from '../src/strk20-sepolia';
+import { Strk20SepoliaPool, strk20NoteReceiptAccepted } from '../src/strk20-sepolia';
 import { EVENT_KEYS } from '../src/selectors';
 import type { StarknetChainClient, StarknetDeploymentConfig, StarknetTxReceipt } from '../src/types';
 
@@ -176,4 +176,58 @@ test('reconciles exact nullifiers and encrypted outputs only after L1 and checks
   await expect(service.verifySettlement({ ...expectation, consumedNullifiers: ['0x72'] })).resolves.toBeNull();
   const l2 = provider({ ...receipt, finalityStatus: 'ACCEPTED_ON_L2' });
   await expect(new Strk20SepoliaPool(one, l2, configured).verifySettlement(expectation)).resolves.toBeNull();
+});
+
+function funding(allowances: string[][]) {
+  const balance = ['0xffffffffffffffff', '0x0'];
+  const reads = { blocks: [] as string[] };
+  const answer = (contract: string, selector: string, _calldata: string[], block: { block_hash: string }) => {
+    reads.blocks.push(block.block_hash);
+    if (selector === hash.getSelectorFromName('balanceOf')) return balance;
+    return allowances.shift() ?? ['0x0', '0x0'];
+  };
+  const chain = { ...provider({}), callContractAt: jest.fn(async (...args: Parameters<typeof answer>) => answer(...args)) };
+  const independent = { ...provider({}), callContractAt: jest.fn(async (...args: Parameters<typeof answer>) => answer(...args)) };
+  const waits: number[] = [];
+  const pool = new Strk20SepoliaPool(chain, independent, configured, async (ms) => { waits.push(ms); });
+  return { chain, independent, pool, waits, reads };
+}
+
+test('checks shield funding against the current head, not the older proof block', async () => {
+  const { chain, pool, reads } = funding([['0x1e8480', '0x0'], ['0x1e8480', '0x0']]);
+  await expect(pool.requireFunding(source, 2_000_000n, 0n, 12_000_000_000_000_000_000n)).resolves.toBeUndefined();
+  expect(chain.getBlockNumber).toHaveBeenCalled();
+  expect(new Set(reads.blocks)).toEqual(new Set([blockHash]));
+  expect(chain.callContractAt).toHaveBeenCalledWith(usdc, hash.getSelectorFromName('allowance'), [source, configured.address], { block_hash: blockHash });
+});
+
+test('waits for a freshly approved allowance to appear before refusing a shield', async () => {
+  const stale = ['0xf4240', '0x0'];
+  const exact = ['0x1e8480', '0x0'];
+  const { pool, waits } = funding([stale, stale, exact, exact]);
+  await expect(pool.requireFunding(source, 2_000_000n, 0n, 0n)).resolves.toBeUndefined();
+  expect(waits).toEqual([2_000]);
+});
+
+test('refuses a shield when the allowance never matches the amount', async () => {
+  const { pool, waits } = funding([]);
+  await expect(pool.requireFunding(source, 2_000_000n, 0n, 0n)).rejects.toThrow('STRK20 allowance requires exact approval');
+  expect(waits).toHaveLength(5);
+});
+
+const noteCandidate = { transactionHash: tx, blockNumber: 123 };
+const noteReceipt = (over: Partial<StarknetTxReceipt>): StarknetTxReceipt => ({
+  transactionHash: tx, blockNumber: 123, blockHash, finalityStatus: 'ACCEPTED_ON_L2',
+  executionStatus: 'SUCCEEDED', events: [], ...over,
+});
+
+test('counts a shielded note once Starknet accepts it, without waiting for L1 settlement', () => {
+  expect(strk20NoteReceiptAccepted(noteReceipt({}), noteCandidate)).toBe(true);
+  expect(strk20NoteReceiptAccepted(noteReceipt({ finalityStatus: 'ACCEPTED_ON_L1' }), noteCandidate)).toBe(true);
+  expect(strk20NoteReceiptAccepted(noteReceipt({ finalityStatus: 'RECEIVED' }), noteCandidate)).toBe(false);
+  expect(strk20NoteReceiptAccepted(noteReceipt({ finalityStatus: 'REJECTED' }), noteCandidate)).toBe(false);
+  expect(strk20NoteReceiptAccepted(noteReceipt({ executionStatus: 'REVERTED' }), noteCandidate)).toBe(false);
+  expect(strk20NoteReceiptAccepted(noteReceipt({ blockNumber: 124 }), noteCandidate)).toBe(false);
+  expect(strk20NoteReceiptAccepted(noteReceipt({ blockHash: null }), noteCandidate)).toBe(false);
+  expect(strk20NoteReceiptAccepted(null, noteCandidate)).toBe(false);
 });

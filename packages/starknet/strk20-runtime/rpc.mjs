@@ -1,6 +1,7 @@
 import service from '../dist/index.js';
 
-const { RpcStarknetClient, STRK20_SEPOLIA, STRK20_ENCRYPTED_NOTE_SELECTOR, STARKNET_SEPOLIA_CHAIN_ID, strk20Felt } = service;
+const { RpcStarknetClient, STRK20_SEPOLIA, STRK20_ENCRYPTED_NOTE_SELECTOR, STARKNET_SEPOLIA_CHAIN_ID, strk20Felt,
+  strk20NoteReceiptAccepted } = service;
 
 const loopback = new Set(['127.0.0.1', '[::1]', 'localhost']);
 const insecureLoopback = (url) => url.protocol === 'http:' && loopback.has(url.hostname);
@@ -24,10 +25,7 @@ export function makeStrk20DiscoveryRpc(rpcUrl, poolConfig = STRK20_SEPOLIA) {
       if (candidates.length !== 1 || !matching(candidates[0])) throw new Error('STRK20 note event unavailable');
       const candidate = candidates[0];
       const receipt = await client.getTransactionReceipt(candidate.transactionHash);
-      if (!receipt || receipt.executionStatus !== 'SUCCEEDED' || receipt.finalityStatus !== 'ACCEPTED_ON_L1' || !receipt.blockHash ||
-          receipt.blockNumber !== candidate.blockNumber || receipt.transactionHash !== candidate.transactionHash) {
-        throw new Error('STRK20 note receipt unavailable');
-      }
+      if (!strk20NoteReceiptAccepted(receipt, candidate)) throw new Error('STRK20 note receipt unavailable');
       const events = receipt.events.filter(matching);
       if (events.length !== 1 || events[0].data[0] !== candidate.data[0]) throw new Error('STRK20 note receipt unavailable');
       return { blockNumber: receipt.blockNumber, blockHash: receipt.blockHash,

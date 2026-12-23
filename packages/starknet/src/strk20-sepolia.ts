@@ -14,6 +14,8 @@ export const STRK20_ENCRYPTED_NOTE_SELECTOR = hash.getSelectorFromName('EncNoteC
 const NOTE_USED = hash.getSelectorFromName('NoteUsed');
 const FELT_LIMIT = (1n << 251n) + (17n << 192n) + 1n;
 const ADDRESS_LIMIT = (1n << 251n) - 256n;
+const FUNDING_ATTEMPTS = 6;
+const FUNDING_RETRY_MS = 2_000;
 
 type Strk20Chain = Pick<RpcStarknetClient, 'getChainId' | 'getBlockNumber' | 'getBlockHashAt' | 'getClassHashAt' | 'callContractAt' | 'getTransactionReceipt'>;
 
@@ -35,6 +37,16 @@ function accepted(receipt: StarknetTxReceipt | null, tx: string): receipt is Sta
       event.keys.every((felt) => validFelt(felt)) && event.data.every((felt) => validFelt(felt)));
 }
 
+export function strk20NoteReceiptAccepted(
+  receipt: StarknetTxReceipt | null,
+  candidate: { transactionHash: string; blockNumber: number },
+): receipt is StarknetTxReceipt & { blockHash: string; blockNumber: number } {
+  return receipt !== null && receipt.executionStatus === 'SUCCEEDED' &&
+    (receipt.finalityStatus === 'ACCEPTED_ON_L2' || receipt.finalityStatus === 'ACCEPTED_ON_L1') &&
+    !!receipt.blockHash && receipt.blockNumber === candidate.blockNumber &&
+    receipt.transactionHash === candidate.transactionHash;
+}
+
 function sameEvents(left: StarknetReceiptEvent[], right: StarknetReceiptEvent[]): boolean {
   return left.length === right.length && left.every((event, i) => {
     const other = right[i]!;
@@ -43,7 +55,12 @@ function sameEvents(left: StarknetReceiptEvent[], right: StarknetReceiptEvent[])
 }
 
 export class Strk20SepoliaPool {
-  constructor(private readonly chain: Strk20Chain, private readonly verifier: Strk20Chain, private readonly pool: Strk20Pool) {
+  constructor(
+    private readonly chain: Strk20Chain,
+    private readonly verifier: Strk20Chain,
+    private readonly pool: Strk20Pool,
+    private readonly wait: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  ) {
     if (chain === verifier) throw new Error('STRK20 requires independent RPC providers');
   }
 
@@ -91,8 +108,9 @@ export class Strk20SepoliaPool {
     };
   }
 
-  async verifyProofBlock(blockNumber: number, expectedHash: string, maxPoolFee: bigint) {
-    const current = await this.inspectDeployment();
+  async verifyProofBlock(blockNumber: number, expectedHash: string, maxPoolFee: bigint,
+    snapshot?: Awaited<ReturnType<Strk20SepoliaPool['inspectDeployment']>>) {
+    const current = snapshot ?? await this.inspectDeployment();
     const age = current.blockNumber - blockNumber;
     if (current.paused || !current.screeningKeyConfigured || !current.auditorKeyConfigured ||
         age < 10 || BigInt(age) >= BigInt(current.proofValidityBlocks) || BigInt(current.poolFeeFri) > maxPoolFee) {
@@ -101,14 +119,14 @@ export class Strk20SepoliaPool {
     return { number: blockNumber, hash: await this.requireCanonicalBlock(blockNumber, expectedHash) };
   }
 
-  async requireFunding(account: string, blockHash: string, usdc: bigint, fee: bigint, gas: bigint) {
+  async requireFunding(account: string, usdc: bigint, fee: bigint, gas: bigint) {
     const address = normalizeHex(account);
     if (address === '0x0' || !validFelt(address, ADDRESS_LIMIT) || usdc < 0n || fee < 0n || gas < 0n) {
       throw new Error('Invalid STRK20 funding');
     }
-    const block = { block_hash: normalizeHex(blockHash) };
-    const readU256 = async (token: string, entrypoint: string, calldata: string[]) => {
+    const readU256 = async (token: string, entrypoint: string, calldata: string[], blockHash: string) => {
       const selector = hash.getSelectorFromName(entrypoint);
+      const block = { block_hash: blockHash };
       const values = await Promise.all([this.chain, this.verifier].map((rpc) => rpc.callContractAt(token, selector, calldata, block)));
       const [primary, independent] = values;
       if (primary!.length !== 2 || !matchesFelts(primary!, independent!) || !primary!.every((value) => validFelt(value, 1n << 128n))) {
@@ -116,16 +134,22 @@ export class Strk20SepoliaPool {
       }
       return BigInt(primary![0]!) + (BigInt(primary![1]!) << 128n);
     };
-    const verify = async (token: string, allowance: bigint, balance: bigint) => {
+    const verify = async (token: string, allowance: bigint, balance: bigint, head: string) => {
       if (!balance) return;
-      const available = await readU256(token, 'balanceOf', [address]);
-      if (available < balance) throw new Error('Insufficient STRK20 funding');
-      if (!allowance) return;
-      const approved = await readU256(token, 'allowance', [address, this.pool.address]);
-      if (approved !== allowance) throw new Error('STRK20 allowance requires exact approval');
+      for (let attempt = 0; ; attempt++) {
+        const blockHash = attempt === 0 ? head : (await this.sharedHead()).blockHash;
+        const available = await readU256(token, 'balanceOf', [address], blockHash);
+        if (available < balance) throw new Error('Insufficient STRK20 funding');
+        if (!allowance) return;
+        const approved = await readU256(token, 'allowance', [address, this.pool.address], blockHash);
+        if (approved === allowance) return;
+        if (attempt >= FUNDING_ATTEMPTS - 1) throw new Error('STRK20 allowance requires exact approval');
+        await this.wait(FUNDING_RETRY_MS);
+      }
     };
-    await verify(USDC, usdc, usdc);
-    await verify(SEPOLIA_STRK.address, fee, fee + gas);
+    const { blockHash: head } = await this.sharedHead();
+    await verify(USDC, usdc, usdc, head);
+    await verify(SEPOLIA_STRK.address, fee, fee + gas, head);
   }
 
   async verifyPasskey(account: string, accountClassHash: string, blockHash: string, digest: string, signature: string[]) {

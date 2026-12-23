@@ -45,12 +45,12 @@ export async function loadStrk20Execution(sdkDirectory) {
         direction: intent.direction, amountUnits: amount, recipientAddress: recipientAddress,
         maxGasFee: intent.maxGasFee, maxPoolFee: intent.maxPoolFee });
       const current = await chain.inspectDeployment();
-      const block = await chain.verifyProofBlock(proofBlock.number, proofBlock.hash, intent.maxPoolFee);
+      const block = await chain.verifyProofBlock(proofBlock.number, proofBlock.hash, intent.maxPoolFee, current);
       const currentViewingKey = await chain.getRegisteredViewingPublicKey(sendingAccount);
       if (currentViewingKey !== null && BigInt(currentViewingKey) !== derivePublicKey(key)) throw new Error('STRK20 viewing key mismatch');
       if (currentViewingKey === null && intent.direction !== 'SHIELD') throw new Error('STRK20 account registration unavailable');
       if (recipientAddress && !(await chain.getRegisteredViewingPublicKey(recipientAddress))) throw new Error('Recipient Savings unavailable');
-      await chain.requireFunding(sendingAccount, block.hash,
+      await chain.requireFunding(sendingAccount,
         intent.direction === 'SHIELD' ? amount : 0n, BigInt(current.poolFeeFri), intent.maxGasFee);
       const poolNonce = BigInt(await submission.poolNonce(block));
       const defaults = { ...getDefaultProofDetails(STARKNET_SEPOLIA_CHAIN_ID), nonce: poolNonce };
@@ -110,7 +110,7 @@ export async function loadStrk20Execution(sdkDirectory) {
       const { call, proof } = callAndProof;
       if (strk20Felt(call.contractAddress) !== pool || call.entrypoint !== 'apply_actions') throw new Error('Invalid STRK20 pool call');
       const live = await chain.inspectDeployment();
-      await chain.verifyProofBlock(block.number, block.hash, intent.maxPoolFee);
+      await chain.verifyProofBlock(block.number, block.hash, intent.maxPoolFee, live);
       const funding = await submission.bounds(sendingAccount, callAndProof);
       const tx = prepareStrk20Submission({ account: sendingAccount, nonce: felt(funding.nonce), bounds: funding.bounds,
         maxGasFee: intent.maxGasFee, applyCalldata: call.calldata.map(felt), proofFacts: proof.proofFacts, proof: proof.data, pool: poolConfig });

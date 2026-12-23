@@ -122,8 +122,8 @@ export async function loadStrk20Discovery(sdkDirectory, primary, witness, poolCo
       }
       await verifyBlock();
       return { registered: true, block: { number: block.number, hash: blockHash }, notes: verified };
-    } catch {
-      throw new Error('STRK20 note discovery unavailable');
+    } catch (error) {
+      throw new Error('STRK20 note discovery unavailable', { cause: error });
     }
   }
   const publicDiscovery = (input) => discover({ ...input, includeWitness: false });
