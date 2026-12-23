@@ -5,9 +5,11 @@ import {
   Strk20AgentClient,
   Strk20AutoShield,
   Strk20CompatibilityMonitor,
+  Strk20NoteIndexer,
   strk20Pool,
   type Strk20CompatibilityCheck,
 } from '@obiba/starknet-service';
+import { PgIndexStore, syncChainIndex } from '@obiba/intents';
 
 export interface Strk20LoopConfig {
   agentUrl: string;
@@ -17,6 +19,7 @@ export interface Strk20LoopConfig {
   proverUrl: string;
   poolAddress: string;
   poolClassHash: string;
+  poolStartBlock: number;
   proverRelease: string;
   proverGitSha: string;
   proverCircuitRevision: string;
@@ -26,12 +29,21 @@ export class Strk20WorkerLoop {
   readonly agent: Strk20AgentClient;
   readonly autoShield: Strk20AutoShield;
   readonly compatibility: Strk20CompatibilityMonitor;
+  readonly noteIndexer: Strk20NoteIndexer;
+  private readonly indexStore: PgIndexStore;
   private compatible: boolean | null = null;
   private tickCount = 0;
 
   constructor(private readonly pool: Pool, cfg: Strk20LoopConfig, private readonly log: Logger) {
     this.agent = new Strk20AgentClient(cfg.agentUrl, cfg.agentToken);
     this.autoShield = new Strk20AutoShield(pool);
+    this.indexStore = new PgIndexStore(pool);
+    this.noteIndexer = new Strk20NoteIndexer(
+      new RpcStarknetClient(cfg.rpcUrl),
+      new RpcStarknetClient(cfg.witnessRpcUrl),
+      strk20Pool(cfg.poolAddress, cfg.poolClassHash),
+      cfg.poolStartBlock,
+    );
     this.compatibility = new Strk20CompatibilityMonitor(
       new RpcStarknetClient(cfg.rpcUrl),
       new RpcStarknetClient(cfg.witnessRpcUrl),
@@ -69,12 +81,24 @@ export class Strk20WorkerLoop {
       this.compatible = compatible;
     }
     if (!this.compatible) return;
+    const indexed = await this.indexNotes();
     const shielded = await this.autoShield.run((intent) => this.agent.prepare(intent));
     const reconciled = await this.agent.reconcile();
     const discovered = await this.discoverNotes();
     if (shielded.prepared > 0 || shielded.skipped > 0 || reconciled.settled > 0 ||
-        reconciled.superseded > 0 || reconciled.failed > 0 || discovered > 0) {
-      this.log.info({ ...shielded, ...reconciled, discovered }, 'strk20 worker cycle');
+        reconciled.superseded > 0 || reconciled.failed > 0 || discovered > 0 || indexed > 0) {
+      this.log.info({ ...shielded, ...reconciled, discovered, indexed }, 'strk20 worker cycle');
+    }
+  }
+
+  private async indexNotes(): Promise<number> {
+    try {
+      const result = await syncChainIndex(this.noteIndexer, this.indexStore, { batchBlocks: 2_000, maxBatches: 8 });
+      if (result.rewound > 0) this.log.warn({ rewound: result.rewound, stream: result.stream }, 'strk20 note index rewound');
+      return result.ingested;
+    } catch (error) {
+      this.log.error({ err: error }, 'strk20 note index unavailable');
+      return 0;
     }
   }
 

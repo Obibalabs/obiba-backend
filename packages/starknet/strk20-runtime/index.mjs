@@ -30,8 +30,9 @@ export async function createStrk20SavingsRuntime(config) {
   const prover = new Strk20SepoliaProver(proverEndpoint, proverAuthorize, pool, fetch);
   const privateCompiler = makeStrk20PrivateCompiler(compilerEndpoint, compilerAuthorize, fetch, pool, compilerTrustedHosts);
   const submission = makeStrk20Submission(...rpcUrls, resourceBounds, pool);
+  const noteIndex = config.noteIndex ?? null;
   const [discovery, execute] = await Promise.all([
-    loadStrk20Discovery(sdkDirectory, ...rpcUrls.map((url) => makeStrk20DiscoveryRpc(url, pool)), pool),
+    loadStrk20Discovery(sdkDirectory, ...rpcUrls.map((url) => makeStrk20DiscoveryRpc(url, pool, noteIndex)), pool),
     loadStrk20Execution(sdkDirectory),
   ]);
   async function withViewingKey(accountAddress, use) {

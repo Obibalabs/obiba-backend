@@ -918,3 +918,4 @@ export * from './settlement';
 export * from './deposit-routes';
 export * from './payout-router';
 export * from './savings';
+export * from './indexing';

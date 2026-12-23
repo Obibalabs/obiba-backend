@@ -405,6 +405,7 @@ export class WorkerRuntime {
               proverUrl: cfg.STRK20_PROVER_URL,
               poolAddress: cfg.STRK20_POOL_CONTRACT,
               poolClassHash: cfg.STRK20_POOL_CLASS_HASH,
+              poolStartBlock: cfg.STRK20_POOL_START_BLOCK ?? 0,
               proverRelease: cfg.STRK20_PROVER_RELEASE,
               proverGitSha: cfg.STRK20_PROVER_GIT_SHA,
               proverCircuitRevision: cfg.STRK20_PROVER_CIRCUIT_REVISION,

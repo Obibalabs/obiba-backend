@@ -27,3 +27,4 @@ export * from './strk20-agent-client';
 export * from './strk20-autoshield';
 export * from './strk20-sponsor';
 export * from './strk20-submission-recovery';
+export * from './strk20-indexer';

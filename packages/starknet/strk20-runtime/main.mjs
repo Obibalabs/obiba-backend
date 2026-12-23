@@ -77,6 +77,19 @@ async function main() {
     new RpcStarknetClient(config.rpcUrls[0]), new RpcStarknetClient(config.rpcUrls[1]),
     config.proverEndpoint, config.prover, pool);
   const authorize = (token) => async () => ({ authorization: `Bearer ${token}` });
+  const noteIndex = {
+    async find(eventId) {
+      const { rows } = await db.query(
+        `select block_number::text as block_number, block_hash, tx_hash, event_key, payload
+         from indexing.events where provider_id = $1 and stream = $2 and event_id = $3`,
+        ['starknet-strk20', 'strk20-notes', eventId],
+      );
+      const row = rows[0];
+      if (!row) return null;
+      return { blockNumber: Number(row.block_number), blockHash: row.block_hash, txHash: row.tx_hash,
+        eventKey: row.event_key, payload: row.payload };
+    },
+  };
   const agent = await startStrk20Agent({
     host: config.host,
     port: config.port,
@@ -88,6 +101,7 @@ async function main() {
     network: config.network,
     rpcUrls: config.rpcUrls,
     workerPool: db,
+    noteIndex,
     sdkDirectory: config.sdkDirectory,
     accountClassHash: config.accountClassHash,
     resourceBounds: makeGasBounds(config),

@@ -6,7 +6,7 @@ const { RpcStarknetClient, STRK20_SEPOLIA, STRK20_ENCRYPTED_NOTE_SELECTOR, STARK
 const loopback = new Set(['127.0.0.1', '[::1]', 'localhost']);
 const insecureLoopback = (url) => url.protocol === 'http:' && loopback.has(url.hostname);
 
-export function makeStrk20DiscoveryRpc(rpcUrl, poolConfig = STRK20_SEPOLIA) {
+export function makeStrk20DiscoveryRpc(rpcUrl, poolConfig = STRK20_SEPOLIA, noteIndex = null) {
   const url = new URL(rpcUrl);
   if ((url.protocol !== 'https:' && !insecureLoopback(url)) || url.username || url.password || url.hash) throw new Error('Invalid STRK20 RPC configuration');
   const client = new RpcStarknetClient(url.toString());
@@ -21,9 +21,17 @@ export function makeStrk20DiscoveryRpc(rpcUrl, poolConfig = STRK20_SEPOLIA) {
       if (strk20Felt(address) !== pool) throw new Error('Invalid STRK20 pool event');
       const matching = (event) => event.fromAddress === pool && event.keys.length === 2 &&
         event.keys[0] === selector && event.keys[1] === id && event.data.length === 1;
-      const candidates = await client.getEvents({ address, fromBlock, toBlock, keys: [[selector], [id]] });
-      if (candidates.length !== 1 || !matching(candidates[0])) throw new Error('STRK20 note event unavailable');
-      const candidate = candidates[0];
+      const indexed = noteIndex === null ? null : await noteIndex.find(strk20Felt(id)).catch(() => null);
+      const candidate = indexed !== null && indexed.blockNumber >= fromBlock && indexed.blockNumber <= toBlock &&
+        indexed.eventKey === selector && indexed.payload.length === 1
+        ? { transactionHash: indexed.txHash, blockNumber: indexed.blockNumber, fromAddress: pool,
+            keys: [selector, strk20Felt(id)], data: [indexed.payload[0]] }
+        : await (async () => {
+            const candidates = await client.getEvents({ address, fromBlock, toBlock, keys: [[selector], [id]] });
+            if (candidates.length !== 1 || !matching(candidates[0])) throw new Error('STRK20 note event unavailable');
+            return candidates[0];
+          })();
+      if (!matching(candidate)) throw new Error('STRK20 note event unavailable');
       const receipt = await client.getTransactionReceipt(candidate.transactionHash);
       if (!strk20NoteReceiptAccepted(receipt, candidate)) throw new Error('STRK20 note receipt unavailable');
       const events = receipt.events.filter(matching);

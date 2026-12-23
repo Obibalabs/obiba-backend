@@ -101,6 +101,7 @@ const Schema = z
     STRK20_AGENT_TOKEN: z.string().min(32).max(256).optional(),
     STRK20_POOL_CONTRACT: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
     STRK20_POOL_CLASS_HASH: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
+    STRK20_POOL_START_BLOCK: z.coerce.number().int().min(1).optional(),
     STRK20_WITNESS_RPC_URL: z.string().url().optional(),
     STRK20_PROVER_URL: z.string().url().optional(),
     STRK20_PROVER_RELEASE: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/).optional(),
