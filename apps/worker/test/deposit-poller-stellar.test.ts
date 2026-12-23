@@ -127,7 +127,7 @@ describe('DepositPoller Stellar & NEAR settlement routing', () => {
     expect(published).toContainEqual(expect.objectContaining({ id: 'dep-stellar-pub-1', status: 'CREDITED' }));
   });
 
-  test('verifies Stellar Confidential USDC and marks SHIELDING_FAILED without public ledger credit or network switch', async () => {
+  test('verifies Stellar Confidential USDC and moves it to SHIELDING_PENDING without public ledger credit or network switch', async () => {
     const { pool, queries } = makeMockPool([
       {
         id: 'dep-stellar-conf-1',
@@ -173,7 +173,8 @@ describe('DepositPoller Stellar & NEAR settlement routing', () => {
     const moved = await poller.pollBatch(10);
     expect(moved).toBe(1);
     expect(queries.some((q) => q.sql.includes('credit_verified_stellar_public_deposit'))).toBe(false);
-    expect(queries.some((q) => q.sql.includes("status = 'SHIELDING_FAILED'"))).toBe(true);
+    expect(queries.some((q) => q.sql.includes("status = 'SHIELDING_PENDING'"))).toBe(true);
+    expect(queries.some((q) => /destination_network\s*=|destination_chain\s*=/.test(q.sql))).toBe(false);
   });
 
   test('rejects wrong-issuer Stellar transfer to REVIEW_REQUIRED and never credits', async () => {

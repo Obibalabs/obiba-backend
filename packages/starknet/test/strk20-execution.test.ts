@@ -296,4 +296,23 @@ describePg('STRK20 PostgreSQL reservations', () => {
       { entry_kind: 'SAVINGS_USDC', units: '-700' }, { entry_kind: 'SAVINGS_USDC', units: '300' }]);
   });
 
+  test('reports why a settled operation could not be reconciled instead of swallowing it', async () => {
+    const shield = await db.reserve(intent({ direction: 'SHIELD', recipientId: undefined, amountUnits: 400n }));
+    await db.recordSubmission(shield.id, alice, '0x126', '0x1', block);
+    const settled = { number: 106, hash: '0xfff' };
+    const settlement = {
+      finalizedOperation: async () => ({ block: settled, status: 'SUCCEEDED' as const, gasFee: 0n }),
+      verifySettlement: async () => ({ transactionHash: '0x126', blockNumber: settled.number, blockHash: settled.hash, gasFee: 0n, poolFee: 0n }),
+    };
+    const withoutViewingKey = async () => ({ registered: false, notes: [] });
+    const batch = await db.runReconciliationBatch(settlement, withoutViewingKey);
+    expect(batch.settled).toBe(0);
+    expect(batch.failed).toBeGreaterThan(0);
+    expect(batch.failures).toContainEqual({ reason: 'STRK20 note discovery pending', count: batch.failed });
+    const state = await admin.query('select state from starknet.strk20_operations where id = $1', [shield.id]);
+    expect(['SUBMITTED', 'SUBMISSION_UNKNOWN']).toContain(state.rows[0].state);
+    const entries = await admin.query('select count(*)::int as n from starknet.strk20_ledger_entries where operation_id = $1', [shield.id]);
+    expect(entries.rows).toEqual([{ n: 0 }]);
+  });
+
 });

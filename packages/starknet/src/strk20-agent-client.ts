@@ -121,7 +121,8 @@ export class Strk20AgentClient {
     return this.call('POST', 'refresh', { accountId, uid, maxPoolFee });
   }
 
-  reconcile(): Promise<{ settled: number; failed: number; superseded: number }> {
+  reconcile(): Promise<{ settled: number; failed: number; superseded: number;
+    failures?: { reason: string; count: number }[] }> {
     return this.call('POST', 'reconcile');
   }
 }

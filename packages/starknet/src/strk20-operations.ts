@@ -420,6 +420,7 @@ export class Strk20Operations {
     let settled = 0;
     let failed = 0;
     let superseded = 0;
+    const reasons = new Map<string, number>();
     for (const { id } of rows) {
       try {
         const status = await this.reconcile(id, chain, discover);
@@ -427,15 +428,18 @@ export class Strk20Operations {
         else if (status === 'SUBMISSION_UNKNOWN' && recovery) {
           if (await this.recoverSubmission(id, recovery) === 'SUPERSEDED') superseded++;
         }
-      } catch {
+      } catch (error) {
         failed++;
+        const reason = error instanceof Error && error.message ? error.message : 'unknown';
+        reasons.set(reason, (reasons.get(reason) ?? 0) + 1);
       } finally {
         await this.db.query(
           `update starknet.strk20_operations set updated_at = now() where id = $1 and state in ('SUBMISSION_UNKNOWN','SUBMITTED')`, [id],
         );
       }
     }
-    return { settled, failed, superseded };
+    return { settled, failed, superseded,
+      failures: [...reasons].map(([reason, count]) => ({ reason, count })).sort((a, b) => b.count - a.count) };
   }
 
   async reconcile(operationId: string,
