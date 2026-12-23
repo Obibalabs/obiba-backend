@@ -70,6 +70,8 @@ async function main() {
   const mismatches = strk20AgentPinMismatches(config);
   if (mismatches.length > 0) logger.error({ event: 'pins.mismatch', mismatches }, 'strk20-agent');
   const db = new pg.Pool({ connectionString: config.databaseUrl, max: 6, application_name: 'strk20-agent' });
+  const keyStoreDb = config.keyStoreDatabaseUrl === null ? null
+    : new pg.Pool({ connectionString: config.keyStoreDatabaseUrl, max: 2, application_name: 'strk20-agent-keys' });
   const pool = strk20Pool(config.pool.address, config.pool.classHash);
   const screener = new Strk20Screener(strk20LocalScreeningSigner(config.screeningKey), pool,
     STARKNET_SEPOLIA_CHAIN_ID, createStrk20ScreeningBackend(db), config.screeningMaxAgeSeconds);
@@ -96,6 +98,9 @@ async function main() {
     token: config.token,
     keyTtlMs: config.keyTtlMs,
     viewingKeyStoreSecret: config.viewingKeyStoreSecret,
+    viewingKeyKmsKey: config.viewingKeyKmsKey,
+    viewingKeyKmsCredentials: config.viewingKeyKmsCredentials,
+    keyStorePool: keyStoreDb,
     role: config.role,
     approvalTimeoutMs: config.approvalTimeoutMs,
     compatibility,

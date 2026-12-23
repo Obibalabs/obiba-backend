@@ -114,3 +114,57 @@ it('runs as a full agent unless asked for a discovery-only one', () => {
   expect(readStrk20AgentConfig(env({ STRK20_AGENT_ROLE: 'discovery' })).role).toBe('discovery');
   expect(() => readStrk20AgentConfig(env({ STRK20_AGENT_ROLE: 'reader' }))).toThrow('STRK20_AGENT_ROLE');
 });
+
+const KMS_KEY = 'projects/obiba-test-project/locations/us-central1/keyRings/obiba-strk20/cryptoKeys/viewing-key-kek';
+
+test('takes a Cloud KMS key in place of a local viewing key secret', () => {
+  const config = readStrk20AgentConfig(env({ STRK20_VIEWING_KEY_KEK: undefined, STRK20_VIEWING_KEY_KMS_KEY: KMS_KEY }));
+  expect(config.viewingKeyKmsKey).toBe(KMS_KEY);
+  expect(config.viewingKeyStoreSecret).toBeNull();
+  expect(config.viewingKeyKmsCredentials).toBeNull();
+});
+
+test('keeps the local viewing key secret when no Cloud KMS key is set', () => {
+  const config = readStrk20AgentConfig(env({}));
+  expect(config.viewingKeyKmsKey).toBeNull();
+  expect(config.viewingKeyStoreSecret).toBe(Buffer.alloc(32, 7).toString('base64'));
+});
+
+test('refuses a Cloud KMS key name that is not a crypto key', () => {
+  for (const value of ['viewing-key-kek', KMS_KEY + '/cryptoKeyVersions/1', 'projects/p/locations/l/keyRings/r']) {
+    expect(() => readStrk20AgentConfig(env({ STRK20_VIEWING_KEY_KMS_KEY: value }))).toThrow('STRK20_VIEWING_KEY_KMS_KEY');
+  }
+});
+
+test('takes a service account credential file for Cloud KMS', () => {
+  const config = readStrk20AgentConfig(env({
+    STRK20_VIEWING_KEY_KEK: undefined, STRK20_VIEWING_KEY_KMS_KEY: KMS_KEY,
+    STRK20_VIEWING_KEY_KMS_CREDENTIALS: '/var/run/secrets/indexer.json',
+  }));
+  expect(config.viewingKeyKmsCredentials).toBe('/var/run/secrets/indexer.json');
+});
+
+test('refuses a credential path that is relative or escapes its directory', () => {
+  for (const value of ['indexer.json', '/var/run/secrets/../root/key.json', '/var/run/secrets/key json']) {
+    expect(() => readStrk20AgentConfig(env({ STRK20_VIEWING_KEY_KMS_KEY: KMS_KEY, STRK20_VIEWING_KEY_KMS_CREDENTIALS: value })))
+      .toThrow('STRK20_VIEWING_KEY_KMS_CREDENTIALS');
+  }
+});
+
+test('refuses credentials without a Cloud KMS key', () => {
+  expect(() => readStrk20AgentConfig(env({ STRK20_VIEWING_KEY_KMS_CREDENTIALS: '/var/run/secrets/indexer.json' })))
+    .toThrow('STRK20_VIEWING_KEY_KMS_KEY');
+});
+
+test('takes a separate connection for the viewing key store', () => {
+  const url = 'postgres://savings_indexer_user:secret@127.0.0.1:5432/obiba';
+  const config = readStrk20AgentConfig(env({ STRK20_KEY_STORE_DATABASE_URL: url }));
+  expect(config.keyStoreDatabaseUrl).toBe(url);
+  expect(config.databaseUrl).not.toBe(url);
+});
+
+test('leaves the key store on the main connection when none is set', () => {
+  for (const value of [undefined, '', '   ']) {
+    expect(readStrk20AgentConfig(env({ STRK20_KEY_STORE_DATABASE_URL: value })).keyStoreDatabaseUrl).toBeNull();
+  }
+});

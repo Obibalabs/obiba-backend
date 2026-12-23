@@ -1,6 +1,7 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { Pool } from 'pg';
 import { normalizeHex } from './assets';
+import type { Strk20KmsCipher } from './strk20-kms';
 
 const IV_BYTES = 12;
 const TAG_BYTES = 16;
@@ -12,6 +13,12 @@ export interface Strk20StoredKey {
   accountId: string;
   ownerUid: string;
   bytes: Uint8Array;
+}
+
+export interface Strk20Sealer {
+  readonly kekId: string;
+  seal(bytes: Uint8Array): Promise<Buffer>;
+  open(sealed: Buffer): Promise<Uint8Array>;
 }
 
 export interface Strk20KeyStore {
@@ -44,22 +51,78 @@ export function sealStrk20ViewingKey(kek: Buffer, bytes: Uint8Array): Buffer {
 
 export function openStrk20ViewingKey(kek: Buffer, sealed: Buffer): Uint8Array {
   if (sealed.length !== IV_BYTES + KEY_BYTES + TAG_BYTES) throw new Error('STRK20 viewing key unavailable');
-  const decipher = createDecipheriv('aes-256-gcm', kek, sealed.subarray(0, IV_BYTES));
-  decipher.setAAD(AAD);
-  decipher.setAuthTag(sealed.subarray(IV_BYTES + KEY_BYTES));
-  const bytes = Buffer.concat([decipher.update(sealed.subarray(IV_BYTES, IV_BYTES + KEY_BYTES)), decipher.final()]);
+  let bytes: Buffer;
+  try {
+    const decipher = createDecipheriv('aes-256-gcm', kek, sealed.subarray(0, IV_BYTES));
+    decipher.setAAD(AAD);
+    decipher.setAuthTag(sealed.subarray(IV_BYTES + KEY_BYTES));
+    bytes = Buffer.concat([decipher.update(sealed.subarray(IV_BYTES, IV_BYTES + KEY_BYTES)), decipher.final()]);
+  } catch {
+    throw new Error('STRK20 viewing key unavailable');
+  }
   if (bytes.length !== KEY_BYTES) throw new Error('STRK20 viewing key unavailable');
   return Uint8Array.from(bytes);
 }
 
-export function createStrk20KeyStore(db: Pool, secret: string | undefined): Strk20KeyStore {
+export function createStrk20LocalSealer(secret: string | undefined): Strk20Sealer {
   const kek = strk20ViewingKek(secret);
-  const kekId = strk20KekId(kek);
+  return {
+    kekId: strk20KekId(kek),
+    async seal(bytes) {
+      return sealStrk20ViewingKey(kek, bytes);
+    },
+    async open(sealed) {
+      return openStrk20ViewingKey(kek, sealed);
+    },
+  };
+}
+
+const KMS_VERSION = 2;
+const WRAPPED_HEADER = 3;
+
+export function createStrk20KmsSealer(cipher: Strk20KmsCipher): Strk20Sealer {
+  return {
+    kekId: cipher.kekId,
+    async seal(bytes) {
+      if (bytes.length !== KEY_BYTES) throw new Error('Invalid viewing key');
+      const dek = randomBytes(KEY_BYTES);
+      try {
+        const wrapped = await cipher.wrap(dek, AAD);
+        const header = Buffer.alloc(WRAPPED_HEADER);
+        header.writeUInt8(KMS_VERSION, 0);
+        header.writeUInt16BE(wrapped.length, 1);
+        return Buffer.concat([header, wrapped, sealStrk20ViewingKey(dek, bytes)]);
+      } finally {
+        dek.fill(0);
+      }
+    },
+    async open(sealed) {
+      if (sealed.length <= WRAPPED_HEADER || sealed.readUInt8(0) !== KMS_VERSION) {
+        throw new Error('STRK20 viewing key unavailable');
+      }
+      const length = sealed.readUInt16BE(1);
+      if (length === 0 || sealed.length !== WRAPPED_HEADER + length + IV_BYTES + KEY_BYTES + TAG_BYTES) {
+        throw new Error('STRK20 viewing key unavailable');
+      }
+      const dek = await cipher.unwrap(sealed.subarray(WRAPPED_HEADER, WRAPPED_HEADER + length), AAD);
+      if (dek.length !== KEY_BYTES) throw new Error('STRK20 viewing key unavailable');
+      try {
+        return openStrk20ViewingKey(dek, sealed.subarray(WRAPPED_HEADER + length));
+      } finally {
+        dek.fill(0);
+      }
+    },
+  };
+}
+
+export function createStrk20KeyStore(db: Pool, sealing: string | undefined | Strk20Sealer): Strk20KeyStore {
+  const sealer = typeof sealing === 'object' && sealing !== null ? sealing : createStrk20LocalSealer(sealing);
+  const kekId = sealer.kekId;
   return {
     kekId,
     async put(accountAddress, bytes) {
       const address = normalizeHex(accountAddress);
-      const sealed = sealStrk20ViewingKey(kek, bytes);
+      const sealed = await sealer.seal(bytes);
       try {
         const { rowCount } = await db.query(
           `insert into starknet.strk20_viewing_keys (account_address, account_id, owner_uid, kek_id, sealed, rotated_at, revoked_at)
@@ -100,7 +163,7 @@ export function createStrk20KeyStore(db: Pool, secret: string | undefined): Strk
                  jsonb_build_object('reason', $2::text, 'kekId', $3::text))`,
         [row.account_id, reason.slice(0, 32), kekId],
       );
-      const bytes = openStrk20ViewingKey(kek, row.sealed);
+      const bytes = await sealer.open(row.sealed);
       await db
         .query('update starknet.strk20_viewing_keys set last_used_at = now() where account_address = $1', [address])
         .catch(() => undefined);

@@ -1,9 +1,12 @@
 import { createServer } from 'node:http';
+import { readFile } from 'node:fs/promises';
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import service from '../dist/index.js';
 import { createStrk20SavingsRuntime } from './index.mjs';
 
-const { createStrk20ApprovalStore, createStrk20Approvals, createStrk20KeyStore, createStrk20Vault } = service;
+const { createStrk20ApprovalStore, createStrk20Approvals, createStrk20KeyStore, createStrk20KmsSealer,
+  createStrk20MetadataTokens, createStrk20KmsCipher, createStrk20ServiceAccountTokens, createStrk20Vault,
+  strk20ServiceAccount } = service;
 const MAX_BODY = 262_144;
 
 function constantTimeEquals(a, b) {
@@ -35,15 +38,23 @@ async function readJson(req) {
 
 export async function startStrk20Agent(options) {
   const { host = '127.0.0.1', port, token, keyTtlMs = 300_000, approvalTimeoutMs = 120_000,
-    compatibility = null, logger = null, viewingKeyStoreSecret = null, role = 'full', ...runtimeConfig } = options;
+    compatibility = null, logger = null, viewingKeyStoreSecret = null, viewingKeyKmsKey = null,
+    viewingKeyKmsCredentials = null, keyStorePool = null, role = 'full',
+    createRuntime = createStrk20SavingsRuntime, ...runtimeConfig } = options;
   if (role !== 'full' && role !== 'discovery') throw new Error('STRK20 agent role unavailable');
   if (host !== '127.0.0.1' && host !== '::1') throw new Error('STRK20 agent must stay on loopback');
   if (typeof token !== 'string' || token.length < 32) throw new Error('STRK20 agent token unavailable');
-  const keyStore = viewingKeyStoreSecret === null ? null : createStrk20KeyStore(runtimeConfig.workerPool, viewingKeyStoreSecret);
+  if (viewingKeyKmsKey !== null && viewingKeyStoreSecret !== null) throw new Error('STRK20 viewing key store unavailable');
+  const accessToken = viewingKeyKmsCredentials === null ? createStrk20MetadataTokens()
+    : createStrk20ServiceAccountTokens(strk20ServiceAccount(await readFile(viewingKeyKmsCredentials, 'utf8')));
+  const sealer = viewingKeyKmsKey === null ? viewingKeyStoreSecret
+    : createStrk20KmsSealer(createStrk20KmsCipher({ keyName: viewingKeyKmsKey, accessToken }));
+  const keyStoreDb = keyStorePool ?? runtimeConfig.workerPool;
+  const keyStore = sealer === null || !keyStoreDb ? null : createStrk20KeyStore(keyStoreDb, sealer);
   const vault = createStrk20Vault(keyStore, keyTtlMs);
   const approvalStore = runtimeConfig.workerPool ? createStrk20ApprovalStore(runtimeConfig.workerPool) : null;
   const approvals = createStrk20Approvals(approvalTimeoutMs, approvalStore);
-  const runtime = await createStrk20SavingsRuntime({
+  const runtime = await createRuntime({
     ...runtimeConfig,
     role,
     viewingKey: async (accountAddress) => vault.resolve(accountAddress),

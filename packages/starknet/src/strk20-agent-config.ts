@@ -2,6 +2,7 @@ import type { Pool } from 'pg';
 import { normalizeHex } from './assets';
 import { STRK20_PINS } from './strk20-compat';
 import { strk20Felt, type Strk20GasBounds } from './strk20-invoke';
+import { strk20KmsKeyName } from './strk20-kms';
 import { isOfficialStrk20PoolAddress, strk20Pool, type Strk20Pool } from './strk20-pool';
 import type { Strk20ScreeningBackend } from './strk20-screener';
 
@@ -17,7 +18,10 @@ export type Strk20AgentConfig = {
   token: string;
   keyTtlMs: number;
   approvalTimeoutMs: number;
-  viewingKeyStoreSecret: string;
+  viewingKeyStoreSecret: string | null;
+  viewingKeyKmsKey: string | null;
+  viewingKeyKmsCredentials: string | null;
+  keyStoreDatabaseUrl: string | null;
   role: 'full' | 'discovery';
   databaseUrl: string;
   network: 'starknet-sepolia';
@@ -80,6 +84,24 @@ function kek(env: Strk20AgentEnvironment, name: string): string {
   return value;
 }
 
+function kmsKey(env: Strk20AgentEnvironment, name: string): string | null {
+  const value = env[name];
+  if (value === undefined || value === null || value.trim() === '') return null;
+  try {
+    return strk20KmsKeyName(value);
+  } catch {
+    return invalid(name);
+  }
+}
+
+function credentialsPath(env: Strk20AgentEnvironment, name: string): string | null {
+  const value = env[name];
+  if (value === undefined || value === null || value.trim() === '') return null;
+  const path = value.trim();
+  if (!/^\/[A-Za-z0-9._\-/]{1,255}$/.test(path) || path.includes('..')) return invalid(name);
+  return path;
+}
+
 function endpoint(env: Strk20AgentEnvironment, name: string, value = text(env, name)): string {
   let url: URL;
   try {
@@ -128,13 +150,20 @@ export function readStrk20AgentConfig(env: Strk20AgentEnvironment = process.env)
     l2_gas: gasBound(env, 'L2_GAS', '0x5f5e100'),
   };
   if (BigInt(bounds.l2_gas.max_amount) < 100_000_000n) invalid('STRK20_L2_GAS_MAX_AMOUNT');
+  const viewingKeyKmsKey = kmsKey(env, 'STRK20_VIEWING_KEY_KMS_KEY');
+  const viewingKeyKmsCredentials = credentialsPath(env, 'STRK20_VIEWING_KEY_KMS_CREDENTIALS');
+  const keyStoreDatabaseUrl = env.STRK20_KEY_STORE_DATABASE_URL?.trim() || null;
+  if (viewingKeyKmsKey === null && viewingKeyKmsCredentials !== null) invalid('STRK20_VIEWING_KEY_KMS_KEY');
   return {
     host,
     port: integer(env, 'STRK20_AGENT_PORT', 1_024, 65_535),
     token,
     keyTtlMs: integer(env, 'STRK20_AGENT_KEY_TTL_MS', 60_000, 3_600_000, 300_000),
     approvalTimeoutMs: integer(env, 'STRK20_AGENT_APPROVAL_TIMEOUT_MS', 30_000, 600_000, 120_000),
-    viewingKeyStoreSecret: kek(env, 'STRK20_VIEWING_KEY_KEK'),
+    viewingKeyStoreSecret: viewingKeyKmsKey === null ? kek(env, 'STRK20_VIEWING_KEY_KEK') : null,
+    viewingKeyKmsKey,
+    viewingKeyKmsCredentials,
+    keyStoreDatabaseUrl,
     role: agentRole(env),
     databaseUrl: text(env, 'DATABASE_URL'),
     network: 'starknet-sepolia',
