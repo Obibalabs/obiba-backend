@@ -295,3 +295,63 @@ test('refuses a cache window that is not a sane duration', () => {
   expect(() => new Strk20SepoliaPool(chain, independent, configured, async () => undefined, -1)).toThrow('Invalid STRK20 pool cache');
   expect(() => new Strk20SepoliaPool(chain, independent, configured, async () => undefined, 120_000)).toThrow('Invalid STRK20 pool cache');
 });
+
+const ACCOUNT_CLASS = '0x111';
+const SESSION_CLASS = '0xfaf3915d10f08087565ce81a1b0decd77822b17ec697286b86599da9378dc';
+const webauthn = ['0x2', ...Array.from({ length: 10 }, (_, i) => '0x' + (i + 1).toString(16))];
+const sessionSig = [
+  '0x3', configured.address, '0x77', '0x534849454c44', usdc, '0x0', '0x186a0', '0x4000', '0x9001', '0x5',
+  '0x6', '0x7', ...webauthn,
+];
+
+function accountProvider(deployedClass: string, valid = true) {
+  return {
+    getChainId: jest.fn(async () => STARKNET_SEPOLIA_CHAIN_ID),
+    getBlockNumber: jest.fn(async () => 150),
+    getBlockHashAt: jest.fn(async () => blockHash),
+    getClassHashAt: jest.fn(async () => deployedClass),
+    callContractAt: jest.fn(async () => [valid ? '0x' + Buffer.from('VALID').toString('hex') : '0x0']),
+    getTransactionReceipt: jest.fn(async () => null),
+  };
+}
+
+function accountPool(deployedClass: string, sessionClass: string | null, valid = true) {
+  const chain = accountProvider(deployedClass, valid);
+  const independent = accountProvider(deployedClass, valid);
+  return {
+    chain,
+    pool: new Strk20SepoliaPool(chain, independent, configured, undefined, undefined, undefined, sessionClass),
+  };
+}
+
+test('a session signature is refused unless the deployed class is the one that enforces the scope', async () => {
+  const account = '0x76ea222d7e68da929bf5829bed95cb76acdbd2993a4675ff3c3af29e277fd94';
+
+  const unconfigured = accountPool(SESSION_CLASS, null);
+  await expect(unconfigured.pool.verifyPasskey(account, ACCOUNT_CLASS, blockHash, '0x1234', sessionSig)).resolves.toBe(false);
+  expect(unconfigured.chain.callContractAt).not.toHaveBeenCalled();
+
+  const older = accountPool(ACCOUNT_CLASS, SESSION_CLASS);
+  await expect(older.pool.verifyPasskey(account, ACCOUNT_CLASS, blockHash, '0x1234', sessionSig)).resolves.toBe(false);
+  expect(older.chain.callContractAt).not.toHaveBeenCalled();
+
+  const session = accountPool(SESSION_CLASS, SESSION_CLASS);
+  await expect(session.pool.verifyPasskey(account, ACCOUNT_CLASS, blockHash, '0x1234', sessionSig)).resolves.toBe(true);
+  expect(session.chain.callContractAt).toHaveBeenCalled();
+});
+
+test('a passkey assertion still works on both classes, so the two-tap path stays available', async () => {
+  const account = '0x76ea222d7e68da929bf5829bed95cb76acdbd2993a4675ff3c3af29e277fd94';
+  const older = accountPool(ACCOUNT_CLASS, SESSION_CLASS);
+  await expect(older.pool.verifyPasskey(account, ACCOUNT_CLASS, blockHash, '0x1234', webauthn)).resolves.toBe(true);
+  const session = accountPool(SESSION_CLASS, SESSION_CLASS);
+  await expect(session.pool.verifyPasskey(account, ACCOUNT_CLASS, blockHash, '0x1234', webauthn)).resolves.toBe(true);
+});
+
+test('a session signature that is too short never reaches the chain', async () => {
+  const account = '0x76ea222d7e68da929bf5829bed95cb76acdbd2993a4675ff3c3af29e277fd94';
+  const session = accountPool(SESSION_CLASS, SESSION_CLASS);
+  await expect(session.pool.verifyPasskey(account, ACCOUNT_CLASS, blockHash, '0x1234', ['0x3', '0x1', '0x2']))
+    .resolves.toBe(false);
+  expect(session.chain.callContractAt).not.toHaveBeenCalled();
+});

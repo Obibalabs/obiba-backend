@@ -33,6 +33,7 @@ export type Strk20AgentConfig = {
   compilerTrustedHosts: string[];
   sdkDirectory: string;
   accountClassHash: string;
+  sessionClassHash: string | null;
   pool: Strk20Pool;
   poolStartBlock: number;
   screeningKey: string;
@@ -175,6 +176,8 @@ export function readStrk20AgentConfig(env: Strk20AgentEnvironment = process.env)
     compilerTrustedHosts: trusted,
     sdkDirectory: text(env, 'STRK20_SDK_DIR'),
     accountClassHash: felt(env, 'STARKNET_PERSONAL_CLASS_HASH', FELT_LIMIT),
+    sessionClassHash: env.STARKNET_PERSONAL_SESSION_CLASS_HASH
+      ? felt(env, 'STARKNET_PERSONAL_SESSION_CLASS_HASH', FELT_LIMIT) : null,
     pool,
     poolStartBlock: integer(env, 'STRK20_POOL_START_BLOCK', 1, Number.MAX_SAFE_INTEGER),
     screeningKey: felt(env, 'STRK20_SCREENER_KEY', FELT_LIMIT),

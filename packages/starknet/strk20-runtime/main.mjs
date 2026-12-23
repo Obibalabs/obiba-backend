@@ -111,6 +111,7 @@ async function main() {
     noteIndex,
     sdkDirectory: config.sdkDirectory,
     accountClassHash: config.accountClassHash,
+    sessionClassHash: config.sessionClassHash,
     resourceBounds: makeGasBounds(config),
     proverEndpoint: config.proverEndpoint,
     proverAuthorize: authorize(config.proverToken),

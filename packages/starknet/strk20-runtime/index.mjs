@@ -9,7 +9,7 @@ const { RpcStarknetClient, Strk20Operations, Strk20SepoliaPool, Strk20SepoliaPro
 const officialPoolStartBlock = 8_271_125;
 
 export async function createStrk20SavingsRuntime(config) {
-  const { rpcUrls, workerPool, sdkDirectory, accountClassHash, resourceBounds, proverEndpoint, proverAuthorize,
+  const { rpcUrls, workerPool, sdkDirectory, accountClassHash, sessionClassHash = null, resourceBounds, proverEndpoint, proverAuthorize,
     compilerEndpoint, compilerAuthorize, compilerTrustedHosts = [], viewingKey, passkeyApproval, screener = null,
     role = 'full' } = config;
   if (role !== 'full' && role !== 'discovery') throw new Error('STRK20 Sepolia access unavailable');
@@ -27,7 +27,7 @@ export async function createStrk20SavingsRuntime(config) {
   }
   const operations = new Strk20Operations(workerPool);
   const peers = rpcUrls.map((url) => new RpcStarknetClient(url));
-  const chain = new Strk20SepoliaPool(...peers, pool);
+  const chain = new Strk20SepoliaPool(...peers, pool, undefined, undefined, undefined, sessionClassHash);
   const recovery = new Strk20SubmissionRecovery(...peers, pool);
   const prover = new Strk20SepoliaProver(proverEndpoint, proverAuthorize, pool, fetch);
   const privateCompiler = makeStrk20PrivateCompiler(compilerEndpoint, compilerAuthorize, fetch, pool, compilerTrustedHosts);

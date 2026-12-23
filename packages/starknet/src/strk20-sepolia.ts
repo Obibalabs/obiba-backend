@@ -73,6 +73,7 @@ export class Strk20SepoliaPool {
     private readonly wait: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     private readonly settingsTtlMs = 10_000,
     private readonly now: () => number = () => Date.now(),
+    private readonly sessionClassHash: string | null = null,
   ) {
     if (chain === verifier) throw new Error('STRK20 requires independent RPC providers');
     if (!Number.isFinite(settingsTtlMs) || settingsTtlMs < 0 || settingsTtlMs > 60_000) {
@@ -194,9 +195,14 @@ export class Strk20SepoliaPool {
     const address = normalizeHex(account);
     const classHash = normalizeHex(accountClassHash);
     const block = normalizeHex(blockHash);
+    const session = signature[0] === '0x3';
+    const sessionClass = this.sessionClassHash === null ? null : normalizeHex(this.sessionClassHash);
+    const shaped = session
+      ? signature.length >= 22 && sessionClass !== null && validFelt(sessionClass) && sessionClass !== '0x0'
+      : signature[0] === '0x2' && signature.length >= 9;
     if (!validFelt(address, ADDRESS_LIMIT) || address === '0x0' || address === this.pool.address ||
         !validFelt(classHash) || classHash === '0x0' || !validFelt(block) || block === '0x0' || !validFelt(digest) ||
-        signature[0] !== '0x2' || signature.length < 9 || signature.length > 600 || !signature.every((value) => validFelt(value))) {
+        !shaped || signature.length > 600 || !signature.every((value) => validFelt(value))) {
       return false;
     }
     await this.requireSepolia();
@@ -206,7 +212,10 @@ export class Strk20SepoliaPool {
     const expected = '0x' + Buffer.from('VALID').toString('hex');
     const checks = await Promise.all([this.chain, this.verifier].map(async (rpc) => {
       const deployed = await rpc.getClassHashAt(address, blockId);
-      if (!deployed || !hexEquals(deployed, classHash)) return false;
+      const known = hexEquals(deployed ?? '0x0', classHash)
+        || (sessionClass !== null && hexEquals(deployed ?? '0x0', sessionClass));
+      if (!deployed || !known) return false;
+      if (session && !(sessionClass !== null && hexEquals(deployed, sessionClass))) return false;
       const result = await rpc.callContractAt(address, selector, calldata, blockId);
       return result.length === 1 && hexEquals(result[0]!, expected);
     }));
