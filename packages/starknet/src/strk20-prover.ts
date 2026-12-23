@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { hash } from 'starknet';
 import { normalizeHex } from './assets';
-import { savingsWebAuthnSignature } from './savings-setup';
+import { savingsOperationSignature } from './savings-setup';
 import { STRK20_COMPILE_SELECTOR, strk20Felt, strk20InvokeDigest, type Strk20Invoke } from './strk20-invoke';
 import type { Strk20Pool } from './strk20-pool';
 
@@ -99,7 +99,7 @@ export class Strk20SepoliaProver {
         nonce_data_availability_mode, fee_data_availability_mode, type, version } = tx;
       const transaction = { sender_address, calldata, nonce, resource_bounds, tip, paymaster_data,
         account_deployment_data, nonce_data_availability_mode, fee_data_availability_mode, type, version,
-        signature: savingsWebAuthnSignature(tx.signature) };
+        signature: savingsOperationSignature(tx.signature) };
       const response = await this.send(this.endpoint, {
         method: 'POST', headers, redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(180_000),
         body: JSON.stringify({ jsonrpc: '2.0', id, method: 'starknet_proveTransaction',

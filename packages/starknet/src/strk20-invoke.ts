@@ -1,6 +1,6 @@
 import { constants, hash, num } from 'starknet';
 import { CIRCLE_SEPOLIA_USDC, normalizeHex, SEPOLIA_STRK, splitU256 } from './assets';
-import { savingsWebAuthnSignature } from './savings-setup';
+import { savingsOperationSignature } from './savings-setup';
 import type { Strk20Pool } from './strk20-pool';
 
 const fieldLimit = (1n << 251n) + (17n << 192n) + 1n;
@@ -137,7 +137,7 @@ export async function authorizeStrk20Invoke(
   if (snapshot.signature.length || strk20InvokeDigest(snapshot) !== strk20Felt(expectedDigest)) {
     throw new Error('STRK20 authorization changed');
   }
-  const validated = savingsWebAuthnSignature(signature);
+  const validated = savingsOperationSignature(signature);
   if (!(await verifyPasskey(expectedDigest, [...validated]))) throw new Error('STRK20 authorization rejected');
   return { ...snapshot, signature: validated };
 }

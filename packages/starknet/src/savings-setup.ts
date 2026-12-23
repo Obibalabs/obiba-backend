@@ -24,6 +24,21 @@ export function savingsKeyAuthorization(input: {
   });
 }
 
+const SESSION_HEADER = 10;
+const SESSION_MIN = SESSION_HEADER + 3 + 9;
+
+export function savingsOperationSignature(elements: string[]): string[] {
+  if (elements.length > 600) throw new Error('Invalid setup signature');
+  if (elements[0] !== '0x3') return savingsWebAuthnSignature(elements);
+  if (elements.length < SESSION_MIN) throw new Error('Invalid setup signature');
+  const mapped = elements.map(felt);
+  if (mapped[SESSION_HEADER - 1] === '0x0' || mapped[1] === '0x0' || mapped[4] === '0x0') {
+    throw new Error('Invalid setup signature');
+  }
+  savingsWebAuthnSignature(elements.slice(SESSION_HEADER + 2));
+  return mapped;
+}
+
 export function savingsWebAuthnSignature(elements: string[]): string[] {
   if (elements.length < 9 || elements.length > 600 || elements[0] !== '0x2') {
     throw new Error('Invalid setup signature');

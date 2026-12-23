@@ -4,7 +4,8 @@ import { Args, Context, Field, ID, InputType, Int, Mutation, ObjectType, Query, 
 import type { Pool } from 'pg';
 import { withUserTx } from '@obiba/db';
 import {
-  hexEquals, savingsKeyAuthorization, savingsWebAuthnSignature, STARKNET_SEPOLIA_CHAIN_ID, Strk20AgentClient,
+  hexEquals, savingsKeyAuthorization, savingsOperationSignature, savingsWebAuthnSignature,
+  STARKNET_SEPOLIA_CHAIN_ID, Strk20AgentClient,
   validateAssetAmount, type TrackedDeposit,
 } from '@obiba/starknet-service';
 import {
@@ -828,7 +829,7 @@ export class StarknetResolver {
   ): Promise<boolean> {
     const { uid } = identityOf(req);
     if (!/^0x[0-9a-fA-F]{1,64}$/.test(input.digest)) throw appError('BAD_INPUT', 'digest');
-    const signature = savingsWebAuthnSignature(input.signature);
+    const signature = savingsOperationSignature(input.signature);
     const { accepted } = await this.strk20Agent().approve(uid, input.digest, signature);
     return accepted === true;
   }
