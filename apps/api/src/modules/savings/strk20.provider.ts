@@ -307,6 +307,12 @@ export class Strk20SavingsProvider implements ConfidentialSavingsProvider {
     return route(true, null, found.savings_account_id);
   }
 
+  async endSession(ctx: SavingsContext): Promise<boolean> {
+    if (!this.live()) return false;
+    const released = await this.starknet.releaseSavingsKeys(ctx.uid).catch(() => 0);
+    return released > 0;
+  }
+
   async prepareOperation(
     ctx: SavingsContext,
     account: SavingsAccountDescriptor,

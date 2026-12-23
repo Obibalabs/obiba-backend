@@ -17,6 +17,7 @@ import { IdTokenVerifier } from '../security/identity';
 import { identityOf, type ObibaRequest } from '../security/request';
 import { standardAccount } from './money-account';
 import { activeAccount } from './payments.resolver';
+import { StarknetBackendService } from './starknet.service';
 import { tokensToEnable, usdcContracts } from './tokens';
 
 const GAS: Record<string, bigint> = {
@@ -151,6 +152,7 @@ export class SigningResolver {
     private readonly guardian: GuardianClient,
     private readonly identity: IdTokenVerifier,
     private readonly audit: AuditService,
+    private readonly starknet: StarknetBackendService,
     @Optional() @Inject(REDIS) private readonly redis?: Redis,
   ) {}
 
@@ -356,6 +358,7 @@ export class SigningResolver {
     } catch {
       throw appError('SERVICE_PAUSED');
     }
+    await this.starknet.releaseSavingsKeys(uid).catch(() => 0);
     await this.audit.record({ actor: uid, action: 'session.revoke_all', outcome: 'ALLOWED', requestId: req.requestId });
     return true;
   }

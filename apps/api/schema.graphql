@@ -808,6 +808,7 @@ type Mutation {
   discardPayrollDraft(businessId: ID!, draft: PayrollDraftRevision!): Boolean!
   dismissTip(tip: String!): Boolean!
   editEmployeeDetails(businessId: ID!, department: String!, employeeId: ID!, payrollId: String!): Boolean!
+  endSavingsSession: Boolean!
   executeSavingsOperation(operationId: ID!, providerId: String!): Boolean!
   executeStrk20Operation(operationId: ID!): Boolean!
   finishPasskeyRegistration(input: FinishPasskeyRegistrationInput!): AccountCall!

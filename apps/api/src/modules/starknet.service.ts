@@ -4,6 +4,7 @@ import {
   CIRCLE_SEPOLIA_USDC,
   PgStarknetStore,
   RpcStarknetClient,
+  Strk20AgentClient,
   STARKNET_SEPOLIA_CHAIN_ID,
   StarknetAccountService,
   StarknetComplianceService,
@@ -28,11 +29,16 @@ export class StarknetBackendService {
   readonly deposits: StarknetDepositTracking | null;
   readonly reconciler: StarknetReconciler | null;
   readonly compliance: StarknetComplianceService | null;
+  private readonly agentUrl: string | null;
+  private readonly agentToken: string | null;
+  private agentClient: Strk20AgentClient | null = null;
 
   constructor(
     @Inject(PG_POOL) pool: Pool,
     @Inject(APP_CONFIG) @Optional() appConfig?: AppConfig,
   ) {
+    this.agentUrl = appConfig?.STRK20_AGENT_URL ?? null;
+    this.agentToken = appConfig?.STRK20_AGENT_TOKEN ?? null;
     if (
       appConfig?.STARKNET_RPC_URL &&
       appConfig.STARKNET_GATEWAY_CONTRACT &&
@@ -120,6 +126,20 @@ export class StarknetBackendService {
       reconciler: this.reconciler,
       compliance: this.compliance,
     };
+  }
+
+  async releaseSavingsKeys(uid: string): Promise<number> {
+    if (!this.enabled || !this.store || !this.agentUrl || !this.agentToken) return 0;
+    const accounts = await this.store.listAccountsByOwner(uid, 'PERSONAL').catch(() => []);
+    if (accounts.length === 0) return 0;
+    this.agentClient ??= new Strk20AgentClient(this.agentUrl, this.agentToken);
+    const client = this.agentClient;
+    const released = await Promise.all(
+      accounts.map((account) =>
+        client.releaseViewingKey(account.smartAccountAddress).then((r) => r.released === true, () => false),
+      ),
+    );
+    return released.filter(Boolean).length;
   }
 
   async healthCheck() {

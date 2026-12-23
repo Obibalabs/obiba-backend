@@ -242,6 +242,7 @@ export interface ConfidentialSavingsProvider {
   executeOperation?(ctx: SavingsContext, operationId: string): Promise<boolean>;
   describeViewingKeyCustody?(ctx: SavingsContext): Promise<SavingsViewingKeyCustody>;
   submitViewingKey?(ctx: SavingsContext, envelope: SavingsViewingKeyEnvelope): Promise<boolean>;
+  endSession?(ctx: SavingsContext): Promise<boolean>;
   reconcile?(ctx: SavingsContext, operationId: string): Promise<SavingsReconciliation>;
 }
 

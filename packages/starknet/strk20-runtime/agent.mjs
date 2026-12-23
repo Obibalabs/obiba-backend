@@ -54,6 +54,7 @@ export async function startStrk20Agent(options) {
       note('key.sealed', {});
       return { accepted: true };
     },
+    'GET /keys': async () => ({ keys: vault.sealed() }),
     'POST /key/release': async (body) => {
       vault.release(String(body.accountAddress ?? ''));
       return { released: true };
@@ -112,7 +113,8 @@ export async function startStrk20Agent(options) {
     if (!route) return reply(404, { error: 'not_found' });
     try {
       const body = req.method === 'GET' ? {} : await readJson(req);
-      if (compatibility && key !== 'GET /approval' && key !== 'POST /approval' && key !== 'POST /approval/deny' && key !== 'POST /key/release') {
+      if (compatibility && key !== 'GET /approval' && key !== 'POST /approval' && key !== 'POST /approval/deny' &&
+          key !== 'POST /key/release' && key !== 'GET /keys') {
         await compatibility.requireCompatible();
       }
       return reply(200, await route(body, url));

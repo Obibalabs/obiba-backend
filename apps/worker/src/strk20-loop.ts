@@ -90,13 +90,55 @@ export class Strk20WorkerLoop {
        order by o.account_id, o.updated_at desc
        limit 20`,
     );
+    await this.releaseRevokedKeys();
+    const unlocked = await this.unlockedAccounts(rows.map((row) => row.account_id));
+    const queue = [...rows, ...unlocked.filter((row) => !rows.some((seen) => seen.account_id === row.account_id))];
     let refreshed = 0;
-    for (const row of rows) {
+    for (const row of queue) {
       const done = await this.agent
         .refresh(row.account_id, row.owner_uid, BigInt(row.max_pool_fee))
         .then(() => true, () => false);
       if (done) refreshed += 1;
     }
     return refreshed;
+  }
+
+  private async releaseRevokedKeys(): Promise<void> {
+    const sealed = await this.agent.sealedViewingKeys().then((r) => r.keys, () => []);
+    if (sealed.length === 0) return;
+    const addresses = sealed.map((key) => key.accountAddress);
+    const { rows } = await this.pool.query<{ smart_account_address: string }>(
+      `select a.smart_account_address from starknet.accounts a
+       where a.smart_account_address = any($1::text[]) and a.status = 'ACTIVE' and not a.frozen`,
+      [addresses],
+    );
+    const live = new Set(rows.map((row) => row.smart_account_address.toLowerCase()));
+    for (const address of addresses) {
+      if (live.has(address.toLowerCase())) continue;
+      await this.agent.releaseViewingKey(address).catch(() => undefined);
+      this.log.info({ event: 'strk20.key.revoked' }, 'strk20 viewing key released');
+    }
+  }
+
+  private async unlockedAccounts(
+    skip: readonly string[],
+  ): Promise<Array<{ account_id: string; owner_uid: string; max_pool_fee: string }>> {
+    const sealed = await this.agent.sealedViewingKeys().then((r) => r.keys, () => []);
+    if (sealed.length === 0) return [];
+    const addresses = sealed.map((key) => key.accountAddress);
+    const { rows } = await this.pool.query<{ account_id: string; owner_uid: string; max_pool_fee: string }>(
+      `select a.id as account_id, a.owner_uid, coalesce(max(o.max_pool_fee)::text, '0') as max_pool_fee
+       from starknet.accounts a
+       left join starknet.strk20_operations o on o.account_id = a.id
+       left join starknet.strk20_note_snapshots s on s.account_id = a.id
+       where a.status = 'ACTIVE' and not a.frozen and a.account_class = 'PERSONAL'
+         and a.smart_account_address = any($1::text[])
+         and not a.id = any($2::uuid[])
+         and (s.account_id is null or s.checked_at < now() - interval '60 seconds')
+       group by a.id, a.owner_uid
+       limit 20`,
+      [addresses, skip],
+    );
+    return rows;
   }
 }

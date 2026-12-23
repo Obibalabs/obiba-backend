@@ -57,6 +57,10 @@ export function createStrk20Vault() {
         secret.fill(0);
       }
     },
+    sealed(): Array<{ accountAddress: string; expiresAt: string }> {
+      expire();
+      return [...entries].map(([address, entry]) => ({ accountAddress: address, expiresAt: new Date(entry.expiresAt).toISOString() }));
+    },
     take(address: string): Uint8Array {
       expire();
       const entry = entries.get(address);

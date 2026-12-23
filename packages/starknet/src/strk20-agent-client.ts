@@ -89,6 +89,10 @@ export class Strk20AgentClient {
     return this.call('POST', 'key/release', { accountAddress });
   }
 
+  sealedViewingKeys(): Promise<{ keys: Array<{ accountAddress: string; expiresAt: string }> }> {
+    return this.call('GET', 'keys');
+  }
+
   approvalChallenge(userId: string): Promise<{ challenge: Strk20ApprovalChallenge | null }> {
     return this.call('GET', 'approval', undefined, { userId });
   }

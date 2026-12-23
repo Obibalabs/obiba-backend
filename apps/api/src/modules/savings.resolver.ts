@@ -515,6 +515,18 @@ export class SavingsResolver {
     });
   }
 
+  @Mutation(() => Boolean)
+  @RateLimit('savings_read')
+  async endSavingsSession(@Context('req') req: ObibaRequest): Promise<boolean> {
+    const ctx = this.context(req);
+    const providers = this.providers.registry.list().filter((p) => typeof p.endSession === 'function');
+    const ended = await Promise.all(providers.map((provider) => provider.endSession!(ctx).catch(() => false)));
+    if (ended.some(Boolean)) {
+      await this.audit.record({ actor: ctx.uid, action: 'savings.session.end', outcome: 'ALLOWED' });
+    }
+    return true;
+  }
+
   @Mutation(() => SavingsOperationView)
   @RateLimit('money')
   async prepareSavingsOperation(
