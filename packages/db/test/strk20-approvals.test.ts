@@ -45,7 +45,16 @@ test('refuses a signature that is not made of field words', async () => {
   await store.open('uid-1', challenge('0x1'), 60_000);
   await expect(store.approve('uid-1', '0x1', [])).rejects.toThrow();
   await expect(store.approve('uid-1', '0x1', ['nope'])).rejects.toThrow();
-  await expect(store.approve('uid-1', '0x1', Array.from({ length: 9 }, () => '0xaa'))).rejects.toThrow();
+  await expect(store.approve('uid-1', '0x1', ['0xAA'])).rejects.toThrow();
+  await expect(store.approve('uid-1', '0x1', Array.from({ length: 1025 }, () => '0xaa'))).rejects.toThrow();
+});
+
+test('takes a passkey signature, which carries the authenticator and client data inline', async () => {
+  const store = createStrk20ApprovalStore(db.as.worker);
+  await store.open('uid-1', challenge('0x1'), 60_000);
+  const signature = Array.from({ length: 180 }, (_value, index) => '0x' + (index % 256).toString(16));
+  expect(await store.approve('uid-1', '0x1', signature)).toBe(true);
+  expect(await store.outcome('0x1')).toEqual({ state: 'APPROVED', signature });
 });
 
 test('a decline and an expiry are told apart from a missing request', async () => {
