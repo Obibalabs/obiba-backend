@@ -294,6 +294,8 @@ export class Strk20AutoShieldInput {
   @Field() maxUnits!: string;
   @Field() maxGasFee!: string;
   @Field() maxPoolFee!: string;
+  @Field(() => String, { nullable: true }) dailyUnitsCap?: string | null;
+  @Field(() => Int, { nullable: true }) authorizedDays?: number | null;
 }
 
 @ObjectType()
@@ -302,6 +304,9 @@ export class Strk20AutoShieldView {
   @Field() minUnits!: string;
   @Field() maxUnits!: string;
   @Field(() => Int) pendingCount!: number;
+  @Field(() => String, { nullable: true }) authorizedUntil!: string | null;
+  @Field() dailyUnitsCap!: string;
+  @Field() spentToday!: string;
 }
 
 @Resolver()
@@ -894,11 +899,17 @@ export class StarknetResolver {
       if (!/^\d{1,38}$/.test(value)) throw appError('BAD_INPUT', 'minUnits');
     }
     if (BigInt(input.minUnits) <= 0n || BigInt(input.maxUnits) < BigInt(input.minUnits)) throw appError('BAD_INPUT', 'minUnits');
+    if (input.enabled && (typeof input.dailyUnitsCap !== 'string' || !/^\d{1,38}$/.test(input.dailyUnitsCap) ||
+        BigInt(input.dailyUnitsCap) < BigInt(input.maxUnits) || !Number.isInteger(input.authorizedDays) ||
+        input.authorizedDays! < 1 || input.authorizedDays! > 365)) {
+      throw appError('BAD_INPUT', 'dailyUnitsCap');
+    }
     const account = await this.strk20Account(uid, input.accountId);
     const saved = await withUserTx(this.pool, uid, async (client) => {
       const { rows: [row] } = await client.query<{ saved: boolean }>(
-        'select starknet.set_strk20_auto_shield($1, $2, $3, $4, $5, $6) as saved',
-        [account.id, input.enabled, input.minUnits, input.maxUnits, input.maxGasFee, input.maxPoolFee],
+        'select starknet.set_strk20_auto_shield($1, $2, $3, $4, $5, $6, $7, $8) as saved',
+        [account.id, input.enabled, input.minUnits, input.maxUnits, input.maxGasFee, input.maxPoolFee,
+          input.enabled ? input.dailyUnitsCap : null, input.enabled ? input.authorizedDays : null],
       );
       return row?.saved === true;
     });
@@ -920,6 +931,7 @@ export class StarknetResolver {
     return withUserTx(this.pool, uid, async (client) => {
       const { rows: [row] } = await client.query<{
         auto_shield: boolean; min_units: string; max_units: string; pending_count: number;
+        authorized_until: Date | null; daily_units_cap: string; spent_today: string;
       }>('select * from starknet.strk20_auto_shield_state($1)', [accountId]);
       if (!row) throw appError('NOT_FOUND', 'accountId');
       return {
@@ -927,6 +939,9 @@ export class StarknetResolver {
         minUnits: row.min_units,
         maxUnits: row.max_units,
         pendingCount: row.pending_count,
+        authorizedUntil: row.authorized_until === null ? null : row.authorized_until.toISOString(),
+        dailyUnitsCap: row.daily_units_cap,
+        spentToday: row.spent_today,
       };
     });
   }

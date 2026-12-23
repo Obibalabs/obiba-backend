@@ -2531,6 +2531,8 @@ type Strk20ApprovalView {
 
 input Strk20AutoShieldInput {
   accountId: ID!
+  authorizedDays: Int
+  dailyUnitsCap: String
   enabled: Boolean!
   maxGasFee: String!
   maxPoolFee: String!
@@ -2539,10 +2541,13 @@ input Strk20AutoShieldInput {
 }
 
 type Strk20AutoShieldView {
+  authorizedUntil: String
   autoShield: Boolean!
+  dailyUnitsCap: String!
   maxUnits: String!
   minUnits: String!
   pendingCount: Int!
+  spentToday: String!
 }
 
 type Strk20CustodyView {

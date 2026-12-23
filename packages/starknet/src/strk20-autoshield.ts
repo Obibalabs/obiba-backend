@@ -30,7 +30,7 @@ export class Strk20AutoShield {
        join starknet.accounts a on a.id = d.account_id and a.account_class = 'PERSONAL'
          and a.status = 'ACTIVE' and not a.frozen and a.passkey_enabled and a.asset_contract = $1
        join starknet.strk20_savings_settings s on s.account_id = a.id and s.auto_shield
-         and s.authorized_at is not null
+         and s.authorized_at is not null and s.authorized_until > now()
        join identity.passkeys k on k.id = s.authorized_passkey_id and k.uid = a.owner_uid and k.status = 'active'
        where d.mode = 'PUBLIC_ONLY' and d.status = 'COMPLETED' and d.completed_at is not null
          and d.amount_units >= s.min_units and d.amount_units <= s.max_units
@@ -44,10 +44,17 @@ export class Strk20AutoShield {
     const { rows } = await this.db.query<Strk20AutoShieldRow>(
       `with candidates as (
          select q.deposit_id, q.account_id, q.updated_at from starknet.strk20_autoshield_queue q
+         join starknet.strk20_savings_settings s on s.account_id = q.account_id and s.auto_shield
+           and s.authorized_until > now()
          where q.state = 'PENDING' and q.attempts < 10
            and not exists (
              select 1 from starknet.strk20_operations o
              where o.account_id = q.account_id and o.state in ('PREPARED', 'SUBMISSION_UNKNOWN', 'SUBMITTED'))
+           and q.amount_units + coalesce((
+             select sum(o.amount_units) from starknet.strk20_operations o
+             where o.account_id = q.account_id and o.direction = 'SHIELD'
+               and o.state in ('PREPARED', 'SUBMISSION_UNKNOWN', 'SUBMITTED', 'RECONCILED')
+               and o.created_at >= date_trunc('day', now())), 0) <= s.daily_units_cap
          order by q.updated_at, q.deposit_id limit $1 for update skip locked
        ), claimed as (
          select distinct on (account_id) deposit_id from candidates order by account_id, updated_at, deposit_id

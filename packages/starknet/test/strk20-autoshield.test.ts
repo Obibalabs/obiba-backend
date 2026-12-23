@@ -24,15 +24,20 @@ describePg('STRK20 automatic shielding on Savings funding', () => {
     return id;
   };
 
-  const settings = async (enabled: boolean, min = 1_000_000n, max = 100_000_000n) => {
+  const settings = async (enabled: boolean, min = 1_000_000n, max = 100_000_000n,
+    options: { days?: number; daily?: bigint } = {}) => {
+    const days = options.days ?? 90;
+    const daily = options.daily ?? max;
     await admin.query(
       `insert into starknet.strk20_savings_settings(account_id, auto_shield, min_units, max_units, max_gas_fee, max_pool_fee,
-         authorized_at, authorized_passkey_id)
-       values ($1,$2,$3,$4,1000,100, case when $2 then now() end, case when $2 then $5::uuid end)
+         authorized_at, authorized_passkey_id, authorized_until, daily_units_cap)
+       values ($1,$2,$3,$4,1000,100, case when $2 then now() end, case when $2 then $5::uuid end,
+         case when $2 then now() + make_interval(days => $6::int) end, case when $2 then $7::numeric end)
        on conflict (account_id) do update set auto_shield = excluded.auto_shield, min_units = excluded.min_units,
          max_units = excluded.max_units, authorized_at = excluded.authorized_at,
-         authorized_passkey_id = excluded.authorized_passkey_id`,
-      [account, enabled, String(min), String(max), passkey],
+         authorized_passkey_id = excluded.authorized_passkey_id, authorized_until = excluded.authorized_until,
+         daily_units_cap = excluded.daily_units_cap`,
+      [account, enabled, String(min), String(max), passkey, days, String(daily)],
     );
   };
 
@@ -164,5 +169,50 @@ describePg('STRK20 automatic shielding on Savings funding', () => {
     const [row] = (await admin.query('select attempts, state from starknet.strk20_autoshield_queue')).rows;
     expect(Number(row.attempts)).toBe(10);
     expect(row.state).toBe('PENDING');
+  });
+  test('does not queue a deposit once the authorization has expired', async () => {
+    await settings(true, 1_000_000n, 100_000_000n, { days: 1 });
+    await deposit(5_000_000n);
+    expect(await autoShield.enqueue()).toBe(1);
+    await admin.query('truncate starknet.strk20_autoshield_queue');
+    await admin.query(`update starknet.strk20_savings_settings set authorized_until = now() - interval '1 second'`);
+    expect(await autoShield.enqueue()).toBe(0);
+  });
+
+  test('does not claim a queued deposit once the authorization has expired', async () => {
+    await settings(true);
+    await deposit(5_000_000n);
+    expect(await autoShield.enqueue()).toBe(1);
+    await admin.query(`update starknet.strk20_savings_settings set authorized_until = now() - interval '1 second'`);
+    expect(await autoShield.claim()).toHaveLength(0);
+  });
+
+  test('holds a deposit that would pass the daily cap', async () => {
+    await settings(true, 1_000_000n, 5_000_000n, { daily: 6_000_000n });
+    await deposit(5_000_000n);
+    expect(await autoShield.enqueue()).toBe(1);
+    const spent = randomUUID();
+    await admin.query(
+      `insert into starknet.strk20_operations(id, account_id, request_key, direction, amount_units,
+         max_gas_fee, max_pool_fee, reservation_expires_at, state, transaction_hash)
+       values ($1,$2,$3,'SHIELD',$4,1000,100, now() + interval '5 minutes', 'RECONCILED', '0xcafe')`,
+      [spent, account, randomUUID(), '2000000'],
+    );
+    expect(await autoShield.claim()).toHaveLength(0);
+    const [row] = (await admin.query('select attempts, state from starknet.strk20_autoshield_queue')).rows;
+    expect(Number(row.attempts)).toBe(0);
+    expect(row.state).toBe('PENDING');
+    await admin.query('update starknet.strk20_savings_settings set daily_units_cap = 50000000');
+    expect(await autoShield.claim()).toHaveLength(1);
+  });
+  test('never queues the same deposit twice', async () => {
+    await settings(true);
+    const id = await deposit(5_000_000n);
+    expect(await autoShield.enqueue()).toBe(1);
+    expect(await autoShield.enqueue()).toBe(0);
+    await admin.query(`update starknet.strk20_autoshield_queue set state = 'SETTLED', operation_id = null where deposit_id = $1`, [id])
+      .catch(() => admin.query(`update starknet.strk20_autoshield_queue set state = 'SKIPPED', skip_reason = 'done' where deposit_id = $1`, [id]));
+    expect(await autoShield.enqueue()).toBe(0);
+    expect(await autoShield.claim()).toHaveLength(0);
   });
 });

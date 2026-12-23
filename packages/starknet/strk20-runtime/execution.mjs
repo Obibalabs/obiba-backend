@@ -3,8 +3,9 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import service from '../dist/index.js';
 
-const { authorizeStrk20Invoke, CIRCLE_SEPOLIA_USDC, prepareStrk20Allowance, prepareStrk20ProofInvoke, prepareStrk20Submission,
-  STRK20_SEPOLIA, STARKNET_SEPOLIA_CHAIN_ID, strk20Felt, strk20InvokeDigest, STRK20_VIEWING_KEY_LIMIT } = service;
+const { assertStrk20Shield, authorizeStrk20Invoke, CIRCLE_SEPOLIA_USDC, prepareStrk20Allowance, prepareStrk20ProofInvoke,
+  prepareStrk20Submission, STRK20_SEPOLIA, STARKNET_SEPOLIA_CHAIN_ID, strk20Felt, strk20InvokeDigest,
+  strk20NextNoteIndex, strk20SelfChannelKey, STRK20_VIEWING_KEY_LIMIT } = service;
 const asset = strk20Felt(CIRCLE_SEPOLIA_USDC.address);
 const felt = (value) => strk20Felt('0x' + BigInt(value).toString(16));
 const preimage = (tx) => ({ senderAddress: tx.sender_address, calldata: tx.calldata, nonce: tx.nonce,
@@ -109,6 +110,15 @@ export async function loadStrk20Execution(sdkDirectory) {
       const { callAndProof } = await transfers.executeWithInvocation(compiled, { block_hash: block.hash });
       const { call, proof } = callAndProof;
       if (strk20Felt(call.contractAddress) !== pool || call.entrypoint !== 'apply_actions') throw new Error('Invalid STRK20 pool call');
+      if (intent.direction === 'SHIELD') {
+        const viewingKey = felt('0x' + key.toString(16));
+        const channelKey = strk20SelfChannelKey(sendingAccount, viewingKey);
+        const noteIndexFrom = await strk20NextNoteIndex(
+          async (noteId) => (await discoveryProvider.get_note(noteId)).token, channelKey, asset);
+        const decision = assertStrk20Shield(call.calldata.map(felt), { account: sendingAccount, token: asset,
+          viewingKey, maxUnits: amount, noteIndexFrom, noteIndexLookahead: 8 });
+        if (decision.amountUnits !== amount) throw new Error('STRK20 shield rejected');
+      }
       const live = await chain.inspectDeployment();
       await chain.verifyProofBlock(block.number, block.hash, intent.maxPoolFee, live);
       const funding = await submission.bounds(sendingAccount, callAndProof);
