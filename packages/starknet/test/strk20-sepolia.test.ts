@@ -231,3 +231,67 @@ test('counts a shielded note once Starknet accepts it, without waiting for L1 se
   expect(strk20NoteReceiptAccepted(noteReceipt({ blockHash: null }), noteCandidate)).toBe(false);
   expect(strk20NoteReceiptAccepted(null, noteCandidate)).toBe(false);
 });
+
+test('reuses governance reads for a short while but checks the pause and the chain every time', async () => {
+  const chain = provider({});
+  const independent = provider({});
+  let now = 1_000;
+  const pool = new Strk20SepoliaPool(chain, independent, configured, async () => undefined, 10_000, () => now);
+
+  await expect(pool.inspectDeployment()).resolves.toMatchObject({ paused: false, poolFeeFri: '0' });
+  const firstReads = chain.callContractAt.mock.calls.length;
+  const firstChainIds = chain.getChainId.mock.calls.length;
+  expect(firstReads).toBe(7);
+
+  now += 1_000;
+  await expect(pool.inspectDeployment()).resolves.toMatchObject({ paused: false });
+  expect(chain.callContractAt.mock.calls.length).toBe(firstReads + 1);
+  expect(chain.getChainId.mock.calls.length).toBe(firstChainIds + 1);
+  expect(chain.callContractAt).toHaveBeenLastCalledWith(
+    configured.address, hash.getSelectorFromName('is_paused'), [], { block_hash: blockHash });
+
+  now += 10_000;
+  await expect(pool.inspectDeployment()).resolves.toMatchObject({ paused: false });
+  expect(chain.callContractAt.mock.calls.length).toBe(firstReads + 1 + 7);
+});
+
+test('still refuses a paused pool and a swapped network while governance reads are cached', async () => {
+  const chain = provider({});
+  const independent = provider({});
+  let now = 1_000;
+  const pool = new Strk20SepoliaPool(chain, independent, configured, async () => undefined, 10_000, () => now);
+  await expect(pool.inspectDeployment()).resolves.toMatchObject({ paused: false });
+
+  now += 1_000;
+  chain.callContractAt.mockResolvedValueOnce(['0x1']);
+  independent.callContractAt.mockResolvedValueOnce(['0x1']);
+  await expect(pool.inspectDeployment()).resolves.toMatchObject({ paused: true });
+
+  now += 1_000;
+  independent.callContractAt.mockResolvedValueOnce(['0x1']);
+  await expect(pool.inspectDeployment()).rejects.toThrow('STRK20 pool state unavailable');
+
+  now += 1_000;
+  independent.getChainId.mockResolvedValueOnce('0x534e5f4d41494e');
+  await expect(pool.inspectDeployment()).rejects.toThrow('STRK20 requires Starknet Sepolia');
+});
+
+test('drops the cached governance reads on demand', async () => {
+  const chain = provider({});
+  const independent = provider({});
+  const pool = new Strk20SepoliaPool(chain, independent, configured, async () => undefined, 10_000, () => 1_000);
+  await pool.inspectDeployment();
+  const reads = chain.callContractAt.mock.calls.length;
+  await pool.inspectDeployment();
+  expect(chain.callContractAt.mock.calls.length).toBe(reads + 1);
+  pool.forgetPoolSettings();
+  await pool.inspectDeployment();
+  expect(chain.callContractAt.mock.calls.length).toBe(reads + 1 + 7);
+});
+
+test('refuses a cache window that is not a sane duration', () => {
+  const chain = provider({});
+  const independent = provider({});
+  expect(() => new Strk20SepoliaPool(chain, independent, configured, async () => undefined, -1)).toThrow('Invalid STRK20 pool cache');
+  expect(() => new Strk20SepoliaPool(chain, independent, configured, async () => undefined, 120_000)).toThrow('Invalid STRK20 pool cache');
+});

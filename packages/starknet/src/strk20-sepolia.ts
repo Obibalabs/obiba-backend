@@ -54,19 +54,68 @@ function sameEvents(left: StarknetReceiptEvent[], right: StarknetReceiptEvent[])
   });
 }
 
+export interface Strk20PoolSettings {
+  version: string;
+  auditorKeyConfigured: boolean;
+  screeningKeyConfigured: boolean;
+  proofValidityBlocks: string;
+  upgradeDelay: string;
+  poolFeeFri: string;
+}
+
 export class Strk20SepoliaPool {
+  private settings: { readAt: number; values: Strk20PoolSettings } | null = null;
+
   constructor(
     private readonly chain: Strk20Chain,
     private readonly verifier: Strk20Chain,
     private readonly pool: Strk20Pool,
     private readonly wait: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    private readonly settingsTtlMs = 10_000,
+    private readonly now: () => number = () => Date.now(),
   ) {
     if (chain === verifier) throw new Error('STRK20 requires independent RPC providers');
+    if (!Number.isFinite(settingsTtlMs) || settingsTtlMs < 0 || settingsTtlMs > 60_000) {
+      throw new Error('Invalid STRK20 pool cache');
+    }
   }
 
   private async requireSepolia(): Promise<void> {
     const chainIds = await Promise.all([this.chain.getChainId(), this.verifier.getChainId()]);
     if (!chainIds.every((id) => hexEquals(id, STARKNET_SEPOLIA_CHAIN_ID))) throw new Error('STRK20 requires Starknet Sepolia');
+  }
+
+  private async readPaused(blockHash: string): Promise<boolean> {
+    const paused = await this.readFelt('is_paused', [], blockHash);
+    if (paused !== '0x0' && paused !== '0x1') throw new Error('STRK20 pool state unavailable');
+    return paused === '0x1';
+  }
+
+  private async readSettings(blockHash: string): Promise<Strk20PoolSettings> {
+    const cached = this.settings;
+    if (cached !== null && this.now() - cached.readAt < this.settingsTtlMs) return cached.values;
+    const [version, auditorKey, screenerKey, proofValidityBlocks, upgradeDelay, poolFee] = await Promise.all([
+      this.readFelt('get_version', [], blockHash),
+      this.readFelt('get_auditor_public_key', [], blockHash),
+      this.readFelt('get_screener_public_key', [], blockHash),
+      this.readFelt('get_proof_validity_blocks', [], blockHash),
+      this.readFelt('get_upgrade_delay', [], blockHash),
+      this.readFelt('get_fee_amount', [], blockHash),
+    ]);
+    const values: Strk20PoolSettings = {
+      version,
+      auditorKeyConfigured: auditorKey !== '0x0',
+      screeningKeyConfigured: screenerKey !== '0x0',
+      proofValidityBlocks: BigInt(proofValidityBlocks).toString(),
+      upgradeDelay: BigInt(upgradeDelay).toString(),
+      poolFeeFri: BigInt(poolFee).toString(),
+    };
+    this.settings = { readAt: this.now(), values };
+    return values;
+  }
+
+  forgetPoolSettings(): void {
+    this.settings = null;
   }
 
   private async sharedHead(): Promise<{ blockNumber: number; blockHash: string }> {
@@ -90,21 +139,10 @@ export class Strk20SepoliaPool {
   async inspectDeployment() {
     await this.requireSepolia();
     const { blockNumber, blockHash } = await this.sharedHead();
-    const [version, auditorKey, screenerKey, proofValidityBlocks, paused, upgradeDelay, poolFee] = await Promise.all([
-      this.readFelt('get_version', [], blockHash),
-      this.readFelt('get_auditor_public_key', [], blockHash),
-      this.readFelt('get_screener_public_key', [], blockHash),
-      this.readFelt('get_proof_validity_blocks', [], blockHash),
-      this.readFelt('is_paused', [], blockHash),
-      this.readFelt('get_upgrade_delay', [], blockHash),
-      this.readFelt('get_fee_amount', [], blockHash),
-    ]);
-    if (paused !== '0x0' && paused !== '0x1') throw new Error('STRK20 pool state unavailable');
+    const [settings, paused] = await Promise.all([this.readSettings(blockHash), this.readPaused(blockHash)]);
     return {
-      chainId: STARKNET_SEPOLIA_CHAIN_ID, poolAddress: this.pool.address, classHash: this.pool.classHash, blockNumber, blockHash, version,
-      auditorKeyConfigured: auditorKey !== '0x0', screeningKeyConfigured: screenerKey !== '0x0',
-      proofValidityBlocks: BigInt(proofValidityBlocks).toString(), paused: paused === '0x1',
-      upgradeDelay: BigInt(upgradeDelay).toString(), poolFeeFri: BigInt(poolFee).toString(),
+      chainId: STARKNET_SEPOLIA_CHAIN_ID, poolAddress: this.pool.address, classHash: this.pool.classHash,
+      blockNumber, blockHash, paused, ...settings,
     };
   }
 
