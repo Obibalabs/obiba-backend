@@ -167,6 +167,18 @@ describePg('STRK20 PostgreSQL reservations', () => {
     await expect(app.query('select * from starknet.strk20_notes')).rejects.toMatchObject({ code: '42501' });
   });
 
+  test('reports when a submission reached L2 so discovery can start without waiting for the worker', async () => {
+    const reserved = await db.reserve(intent({ direction: 'SHIELD', amountUnits: 400n, recipientId: undefined }), block);
+    expect(await db.l2ConfirmedAt(reserved.id)).toBeNull();
+    await admin.query(
+      `update starknet.strk20_operations set state = 'SUBMITTED', transaction_hash = '0x99', l2_confirmed_at = now() where id = $1`,
+      [reserved.id],
+    );
+    const confirmed = await db.l2ConfirmedAt(reserved.id);
+    expect(confirmed).toBeInstanceOf(Date);
+    expect(await db.l2ConfirmedAt(randomUUID())).toBeNull();
+  });
+
   test('denies immature, unverified or reorged note funds', async () => {
     await expect(db.reserve(intent({ amountUnits: 701n }), block)).rejects.toThrow('Insufficient verified');
     await expect(db.reserve(intent(), { ...block, hash: '0xbbb' })).rejects.toThrow('Insufficient verified');

@@ -13,6 +13,8 @@ export async function createStrk20SavingsRuntime(config) {
     compilerEndpoint, compilerAuthorize, compilerTrustedHosts = [], viewingKey, passkeyApproval, screener = null } = config;
   const proofBlockWaitMs = config.proofBlockWaitMs ?? 180_000;
   const proofBlockPollMs = config.proofBlockPollMs ?? 15_000;
+  const settleWaitMs = config.settleWaitMs ?? 120_000;
+  const settlePollMs = config.settlePollMs ?? 1_000;
   const pool = config.pool ? strk20Pool(config.pool.address, config.pool.classHash) : resolveStrk20Pool();
   if (screener && strk20Felt(screener.poolAddress) !== pool.address) throw new Error('STRK20 screening unavailable');
   const poolStartBlock = config.poolStartBlock ?? officialPoolStartBlock;
@@ -52,12 +54,36 @@ export async function createStrk20SavingsRuntime(config) {
       if (at > floor) {
         const hash = await peers[0].getBlockHashAt(at);
         if (!hash) throw new Error('STRK20 proof block unavailable');
-        return chain.verifyProofBlock(at, hash, maximumFee);
+        return chain.verifyProofBlock(at, hash, maximumFee, current);
       }
       if (Date.now() >= deadline) throw new Error('STRK20 proof block unavailable');
       await new Promise((resolve) => setTimeout(resolve, proofBlockPollMs));
     }
   }
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  async function settleSubmission({ operationId, accountId, uid, maximumFee, transactionHash }) {
+    const deadline = Date.now() + settleWaitMs;
+    let includedAt = null;
+    while (includedAt === null && Date.now() < deadline) {
+      await wait(settlePollMs);
+      const local = await peers[0].getTransactionReceipt(transactionHash).catch(() => null);
+      if (!local || local.blockNumber === null || local.executionStatus !== 'SUCCEEDED') continue;
+      await operations.reconcile(operationId, chain, discover).catch(() => undefined);
+      const confirmed = await operations.l2ConfirmedAt(operationId).catch(() => null);
+      if (confirmed !== null) includedAt = local.blockNumber;
+    }
+    if (includedAt === null) return false;
+    while (Date.now() < deadline) {
+      const head = await peers[0].getBlockNumber().catch(() => null);
+      if (typeof head === 'number' && head >= includedAt + 10) break;
+      await wait(settlePollMs * 2);
+    }
+    const block = await proofBlock(accountId, maximumFee).catch(() => null);
+    if (block === null) return false;
+    await operations.refreshNotes(accountId, uid, block, discover).catch(() => undefined);
+    return true;
+  }
+
   return {
     async prepare(intent) {
       const block = await proofBlock(intent.accountId, intent.maxPoolFee);
@@ -71,10 +97,15 @@ export async function createStrk20SavingsRuntime(config) {
     async execute(operationId, userId) {
       const { intent, account } = await operations.openExecution(operationId, userId, accountClassHash);
       const block = await proofBlock(intent.accountId, intent.maxPoolFee);
-      return withViewingKey(account.address, (viewingKeyBytes) => execute({ operationId, userId, accountClassHash, viewingKeyBytes,
-        proofBlock: block, discovery, poolStartBlock, chain, prover, operations, privateCompiler, submission, pool, screener,
-        authorize: (challenge) => passkeyApproval(userId, challenge),
+      const result = await withViewingKey(account.address, (viewingKeyBytes) => execute({ operationId, userId, accountClassHash,
+        viewingKeyBytes, proofBlock: block, discovery, poolStartBlock, chain, prover, operations, privateCompiler, submission, pool,
+        screener, authorize: (challenge) => passkeyApproval(userId, challenge),
       }));
+      if (result?.transactionHash) {
+        void settleSubmission({ operationId, accountId: intent.accountId, uid: intent.uid,
+          maximumFee: intent.maxPoolFee, transactionHash: result.transactionHash }).catch(() => undefined);
+      }
+      return result;
     },
     async refresh(accountId, uid, maximumFee) {
       const block = await proofBlock(accountId, maximumFee);

@@ -401,6 +401,13 @@ export class Strk20Operations {
     return floor;
   }
 
+  async l2ConfirmedAt(operationId: string): Promise<Date | null> {
+    const { rows } = await this.db.query<{ l2_confirmed_at: Date | null }>(
+      'select l2_confirmed_at from starknet.strk20_operations where id = $1', [operationId],
+    );
+    return rows[0]?.l2_confirmed_at ?? null;
+  }
+
   async runReconciliationBatch(
     chain: Pick<Strk20SepoliaPool, 'finalizedOperation' | 'verifySettlement'> & Partial<Pick<Strk20SepoliaPool, 'acceptedOperation'>>,
     discover: Discovery,
