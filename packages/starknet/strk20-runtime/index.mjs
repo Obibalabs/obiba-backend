@@ -75,7 +75,7 @@ export async function createStrk20SavingsRuntime(config) {
     if (includedAt === null) return false;
     while (Date.now() < deadline) {
       const head = await peers[0].getBlockNumber().catch(() => null);
-      if (typeof head === 'number' && head >= includedAt + 10) break;
+      if (typeof head === 'number' && head - 10 >= includedAt + 10) break;
       await wait(settlePollMs * 2);
     }
     const block = await proofBlock(accountId, maximumFee).catch(() => null);
