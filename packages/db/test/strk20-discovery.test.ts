@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { pendingStrk20Discovery, revokeStrk20OrphanKeys } from '../../starknet/src/strk20-discovery';
 import { createStrk20KeyStore } from '../../starknet/src/strk20-viewing-keys';
+import { normalizeHex } from '../../starknet/src/assets';
 import { startDb, type Harness } from './harness';
 
 jest.setTimeout(180_000);
@@ -22,7 +23,7 @@ beforeEach(async () => {
 
 async function account(uid: string): Promise<{ id: string; address: string }> {
   const id = randomUUID();
-  const address = '0x' + id.replace(/-/g, '').slice(0, 40);
+  const address = '0x0' + id.replace(/-/g, '').slice(0, 40);
   await db.admin.query(
     `insert into starknet.accounts(id,owner_uid,business_id,account_class,smart_account_address,stark_public_key,
       asset_contract,gateway_contract,ledger_contract,passkey_enabled,can_receive,status,public_balance_units)
@@ -104,7 +105,7 @@ test('revokes and reports the key of an account that is no longer active', async
   const frozen = await withKey('uid-frozen');
   const live = await withKey('uid-live');
   await db.admin.query('update starknet.accounts set frozen = true where id = $1', [frozen.id]);
-  expect(await revokeStrk20OrphanKeys(db.as.worker)).toEqual([frozen.address]);
+  expect(await revokeStrk20OrphanKeys(db.as.worker)).toEqual([normalizeHex(frozen.address)]);
   expect(await revokeStrk20OrphanKeys(db.as.worker)).toEqual([]);
   expect((await pendingStrk20Discovery(db.as.worker)).map((t) => t.accountId)).toEqual([live.id]);
 });

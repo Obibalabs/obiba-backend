@@ -1,0 +1,132 @@
+import { randomUUID } from 'node:crypto';
+import {
+  readStrk20BalanceSnapshot,
+  writeStrk20BalanceSnapshot,
+  type Strk20BalanceSnapshot,
+} from '../../starknet/src/strk20-discovery';
+import { startDb, type Harness } from './harness';
+
+jest.setTimeout(180_000);
+
+let db: Harness;
+let account: string;
+
+beforeAll(async () => {
+  db = await startDb();
+});
+
+afterAll(async () => {
+  await db?.stop();
+});
+
+beforeEach(async () => {
+  await db.admin.query('truncate starknet.accounts cascade');
+  await db.admin.query('truncate indexing.balance_snapshots');
+  account = randomUUID();
+  await db.admin.query(
+    `insert into starknet.accounts(id,owner_uid,business_id,account_class,smart_account_address,stark_public_key,
+      asset_contract,gateway_contract,ledger_contract,passkey_enabled,can_receive,status,public_balance_units)
+      values ($1,'uid-1',null,'PERSONAL',$2,'0x0','0x65','0x66','0x67',true,true,'ACTIVE',0)`,
+    [account, '0x0' + account.replace(/-/g, '').slice(0, 40)],
+  );
+});
+
+async function note(noteId: string, units: bigint, createdBlock: number): Promise<void> {
+  await db.admin.query(
+    `insert into starknet.strk20_notes(note_id, account_id, nullifier, amount_units, created_block, verified_block,
+       verified_block_hash, created_tx_hash)
+     values ($1, $2, $3, $4, $5, 200, '0xabc', $6)`,
+    [noteId, account, noteId + 'f', units.toString(), createdBlock, '0x' + noteId.slice(2).padStart(4, '1')],
+  );
+}
+
+async function scanned(block: number): Promise<void> {
+  await db.admin.query(
+    `insert into starknet.strk20_note_snapshots(account_id, block_number, block_hash)
+     values ($1, $2, '0xabc') on conflict (account_id) do update set block_number = excluded.block_number`,
+    [account, block],
+  );
+}
+
+test('reads nothing until the account has been scanned', async () => {
+  expect(await readStrk20BalanceSnapshot(db.as.worker, account)).toBeNull();
+});
+
+test('separates deep notes from notes that are not deep enough yet', async () => {
+  await scanned(200);
+  await note('0xaa', 1_000_000n, 150);
+  await note('0xbb', 2_500_000n, 195);
+  const snapshot = await readStrk20BalanceSnapshot(db.as.worker, account);
+  expect(snapshot).toMatchObject({
+    ownerUid: 'uid-1',
+    availableUnits: 1_000_000n,
+    pendingUnits: 2_500_000n,
+    confirmedUnits: 1_000_000n,
+    blockNumber: 200,
+    decimals: 6,
+  });
+});
+
+test('counts money waiting in the public account as pending', async () => {
+  await scanned(200);
+  await note('0xaa', 1_000_000n, 150);
+  await db.admin.query('update starknet.accounts set public_balance_units = 400000 where id = $1', [account]);
+  const snapshot = await readStrk20BalanceSnapshot(db.as.worker, account);
+  expect(snapshot!.availableUnits).toBe(1_000_000n);
+  expect(snapshot!.pendingUnits).toBe(400_000n);
+});
+
+test('writes a snapshot, reports the first write as a change and a repeat as none', async () => {
+  await scanned(200);
+  await note('0xaa', 1_000_000n, 150);
+  const snapshot = (await readStrk20BalanceSnapshot(db.as.worker, account))!;
+  expect(await writeStrk20BalanceSnapshot(db.as.worker, snapshot)).toEqual({ written: true, changed: true });
+  expect(await writeStrk20BalanceSnapshot(db.as.worker, snapshot)).toEqual({ written: true, changed: false });
+});
+
+test('reports a change when the balance moves', async () => {
+  await scanned(200);
+  await note('0xaa', 1_000_000n, 150);
+  await writeStrk20BalanceSnapshot(db.as.worker, (await readStrk20BalanceSnapshot(db.as.worker, account))!);
+  await note('0xbb', 3_000_000n, 150);
+  const next = (await readStrk20BalanceSnapshot(db.as.worker, account))!;
+  expect(next.availableUnits).toBe(4_000_000n);
+  expect(await writeStrk20BalanceSnapshot(db.as.worker, next)).toEqual({ written: true, changed: true });
+});
+
+test('never replaces a snapshot with one from an older block', async () => {
+  await scanned(200);
+  await note('0xaa', 1_000_000n, 150);
+  const newer = (await readStrk20BalanceSnapshot(db.as.worker, account))!;
+  await writeStrk20BalanceSnapshot(db.as.worker, newer);
+  const older: Strk20BalanceSnapshot = { ...newer, blockNumber: 150, availableUnits: 0n };
+  expect(await writeStrk20BalanceSnapshot(db.as.worker, older)).toEqual({ written: false, changed: false });
+  const { rows } = await db.admin.query<{ available_units: string; block_number: string }>(
+    'select available_units::text, block_number::text from indexing.balance_snapshots where account_ref = $1', [account]);
+  expect(rows[0]).toEqual({ available_units: '1000000', block_number: '200' });
+});
+
+test('the owner reads their own snapshot and nobody else reads it', async () => {
+  await scanned(200);
+  await note('0xaa', 1_000_000n, 150);
+  await writeStrk20BalanceSnapshot(db.as.worker, (await readStrk20BalanceSnapshot(db.as.worker, account))!);
+  const client = await db.as.app.connect();
+  try {
+    await client.query('begin');
+    await client.query("select set_config('obiba.uid', 'uid-1', true)");
+    const mine = await client.query('select available_units::text from indexing.balance_snapshots where account_ref = $1', [account]);
+    expect(mine.rows[0]).toEqual({ available_units: '1000000' });
+    await client.query("select set_config('obiba.uid', 'uid-2', true)");
+    const theirs = await client.query('select 1 from indexing.balance_snapshots where account_ref = $1', [account]);
+    expect(theirs.rowCount).toBe(0);
+    await client.query('rollback');
+  } finally {
+    client.release();
+  }
+});
+
+test('refuses a snapshot for an account that is not active', async () => {
+  await scanned(200);
+  await db.admin.query('update starknet.accounts set frozen = true where id = $1', [account]);
+  expect(await readStrk20BalanceSnapshot(db.as.worker, account)).toBeNull();
+});

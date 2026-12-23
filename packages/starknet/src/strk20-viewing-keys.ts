@@ -65,7 +65,8 @@ export function createStrk20KeyStore(db: Pool, secret: string | undefined): Strk
           `insert into starknet.strk20_viewing_keys (account_address, account_id, owner_uid, kek_id, sealed, rotated_at, revoked_at)
            select $1, a.id, a.owner_uid, $2, $3, now(), null
              from starknet.accounts a
-            where a.smart_account_address = $1 and a.account_class = 'PERSONAL' and a.status = 'ACTIVE' and not a.frozen
+            where starknet.felt_key(a.smart_account_address) = starknet.felt_key($1)
+              and a.account_class = 'PERSONAL' and a.status = 'ACTIVE' and not a.frozen
            on conflict (account_address) do update
              set account_id = excluded.account_id, owner_uid = excluded.owner_uid, kek_id = excluded.kek_id,
                  sealed = excluded.sealed, rotated_at = now(), revoked_at = null`,

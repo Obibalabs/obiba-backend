@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { createStrk20KeyStore } from '../../starknet/src/strk20-viewing-keys';
+import { normalizeHex } from '../../starknet/src/assets';
 import { startDb, type Harness } from './harness';
 
 jest.setTimeout(180_000);
@@ -8,6 +9,7 @@ const KEK = randomBytes(32).toString('base64');
 let db: Harness;
 let account: string;
 let address: string;
+let stored: string;
 
 beforeAll(async () => {
   db = await startDb();
@@ -20,7 +22,8 @@ afterAll(async () => {
 beforeEach(async () => {
   await db.admin.query('truncate starknet.accounts cascade');
   account = randomUUID();
-  address = '0x' + account.replace(/-/g, '').slice(0, 40);
+  address = '0x0' + account.replace(/-/g, '').slice(0, 40);
+  stored = normalizeHex(address);
   await db.admin.query(
     `insert into starknet.accounts(id,owner_uid,business_id,account_class,smart_account_address,stark_public_key,
       asset_contract,gateway_contract,ledger_contract,passkey_enabled,can_receive,status,public_balance_units)
@@ -36,15 +39,15 @@ test('keeps a viewing key encrypted at rest and reads it back', async () => {
 
   const { rows } = await db.admin.query<{ sealed: Buffer; kek_id: string; owner_uid: string }>(
     'select sealed, kek_id, owner_uid from starknet.strk20_viewing_keys where account_address = $1',
-    [address],
+    [stored],
   );
   expect(rows[0]!.owner_uid).toBe('uid-1');
   expect(rows[0]!.sealed.length).toBe(60);
   expect(rows[0]!.sealed.includes(key)).toBe(false);
 
-  const stored = await store.get(address);
-  expect(Buffer.from(stored!.bytes)).toEqual(key);
-  expect(stored!.accountId).toBe(account);
+  const found = await store.get(address);
+  expect(Buffer.from(found!.bytes)).toEqual(key);
+  expect(found!.accountId).toBe(account);
 });
 
 test('refuses a key for an account that is not an active personal account', async () => {
@@ -62,7 +65,7 @@ test('revoking zeroes the ciphertext and stops serving the key', async () => {
   expect(await store.revoke(address)).toBe(true);
   const { rows } = await db.admin.query<{ sealed: Buffer; revoked_at: Date }>(
     'select sealed, revoked_at from starknet.strk20_viewing_keys where account_address = $1',
-    [address],
+    [stored],
   );
   expect(rows[0]!.sealed.equals(Buffer.alloc(60))).toBe(true);
   expect(rows[0]!.revoked_at).not.toBeNull();
@@ -77,14 +80,14 @@ test('rotating a key replaces it and clears the revocation', async () => {
   const fresh = randomBytes(32);
   expect(await store.put(address, fresh)).toBe(true);
   expect(Buffer.from((await store.get(address))!.bytes)).toEqual(fresh);
-  expect(await store.live()).toEqual([{ accountAddress: address, accountId: account, ownerUid: 'uid-1' }]);
+  expect(await store.live()).toEqual([{ accountAddress: stored, accountId: account, ownerUid: 'uid-1' }]);
 });
 
 test('deleting the account removes the key with it', async () => {
   const store = createStrk20KeyStore(db.as.worker, KEK);
   await store.put(address, randomBytes(32));
   await db.admin.query('delete from starknet.accounts where id = $1', [account]);
-  const { rowCount } = await db.admin.query('select 1 from starknet.strk20_viewing_keys where account_address = $1', [address]);
+  const { rowCount } = await db.admin.query('select 1 from starknet.strk20_viewing_keys where account_address = $1', [stored]);
   expect(rowCount).toBe(0);
 });
 
@@ -102,7 +105,7 @@ test('no customer-facing or ops role can read a sealed key', async () => {
 
 test('the owner can see that a key is stored and nothing more', async () => {
   const store = createStrk20KeyStore(db.as.worker, KEK);
-  await store.put(address, randomBytes(32));
+  expect(await store.put(address, randomBytes(32))).toBe(true);
   const client = await db.as.app.connect();
   try {
     await client.query('begin');

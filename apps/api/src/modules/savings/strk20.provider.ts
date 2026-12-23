@@ -180,15 +180,29 @@ export class Strk20SavingsProvider implements ConfidentialSavingsProvider {
     });
     if (ctx.scope === 'BUSINESS') return unavailable('no_business_account');
     if (!account.accountRef || !UUID.test(account.accountRef)) return unavailable('no_account');
-    const row = await withUserTx(this.pool, ctx.uid, async (client) => {
-      const { rows } = await client.query<{
+    const read = await withUserTx(this.pool, ctx.uid, async (client) => {
+      const live = await client.query<{
         available_units: string | null;
         pending_units: string | null;
         confirmed_units: string | null;
         verified_at: Date | null;
       }>('select * from starknet.strk20_savings_balance_split($1)', [account.accountRef]);
-      return rows[0] ?? null;
+      const first = live.rows[0] ?? null;
+      if (first && first.available_units !== null && first.pending_units !== null) return first;
+      const kept = await client.query<{
+        available_units: string;
+        pending_units: string;
+        confirmed_units: string;
+        verified_at: Date;
+      }>(
+        `select available_units::text, pending_units::text, confirmed_units::text, verified_at
+           from indexing.balance_snapshots
+          where provider_id = 'starknet-strk20' and account_ref = $1 and providers_agreed`,
+        [account.accountRef],
+      );
+      return kept.rows[0] ?? first;
     }).catch(() => null);
+    const row = read;
     if (!row) return unavailable('unreachable');
     if (row.available_units === null || row.pending_units === null) return unavailable('syncing');
     return {

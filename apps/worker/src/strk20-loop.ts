@@ -7,11 +7,14 @@ import {
   Strk20CompatibilityMonitor,
   Strk20NoteIndexer,
   pendingStrk20Discovery,
+  readStrk20BalanceSnapshot,
   revokeStrk20OrphanKeys,
+  writeStrk20BalanceSnapshot,
   strk20Pool,
   type Strk20CompatibilityCheck,
 } from '@obiba/starknet-service';
 import { PgIndexStore, syncChainIndex } from '@obiba/intents';
+import { publishUserEvents, type EventPublisher } from '@obiba/domain';
 
 export interface Strk20LoopConfig {
   agentUrl: string;
@@ -38,7 +41,12 @@ export class Strk20WorkerLoop {
   private readonly discoveryBatch = 50;
   private readonly discoveryLanes = 4;
 
-  constructor(private readonly pool: Pool, cfg: Strk20LoopConfig, private readonly log: Logger) {
+  constructor(
+    private readonly pool: Pool,
+    cfg: Strk20LoopConfig,
+    private readonly log: Logger,
+    private readonly publisher: EventPublisher | null = null,
+  ) {
     this.agent = new Strk20AgentClient(cfg.agentUrl, cfg.agentToken);
     this.autoShield = new Strk20AutoShield(pool);
     this.indexStore = new PgIndexStore(pool);
@@ -118,10 +126,22 @@ export class Strk20WorkerLoop {
         const done = await this.agent
           .refresh(target.accountId, target.ownerUid, target.maxPoolFee)
           .then(() => true, () => false);
-        if (done) refreshed += 1;
+        if (!done) continue;
+        refreshed += 1;
+        await this.publishBalance(target.accountId);
       }
     });
     await Promise.all(lanes);
     return refreshed;
+  }
+
+  private async publishBalance(accountId: string): Promise<void> {
+    const snapshot = await readStrk20BalanceSnapshot(this.pool, accountId).catch(() => null);
+    if (snapshot === null) return;
+    const { changed } = await writeStrk20BalanceSnapshot(this.pool, snapshot).catch(() => ({ changed: false }));
+    if (!changed || this.publisher === null) return;
+    await publishUserEvents(this.publisher, [
+      { uid: snapshot.ownerUid, kind: 'balance', id: snapshot.accountId, status: 'SAVINGS' },
+    ]).catch(() => undefined);
   }
 }

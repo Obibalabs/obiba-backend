@@ -51,3 +51,125 @@ export async function revokeStrk20OrphanKeys(db: Pool): Promise<string[]> {
   );
   return rows.map((row) => row.account_address);
 }
+
+export interface Strk20BalanceSnapshot {
+  accountId: string;
+  ownerUid: string;
+  decimals: number;
+  availableUnits: bigint;
+  pendingUnits: bigint;
+  confirmedUnits: bigint;
+  blockNumber: number;
+  blockHash: string;
+  verifiedAt: string;
+}
+
+const SNAPSHOT_PROVIDER = 'starknet-strk20';
+
+export async function readStrk20BalanceSnapshot(db: Pool, accountId: string): Promise<Strk20BalanceSnapshot | null> {
+  const { rows } = await db.query<{
+    owner_uid: string;
+    available_units: string;
+    pending_units: string;
+    confirmed_units: string;
+    block_number: string;
+    block_hash: string;
+    checked_at: Date;
+  }>(
+    `with acct as (
+       select a.id, a.owner_uid, a.public_balance_units
+         from starknet.accounts a
+        where a.id = $1 and a.account_class = 'PERSONAL' and a.status = 'ACTIVE' and not a.frozen
+     ),
+     snap as (
+       select s.account_id, s.block_number, s.block_hash, s.checked_at
+         from starknet.strk20_note_snapshots s join acct on acct.id = s.account_id
+     ),
+     inflight as (
+       select coalesce(sum(o.amount_units), 0) as units
+         from starknet.strk20_operations o join acct on acct.id = o.account_id
+        where o.direction = 'SHIELD' and o.state in ('SUBMITTED', 'SUBMISSION_UNKNOWN')
+          and o.l2_confirmed_at is not null
+          and not exists (
+            select 1 from starknet.strk20_notes n
+             where n.account_id = o.account_id and n.created_tx_hash = o.transaction_hash)
+     ),
+     scanned as (
+       select coalesce(sum(n.amount_units) filter (where n.created_block <= s.block_number - 10
+                and r.note_id is null and o.id is null), 0) as available,
+              coalesce(sum(n.amount_units) filter (where n.created_block > s.block_number - 10
+                or r.note_id is not null or o.id is not null), 0) as pending,
+              coalesce(sum(n.amount_units) filter (where n.created_block <= s.block_number - 10), 0) as confirmed
+         from snap s
+         left join starknet.strk20_notes n on n.account_id = s.account_id and n.spent_block is null
+             and n.verified_block = s.block_number and n.verified_block_hash = s.block_hash
+         left join starknet.strk20_note_reservations r on r.note_id = n.note_id
+         left join starknet.strk20_operations o on o.transaction_hash = n.created_tx_hash
+             and o.state in ('SUBMISSION_UNKNOWN', 'SUBMITTED') and o.l2_confirmed_at is null
+     )
+     select a.owner_uid,
+            c.available::text as available_units,
+            (c.pending + a.public_balance_units + f.units)::text as pending_units,
+            c.confirmed::text as confirmed_units,
+            s.block_number::text as block_number,
+            s.block_hash,
+            s.checked_at
+       from acct a join snap s on true cross join inflight f cross join scanned c`,
+    [accountId],
+  );
+  const row = rows[0];
+  if (!row) return null;
+  return {
+    accountId,
+    ownerUid: row.owner_uid,
+    decimals: 6,
+    availableUnits: BigInt(row.available_units),
+    pendingUnits: BigInt(row.pending_units),
+    confirmedUnits: BigInt(row.confirmed_units),
+    blockNumber: Number(row.block_number),
+    blockHash: row.block_hash,
+    verifiedAt: row.checked_at.toISOString(),
+  };
+}
+
+export async function writeStrk20BalanceSnapshot(
+  db: Pool,
+  snapshot: Strk20BalanceSnapshot,
+): Promise<{ written: boolean; changed: boolean }> {
+  const { rows } = await db.query<{ written: boolean; changed: boolean }>(
+    `with prior as (
+       select available_units, pending_units, confirmed_units
+         from indexing.balance_snapshots where provider_id = $1 and account_ref = $2
+     ),
+     upsert as (
+       insert into indexing.balance_snapshots (provider_id, account_ref, owner_uid, decimals, available_units,
+         pending_units, confirmed_units, block_number, block_hash, providers_agreed, verified_at)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, true, $10)
+       on conflict (provider_id, account_ref) do update
+         set owner_uid = excluded.owner_uid, decimals = excluded.decimals,
+             available_units = excluded.available_units, pending_units = excluded.pending_units,
+             confirmed_units = excluded.confirmed_units, block_number = excluded.block_number,
+             block_hash = excluded.block_hash, providers_agreed = excluded.providers_agreed,
+             verified_at = excluded.verified_at
+         where indexing.balance_snapshots.block_number <= excluded.block_number
+       returning account_ref
+     )
+     select exists (select 1 from upsert) as written,
+            coalesce((select (available_units, pending_units, confirmed_units)
+                        is distinct from ($5::numeric, $6::numeric, $7::numeric) from prior), true) as changed`,
+    [
+      SNAPSHOT_PROVIDER,
+      snapshot.accountId,
+      snapshot.ownerUid,
+      snapshot.decimals,
+      snapshot.availableUnits.toString(),
+      snapshot.pendingUnits.toString(),
+      snapshot.confirmedUnits.toString(),
+      snapshot.blockNumber,
+      snapshot.blockHash,
+      snapshot.verifiedAt,
+    ],
+  );
+  const row = rows[0];
+  return { written: row?.written === true, changed: row?.written === true && row.changed === true };
+}

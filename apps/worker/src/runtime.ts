@@ -411,6 +411,7 @@ export class WorkerRuntime {
               proverCircuitRevision: cfg.STRK20_PROVER_CIRCUIT_REVISION,
             },
             this.log,
+            this.redis,
           )
         : null;
     this.starknetWithdrawals =
