@@ -35,7 +35,11 @@ async function account(uid: string): Promise<{ id: string; address: string }> {
 
 async function withKey(uid: string): Promise<{ id: string; address: string }> {
   const created = await account(uid);
-  await createStrk20KeyStore(db.as.worker, KEK).put(created.address, randomBytes(32));
+  await db.admin.query(
+    'insert into starknet.strk20_background_sync (account_id, owner_uid, enabled) values ($1, $2, true)',
+    [created.id, uid],
+  );
+  await createStrk20KeyStore(db.as.savings, KEK).put(created.address, randomBytes(32));
   return created;
 }
 
@@ -85,7 +89,7 @@ test('never scans an account with no stored viewing key', async () => {
 
 test('stops scanning once the key is revoked', async () => {
   const held = await withKey('uid-revoked');
-  await createStrk20KeyStore(db.as.worker, KEK).revoke(held.address);
+  await createStrk20KeyStore(db.as.savings, KEK).revoke(held.address);
   expect(await pendingStrk20Discovery(db.as.worker)).toEqual([]);
 });
 

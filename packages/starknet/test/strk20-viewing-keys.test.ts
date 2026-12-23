@@ -43,7 +43,7 @@ function fakeDb() {
         rows.set(address, { account_id: 'acct-1', owner_uid: 'uid-1', kek_id: kekId, sealed: Buffer.from(sealed) });
         return { rowCount: 1, rows: [] };
       }
-      if (text.includes('select account_id, owner_uid, kek_id, sealed')) {
+      if (text.includes('k.account_id, k.owner_uid, k.kek_id, k.sealed')) {
         const row = rows.get(values[0] as string);
         return { rowCount: row ? 1 : 0, rows: row ? [row] : [] };
       }
@@ -52,6 +52,7 @@ function fakeDb() {
         return { rowCount: removed ? 1 : 0, rows: [] };
       }
       if (text.includes('last_used_at = now()')) return { rowCount: 1, rows: [] };
+      if (text.includes('insert into audit.log')) return { rowCount: 1, rows: [] };
       if (text.includes('select k.account_address')) {
         return { rowCount: rows.size, rows: [...rows].map(([account_address, row]) => ({ account_address, ...row })) };
       }

@@ -30,10 +30,14 @@ beforeEach(async () => {
       values ($1,'uid-1',null,'PERSONAL',$2,'0x0','0x65','0x66','0x67',true,true,'ACTIVE',0)`,
     [account, address],
   );
+  await db.admin.query(
+    "insert into starknet.strk20_background_sync (account_id, owner_uid, enabled) values ($1, 'uid-1', true)",
+    [account],
+  );
 });
 
 test('keeps a viewing key encrypted at rest and reads it back', async () => {
-  const store = createStrk20KeyStore(db.as.worker, KEK);
+  const store = createStrk20KeyStore(db.as.savings, KEK);
   const key = randomBytes(32);
   expect(await store.put(address, key)).toBe(true);
 
@@ -51,7 +55,7 @@ test('keeps a viewing key encrypted at rest and reads it back', async () => {
 });
 
 test('refuses a key for an account that is not an active personal account', async () => {
-  const store = createStrk20KeyStore(db.as.worker, KEK);
+  const store = createStrk20KeyStore(db.as.savings, KEK);
   await db.admin.query("update starknet.accounts set frozen = true where id = $1", [account]);
   expect(await store.put(address, randomBytes(32))).toBe(false);
   await db.admin.query("update starknet.accounts set frozen = false, status = 'FROZEN' where id = $1", [account]);
@@ -60,7 +64,7 @@ test('refuses a key for an account that is not an active personal account', asyn
 });
 
 test('revoking zeroes the ciphertext and stops serving the key', async () => {
-  const store = createStrk20KeyStore(db.as.worker, KEK);
+  const store = createStrk20KeyStore(db.as.savings, KEK);
   await store.put(address, randomBytes(32));
   expect(await store.revoke(address)).toBe(true);
   const { rows } = await db.admin.query<{ sealed: Buffer; revoked_at: Date }>(
@@ -74,7 +78,7 @@ test('revoking zeroes the ciphertext and stops serving the key', async () => {
 });
 
 test('rotating a key replaces it and clears the revocation', async () => {
-  const store = createStrk20KeyStore(db.as.worker, KEK);
+  const store = createStrk20KeyStore(db.as.savings, KEK);
   await store.put(address, randomBytes(32));
   await store.revoke(address);
   const fresh = randomBytes(32);
@@ -84,7 +88,7 @@ test('rotating a key replaces it and clears the revocation', async () => {
 });
 
 test('deleting the account removes the key with it', async () => {
-  const store = createStrk20KeyStore(db.as.worker, KEK);
+  const store = createStrk20KeyStore(db.as.savings, KEK);
   await store.put(address, randomBytes(32));
   await db.admin.query('delete from starknet.accounts where id = $1', [account]);
   const { rowCount } = await db.admin.query('select 1 from starknet.strk20_viewing_keys where account_address = $1', [stored]);
@@ -92,19 +96,20 @@ test('deleting the account removes the key with it', async () => {
 });
 
 test('no customer-facing or ops role can read a sealed key', async () => {
-  const store = createStrk20KeyStore(db.as.worker, KEK);
+  const store = createStrk20KeyStore(db.as.savings, KEK);
   await store.put(address, randomBytes(32));
   for (const role of ['app', 'indexer', 'guardian', 'nobody'] as const) {
     await expect(db.as[role].query('select sealed from starknet.strk20_viewing_keys')).rejects.toThrow();
   }
   await expect(db.as.ops.query('select sealed from starknet.strk20_viewing_keys')).rejects.toThrow();
+  await expect(db.as.worker.query('select sealed from starknet.strk20_viewing_keys')).rejects.toThrow();
   const health = await db.as.ops.query('select account_id, kek_id, revoked_at from starknet.strk20_viewing_key_health');
   expect(health.rowCount).toBe(1);
   expect(Object.keys(health.rows[0]!)).not.toContain('sealed');
 });
 
 test('the owner can see that a key is stored and nothing more', async () => {
-  const store = createStrk20KeyStore(db.as.worker, KEK);
+  const store = createStrk20KeyStore(db.as.savings, KEK);
   expect(await store.put(address, randomBytes(32))).toBe(true);
   const client = await db.as.app.connect();
   try {

@@ -17,7 +17,7 @@ export interface Strk20StoredKey {
 export interface Strk20KeyStore {
   readonly kekId: string;
   put(accountAddress: string, bytes: Uint8Array): Promise<boolean>;
-  get(accountAddress: string): Promise<Strk20StoredKey | null>;
+  get(accountAddress: string, reason?: string): Promise<Strk20StoredKey | null>;
   revoke(accountAddress: string): Promise<boolean>;
   live(): Promise<Array<{ accountAddress: string; accountId: string; ownerUid: string }>>;
 }
@@ -65,6 +65,7 @@ export function createStrk20KeyStore(db: Pool, secret: string | undefined): Strk
           `insert into starknet.strk20_viewing_keys (account_address, account_id, owner_uid, kek_id, sealed, rotated_at, revoked_at)
            select $1, a.id, a.owner_uid, $2, $3, now(), null
              from starknet.accounts a
+             join starknet.strk20_background_sync c on c.account_id = a.id and c.enabled
             where starknet.felt_key(a.smart_account_address) = starknet.felt_key($1)
               and a.account_class = 'PERSONAL' and a.status = 'ACTIVE' and not a.frozen
            on conflict (account_address) do update
@@ -77,11 +78,13 @@ export function createStrk20KeyStore(db: Pool, secret: string | undefined): Strk
         sealed.fill(0);
       }
     },
-    async get(accountAddress) {
+    async get(accountAddress, reason = 'discovery') {
       const address = normalizeHex(accountAddress);
       const { rows } = await db.query<{ account_id: string; owner_uid: string; kek_id: string; sealed: Buffer }>(
-        `select account_id, owner_uid, kek_id, sealed from starknet.strk20_viewing_keys
-          where account_address = $1 and revoked_at is null`,
+        `select k.account_id, k.owner_uid, k.kek_id, k.sealed
+           from starknet.strk20_viewing_keys k
+           join starknet.strk20_background_sync c on c.account_id = k.account_id and c.enabled
+          where k.account_address = $1 and k.revoked_at is null`,
         [address],
       );
       const row = rows[0];
@@ -91,6 +94,12 @@ export function createStrk20KeyStore(db: Pool, secret: string | undefined): Strk
       if (stored.length !== current.length || !timingSafeEqual(stored, current)) {
         throw new Error('STRK20 viewing key unavailable');
       }
+      await db.query(
+        `insert into audit.log (actor, action, target, outcome, details)
+         values ('savings-indexer', 'savings.viewing_key.read', $1, 'ALLOWED',
+                 jsonb_build_object('reason', $2::text, 'kekId', $3::text))`,
+        [row.account_id, reason.slice(0, 32), kekId],
+      );
       const bytes = openStrk20ViewingKey(kek, row.sealed);
       await db
         .query('update starknet.strk20_viewing_keys set last_used_at = now() where account_address = $1', [address])

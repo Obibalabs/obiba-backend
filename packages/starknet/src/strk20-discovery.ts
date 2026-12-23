@@ -27,6 +27,7 @@ export async function pendingStrk20Discovery(
               s.checked_at
          from starknet.accounts a
          join starknet.strk20_viewing_keys k on k.account_id = a.id and k.revoked_at is null
+         join starknet.strk20_background_sync c on c.account_id = a.id and c.enabled
          left join starknet.strk20_operations o on o.account_id = a.id
          left join starknet.strk20_note_snapshots s on s.account_id = a.id
         where a.status = 'ACTIVE' and not a.frozen and a.account_class = 'PERSONAL'
@@ -68,7 +69,9 @@ export async function revokeStrk20OrphanKeys(db: Pool): Promise<string[]> {
         set sealed = decode(repeat('00', 60), 'hex'), revoked_at = now()
        from starknet.accounts a
       where a.id = k.account_id and k.revoked_at is null
-        and (a.status <> 'ACTIVE' or a.frozen or a.account_class <> 'PERSONAL')
+        and (a.status <> 'ACTIVE' or a.frozen or a.account_class <> 'PERSONAL'
+             or not exists (select 1 from starknet.strk20_background_sync c
+                             where c.account_id = k.account_id and c.enabled))
      returning k.account_address`,
   );
   return rows.map((row) => row.account_address);

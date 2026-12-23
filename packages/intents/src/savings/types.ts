@@ -216,6 +216,15 @@ export interface SavingsAuthorizationInput {
   signature: readonly string[];
 }
 
+export interface SavingsBackgroundSync {
+  providerId: string;
+  supported: boolean;
+  enabled: boolean;
+  decidedAt: string | null;
+  keyStored: boolean;
+  unavailableReason: string | null;
+}
+
 export type SavingsReconciliation =
   | { reconciled: true; operationId: string; state: SavingsOperationState; txRef: string | null }
   | { reconciled: false; operationId: string; retryable: boolean; reason: string };
@@ -243,6 +252,8 @@ export interface ConfidentialSavingsProvider {
   describeViewingKeyCustody?(ctx: SavingsContext): Promise<SavingsViewingKeyCustody>;
   submitViewingKey?(ctx: SavingsContext, envelope: SavingsViewingKeyEnvelope): Promise<boolean>;
   endSession?(ctx: SavingsContext): Promise<boolean>;
+  readBackgroundSync?(ctx: SavingsContext): Promise<SavingsBackgroundSync>;
+  setBackgroundSync?(ctx: SavingsContext, enabled: boolean): Promise<boolean>;
   reconcile?(ctx: SavingsContext, operationId: string): Promise<SavingsReconciliation>;
 }
 

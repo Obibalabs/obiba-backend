@@ -129,6 +129,16 @@ export class SavingsCustodyView {
 }
 
 @ObjectType()
+export class SavingsBackgroundSyncView {
+  @Field() providerId!: string;
+  @Field() supported!: boolean;
+  @Field() enabled!: boolean;
+  @Field(() => String, { nullable: true }) decidedAt!: string | null;
+  @Field() keyStored!: boolean;
+  @Field(() => String, { nullable: true }) unavailableReason!: string | null;
+}
+
+@ObjectType()
 export class SavingsOperationView {
   @Field() providerId!: string;
   @Field(() => ID) operationId!: string;
@@ -513,6 +523,45 @@ export class SavingsResolver {
       accountRef: input.accountRef,
       payload: { epk: input.epk, iv: input.iv, ct: input.ct },
     });
+  }
+
+  @Query(() => [SavingsBackgroundSyncView])
+  @RateLimit('savings_read')
+  async savingsBackgroundSync(@Context('req') req: ObibaRequest): Promise<SavingsBackgroundSyncView[]> {
+    const ctx = this.context(req);
+    const providers = this.providers.registry.list().filter((p) => typeof p.readBackgroundSync === 'function');
+    return Promise.all(
+      providers.map(async (provider) => {
+        const read = await provider.readBackgroundSync!(ctx).catch(() => null);
+        return read ?? {
+          providerId: provider.id, supported: false, enabled: false, decidedAt: null,
+          keyStored: false, unavailableReason: 'unreachable',
+        };
+      }),
+    );
+  }
+
+  @Mutation(() => Boolean)
+  @RateLimit('money')
+  async setSavingsBackgroundSync(
+    @Context('req') req: ObibaRequest,
+    @Args('enabled') enabled: boolean,
+  ): Promise<boolean> {
+    const ctx = this.context(req);
+    const providers = this.providers.registry.list().filter((p) => typeof p.setBackgroundSync === 'function');
+    if (providers.length === 0) throw appError('BAD_INPUT', 'enabled');
+    const changed = await Promise.all(
+      providers.map((provider) => provider.setBackgroundSync!(ctx, enabled).catch(() => false)),
+    );
+    if (changed.some(Boolean)) {
+      await this.audit.record({
+        actor: ctx.uid,
+        action: 'savings.background_sync',
+        outcome: 'ALLOWED',
+        details: { enabled },
+      });
+    }
+    return changed.some(Boolean);
   }
 
   @Mutation(() => Boolean)

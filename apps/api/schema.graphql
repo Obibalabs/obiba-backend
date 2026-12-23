@@ -887,6 +887,7 @@ type Mutation {
   setCompensation(businessId: ID!, employeeId: ID!, units: String!): Boolean!
   setPayrollApprovals(approvals: Int!, businessId: ID!): PayrollTerms!
   setPayrollScheduleState(businessId: ID!, state: ScheduleState!, version: Int!): PayrollSchedule!
+  setSavingsBackgroundSync(enabled: Boolean!): Boolean!
   setStrk20AutoShield(input: Strk20AutoShieldInput!): Boolean!
   setTreasury(account: String!, businessId: ID!): Boolean!
   settlePendingPrivatePayment(amountProof: String!, invocation: InvocationInput!, paymentId: String!): PrivatePayment!
@@ -1804,6 +1805,7 @@ type Query {
   sandboxOps(first: Int! = 20): [SandboxReceiptView!]!
   sandboxQuote(input: SandboxRequestInput!): SandboxQuoteView!
   savingsAccount(businessId: ID): SavingsAccountView!
+  savingsBackgroundSync: [SavingsBackgroundSyncView!]!
   savingsBalance: SavingsBalanceView!
   savingsDelivery(businessId: ID!, limit: Int! = 25): SavingsDeliveryView!
   savingsHistory(limit: Int! = 25): [SavingsActivityView!]!
@@ -2160,6 +2162,15 @@ type SavingsActivityView {
   state: String!
   txRef: String
   verb: String!
+}
+
+type SavingsBackgroundSyncView {
+  decidedAt: String
+  enabled: Boolean!
+  keyStored: Boolean!
+  providerId: String!
+  supported: Boolean!
+  unavailableReason: String
 }
 
 type SavingsBalanceSourceView {

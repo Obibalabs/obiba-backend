@@ -4,6 +4,7 @@ import type {
   SavingsAccountDescriptor,
   SavingsAuthorizationChallenge,
   SavingsAuthorizationInput,
+  SavingsBackgroundSync,
   SavingsBalance,
   SavingsContext,
   SavingsHistoryEntry,
@@ -325,6 +326,51 @@ export class Strk20SavingsProvider implements ConfidentialSavingsProvider {
     if (!this.live()) return false;
     const released = await this.starknet.releaseSavingsKeys(ctx.uid).catch(() => 0);
     return released > 0;
+  }
+
+  async readBackgroundSync(ctx: SavingsContext): Promise<SavingsBackgroundSync> {
+    const unavailable = (reason: string): SavingsBackgroundSync => ({
+      providerId: this.id, supported: false, enabled: false, decidedAt: null, keyStored: false, unavailableReason: reason,
+    });
+    if (ctx.scope === 'BUSINESS') return unavailable('no_business_account');
+    const account = await this.describeAccount(ctx);
+    if (!account.accountRef || !UUID.test(account.accountRef)) return unavailable('no_account');
+    const read = await withUserTx(this.pool, ctx.uid, async (client) => {
+      const [sync, key] = await Promise.all([
+        client.query<{ enabled: boolean; decided_at: Date }>(
+          'select enabled, decided_at from starknet.strk20_background_sync where account_id = $1',
+          [account.accountRef],
+        ),
+        client.query<{ stored: boolean }>('select stored from starknet.strk20_viewing_key_state($1)', [account.accountRef]),
+      ]);
+      return { sync: sync.rows[0] ?? null, stored: key.rows[0]?.stored === true };
+    }).catch(() => null);
+    if (!read) return unavailable('unreachable');
+    return {
+      providerId: this.id,
+      supported: true,
+      enabled: read.sync?.enabled === true,
+      decidedAt: read.sync?.decided_at.toISOString() ?? null,
+      keyStored: read.stored,
+      unavailableReason: null,
+    };
+  }
+
+  async setBackgroundSync(ctx: SavingsContext, enabled: boolean): Promise<boolean> {
+    if (ctx.scope === 'BUSINESS') return false;
+    const account = await this.describeAccount(ctx);
+    if (!account.accountRef || !UUID.test(account.accountRef)) return false;
+    const changed = await withUserTx(this.pool, ctx.uid, async (client) => {
+      const { rows } = await client.query<{ set_strk20_background_sync: boolean }>(
+        'select starknet.set_strk20_background_sync($1, $2)',
+        [account.accountRef, enabled],
+      );
+      return rows[0]?.set_strk20_background_sync === true;
+    }).catch(() => false);
+    if (changed && !enabled && account.accountAddress) {
+      await this.agent().releaseViewingKey(account.accountAddress).catch(() => undefined);
+    }
+    return changed;
   }
 
   async prepareOperation(
