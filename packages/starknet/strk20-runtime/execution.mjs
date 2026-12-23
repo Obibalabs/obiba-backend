@@ -74,7 +74,7 @@ export async function loadStrk20Execution(sdkDirectory) {
             (message, words) => chain.verifyPasskey(sendingAccount, account.classHash, block.hash, message, words))).signature;
         },
       };
-      const discoveryProvider = await discovery.providerAt(block);
+      const { provider: discoveryProvider, reader: discoveryReader } = await discovery.providerAt(block);
       const transfers = createPrivateTransfers({ account: { address: sendingAccount, signer },
         viewingKeyProvider: { getViewingKey: async () => key }, discoveryProvider, poolContractAddress: pool,
         provingProvider: { getDefaultDetails: async () => defaults,
@@ -114,7 +114,7 @@ export async function loadStrk20Execution(sdkDirectory) {
         const viewingKey = felt('0x' + key.toString(16));
         const channelKey = strk20SelfChannelKey(sendingAccount, viewingKey);
         const noteIndexFrom = await strk20NextNoteIndex(
-          async (noteId) => (await discoveryProvider.get_note(noteId)).token, channelKey, asset);
+          async (noteId) => (await discoveryReader.get_note(noteId)).token, channelKey, asset);
         const decision = assertStrk20Shield(call.calldata.map(felt), { account: sendingAccount, token: asset,
           viewingKey, maxUnits: amount, noteIndexFrom, noteIndexLookahead: 8 });
         if (decision.amountUnits !== amount) throw new Error('STRK20 shield rejected');

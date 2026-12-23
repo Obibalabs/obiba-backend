@@ -56,7 +56,7 @@ export async function loadStrk20Discovery(sdkDirectory, primary, witness, poolCo
       if (exists !== 0n && exists !== 1n) throw new Error('Invalid STRK20 pool response');
       return exists === 1n;
     };
-    const provider = new ContractDiscoveryProvider({
+    const reader = {
       async get_public_key(account) { return (await view('get_public_key', [account], 1))[0]; },
       channel_exists: (id) => readBool('channel_exists', id),
       subchannel_exists: (id) => readBool('subchannel_exists', id),
@@ -82,8 +82,9 @@ export async function loadStrk20Discovery(sdkDirectory, primary, witness, poolCo
         const [packed_value, token] = await view('get_note', [id], 2);
         return { packed_value, token };
       },
-    });
-    return { provider, view, verifyBlock };
+    };
+    const provider = new ContractDiscoveryProvider(reader);
+    return { provider, reader, view, verifyBlock };
   }
 
   async function discover({ accountAddress, viewingKeyBytes, block, poolStartBlock, includeWitness = false }) {
@@ -127,7 +128,10 @@ export async function loadStrk20Discovery(sdkDirectory, primary, witness, poolCo
     }
   }
   const publicDiscovery = (input) => discover({ ...input, includeWitness: false });
-  publicDiscovery.providerAt = async (block) => (await providerAt(block)).provider;
+  publicDiscovery.providerAt = async (block) => {
+    const { provider, reader } = await providerAt(block);
+    return { provider, reader };
+  };
   publicDiscovery.reservedNotes = async (input, noteIds) => {
     const found = await discover({ ...input, includeWitness: true });
     const ids = new Set(noteIds);
