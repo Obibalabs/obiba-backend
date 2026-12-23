@@ -65,6 +65,26 @@ test('allowance uses only the supported asset and pool with the exact authorized
     l2_gas: { max_amount: '0x10', max_price_per_unit: '0x1' } } })).toThrow('fee exceeds');
 });
 
+test('a deposit carries its allowance and the pool call under one signature', () => {
+  const input = { account: '0x123', nonce: '0x4', bounds, maxGasFee: 10n,
+    applyCalldata: ['0x1', '0x2'], proofFacts: facts, proof: 'YWJj', pool };
+  const alone = prepareStrk20Submission(input);
+  const together = prepareStrk20Submission({ ...input, allowance: { asset: 'USDC' as const, allowance: 10n, maximumAllowance: 10n } });
+
+  expect(alone.calldata).toEqual(['0x1', poolAddress, hash.getSelectorFromName('apply_actions'), '0x2', '0x1', '0x2']);
+  expect(together.calldata).toEqual([
+    '0x2',
+    normalizeHex(CIRCLE_SEPOLIA_USDC.address), hash.getSelectorFromName('approve'), '0x3', poolAddress, '0xa', '0x0',
+    poolAddress, hash.getSelectorFromName('apply_actions'), '0x2', '0x1', '0x2',
+  ]);
+  expect(strk20InvokeDigest(together)).not.toBe(strk20InvokeDigest(alone));
+  expect(together.proof_facts).toEqual(alone.proof_facts);
+  expect(() => prepareStrk20Submission({ ...input, allowance: { asset: 'USDC' as const, allowance: 11n, maximumAllowance: 10n } }))
+    .toThrow('allowance');
+  expect(() => prepareStrk20Submission({ ...input, allowance: { asset: 'XLM' as unknown as 'USDC', allowance: 10n, maximumAllowance: 10n } }))
+    .toThrow('allowance');
+});
+
 function fixture(override: (response: any) => void = () => {}) {
   const actions = ['0x1', '0x99'];
   const output = [poolClass, ...actions];

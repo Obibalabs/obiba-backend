@@ -128,7 +128,8 @@ export async function loadStrk20Execution(sdkDirectory) {
       await chain.verifyProofBlock(block.number, block.hash, intent.maxPoolFee, live);
       const funding = await submission.bounds(sendingAccount, callAndProof);
       const tx = prepareStrk20Submission({ account: sendingAccount, nonce: felt(funding.nonce), bounds: funding.bounds,
-        maxGasFee: intent.maxGasFee, applyCalldata: call.calldata.map(felt), proofFacts: proof.proofFacts, proof: proof.data, pool: poolConfig });
+        maxGasFee: intent.maxGasFee, applyCalldata: call.calldata.map(felt), proofFacts: proof.proofFacts, proof: proof.data, pool: poolConfig,
+        ...(intent.direction === 'SHIELD' ? { allowance: { asset: 'USDC', allowance: amount, maximumAllowance: amount } } : {}) });
       const digest = strk20InvokeDigest(tx);
       await operations.recordAuthorization(digest, binding('SUBMIT'));
       const signature = await authorize({ operationId: operation.id, stage: 'SUBMIT', digest,
