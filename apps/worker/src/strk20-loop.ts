@@ -6,14 +6,17 @@ import {
   Strk20AutoShield,
   Strk20CompatibilityMonitor,
   Strk20NoteIndexer,
+  createStrk20ApprovalStore,
   pendingStrk20Discovery,
   readStrk20BalanceSnapshot,
+  releaseStrk20Scan,
   revokeStrk20OrphanKeys,
   writeStrk20BalanceSnapshot,
   strk20Pool,
   type Strk20CompatibilityCheck,
 } from '@obiba/starknet-service';
 import { PgIndexStore, syncChainIndex } from '@obiba/intents';
+import type { Strk20ApprovalStore } from '@obiba/starknet-service';
 import { publishUserEvents, type EventPublisher } from '@obiba/domain';
 
 export interface Strk20LoopConfig {
@@ -36,6 +39,7 @@ export class Strk20WorkerLoop {
   readonly compatibility: Strk20CompatibilityMonitor;
   readonly noteIndexer: Strk20NoteIndexer;
   private readonly indexStore: PgIndexStore;
+  private readonly approvals: Strk20ApprovalStore;
   private compatible: boolean | null = null;
   private tickCount = 0;
   private readonly discoveryBatch = 50;
@@ -50,6 +54,7 @@ export class Strk20WorkerLoop {
     this.agent = new Strk20AgentClient(cfg.agentUrl, cfg.agentToken);
     this.autoShield = new Strk20AutoShield(pool);
     this.indexStore = new PgIndexStore(pool);
+    this.approvals = createStrk20ApprovalStore(pool);
     this.noteIndexer = new Strk20NoteIndexer(
       new RpcStarknetClient(cfg.rpcUrl),
       new RpcStarknetClient(cfg.witnessRpcUrl),
@@ -97,9 +102,10 @@ export class Strk20WorkerLoop {
     const shielded = await this.autoShield.run((intent) => this.agent.prepare(intent));
     const reconciled = await this.agent.reconcile();
     const discovered = await this.discoverNotes();
+    const expired = await this.approvals.expire().catch(() => 0);
     if (shielded.prepared > 0 || shielded.skipped > 0 || reconciled.settled > 0 ||
-        reconciled.superseded > 0 || reconciled.failed > 0 || discovered > 0 || indexed > 0) {
-      this.log.info({ ...shielded, ...reconciled, discovered, indexed }, 'strk20 worker cycle');
+        reconciled.superseded > 0 || reconciled.failed > 0 || discovered > 0 || indexed > 0 || expired > 0) {
+      this.log.info({ ...shielded, ...reconciled, discovered, indexed, expired }, 'strk20 worker cycle');
     }
   }
 
@@ -126,9 +132,11 @@ export class Strk20WorkerLoop {
         const done = await this.agent
           .refresh(target.accountId, target.ownerUid, target.maxPoolFee)
           .then(() => true, () => false);
-        if (!done) continue;
-        refreshed += 1;
-        await this.publishBalance(target.accountId);
+        if (done) {
+          refreshed += 1;
+          await this.publishBalance(target.accountId);
+        }
+        await releaseStrk20Scan(this.pool, target.accountId).catch(() => undefined);
       }
     });
     await Promise.all(lanes);

@@ -9,6 +9,8 @@ export interface Strk20DiscoveryTarget {
 export interface Strk20DiscoveryOptions {
   limit?: number;
   staleAfterSeconds?: number;
+  holder?: string;
+  leaseSeconds?: number;
 }
 
 export async function pendingStrk20Discovery(
@@ -17,27 +19,47 @@ export async function pendingStrk20Discovery(
 ): Promise<Strk20DiscoveryTarget[]> {
   const limit = Math.max(1, Math.min(500, options.limit ?? 50));
   const staleAfter = Math.max(1, Math.min(3_600, options.staleAfterSeconds ?? 45));
+  const holder = (options.holder ?? 'worker').slice(0, 64) || 'worker';
+  const lease = Math.max(5, Math.min(900, options.leaseSeconds ?? 120));
   const { rows } = await db.query<{ account_id: string; owner_uid: string; max_pool_fee: string }>(
-    `select a.id as account_id, a.owner_uid, coalesce(max(o.max_pool_fee)::text, '0') as max_pool_fee
-       from starknet.accounts a
-       join starknet.strk20_viewing_keys k on k.account_id = a.id and k.revoked_at is null
-       left join starknet.strk20_operations o on o.account_id = a.id
-       left join starknet.strk20_note_snapshots s on s.account_id = a.id
-      where a.status = 'ACTIVE' and not a.frozen and a.account_class = 'PERSONAL'
-      group by a.id, a.owner_uid, s.checked_at
-     having s.checked_at is null
-         or s.checked_at < now() - make_interval(secs => $1::double precision)
-         or max(o.updated_at) filter (
-              where o.state in ('SUBMITTED', 'SUBMISSION_UNKNOWN', 'RECONCILED')) > s.checked_at
-      order by s.checked_at nulls first
-      limit $2`,
-    [staleAfter, limit],
+    `with due as (
+       select a.id as account_id, a.owner_uid, coalesce(max(o.max_pool_fee)::text, '0') as max_pool_fee,
+              s.checked_at
+         from starknet.accounts a
+         join starknet.strk20_viewing_keys k on k.account_id = a.id and k.revoked_at is null
+         left join starknet.strk20_operations o on o.account_id = a.id
+         left join starknet.strk20_note_snapshots s on s.account_id = a.id
+        where a.status = 'ACTIVE' and not a.frozen and a.account_class = 'PERSONAL'
+        group by a.id, a.owner_uid, s.checked_at
+       having s.checked_at is null
+           or s.checked_at < now() - make_interval(secs => $1::double precision)
+           or max(o.updated_at) filter (
+                where o.state in ('SUBMITTED', 'SUBMISSION_UNKNOWN', 'RECONCILED')) > s.checked_at
+        order by s.checked_at nulls first
+        limit $2
+     ),
+     claimed as (
+       insert into starknet.strk20_scan_leases (account_id, holder, leased_at, expires_at)
+       select account_id, $3, now(), now() + make_interval(secs => $4::double precision) from due
+       on conflict (account_id) do update
+         set holder = excluded.holder, leased_at = now(), expires_at = excluded.expires_at
+         where starknet.strk20_scan_leases.expires_at <= now()
+       returning account_id
+     )
+     select d.account_id, d.owner_uid, d.max_pool_fee
+       from due d join claimed c on c.account_id = d.account_id
+      order by d.checked_at nulls first`,
+    [staleAfter, limit, holder, lease],
   );
   return rows.map((row) => ({
     accountId: row.account_id,
     ownerUid: row.owner_uid,
     maxPoolFee: BigInt(row.max_pool_fee),
   }));
+}
+
+export async function releaseStrk20Scan(db: Pool, accountId: string): Promise<void> {
+  await db.query('delete from starknet.strk20_scan_leases where account_id = $1', [accountId]);
 }
 
 export async function revokeStrk20OrphanKeys(db: Pool): Promise<string[]> {

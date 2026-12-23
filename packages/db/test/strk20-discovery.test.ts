@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { pendingStrk20Discovery, revokeStrk20OrphanKeys } from '../../starknet/src/strk20-discovery';
+import { pendingStrk20Discovery, releaseStrk20Scan, revokeStrk20OrphanKeys } from '../../starknet/src/strk20-discovery';
 import { createStrk20KeyStore } from '../../starknet/src/strk20-viewing-keys';
 import { normalizeHex } from '../../starknet/src/assets';
 import { startDb, type Harness } from './harness';
@@ -98,6 +98,7 @@ test('scans the longest-waiting account first and bounds the batch', async () =>
   await scannedAt(third.id, '900');
   const order = (await pendingStrk20Discovery(db.as.worker)).map((t) => t.accountId);
   expect(order).toEqual([third.id, first.id, second.id]);
+  for (const id of order) await releaseStrk20Scan(db.as.worker, id);
   expect((await pendingStrk20Discovery(db.as.worker, { limit: 2 })).map((t) => t.accountId)).toEqual([third.id, first.id]);
 });
 
@@ -108,4 +109,53 @@ test('revokes and reports the key of an account that is no longer active', async
   expect(await revokeStrk20OrphanKeys(db.as.worker)).toEqual([normalizeHex(frozen.address)]);
   expect(await revokeStrk20OrphanKeys(db.as.worker)).toEqual([]);
   expect((await pendingStrk20Discovery(db.as.worker)).map((t) => t.accountId)).toEqual([live.id]);
+});
+
+test('hands an account to one scanner at a time and back when the scan ends', async () => {
+  const held = await withKey('uid-leased');
+  const first = await pendingStrk20Discovery(db.as.worker, { holder: 'worker-a' });
+  expect(first.map((t) => t.accountId)).toEqual([held.id]);
+
+  expect(await pendingStrk20Discovery(db.as.worker, { holder: 'worker-b' })).toEqual([]);
+
+  await releaseStrk20Scan(db.as.worker, held.id);
+  const again = await pendingStrk20Discovery(db.as.worker, { holder: 'worker-b' });
+  expect(again.map((t) => t.accountId)).toEqual([held.id]);
+});
+
+test('takes an abandoned scan back once its lease runs out', async () => {
+  const held = await withKey('uid-abandoned');
+  await pendingStrk20Discovery(db.as.worker, { holder: 'worker-a' });
+  expect(await pendingStrk20Discovery(db.as.worker, { holder: 'worker-b' })).toEqual([]);
+
+  await db.admin.query(
+    `update starknet.strk20_scan_leases set leased_at = now() - interval '1 hour', expires_at = now() - interval '1 second'
+      where account_id = $1`,
+    [held.id],
+  );
+  const taken = await pendingStrk20Discovery(db.as.worker, { holder: 'worker-b' });
+  expect(taken.map((t) => t.accountId)).toEqual([held.id]);
+  const { rows } = await db.admin.query<{ holder: string }>(
+    'select holder from starknet.strk20_scan_leases where account_id = $1', [held.id]);
+  expect(rows[0]!.holder).toBe('worker-b');
+});
+
+test('two scanners asking at once never get the same account', async () => {
+  const accounts = [await withKey('uid-1'), await withKey('uid-2'), await withKey('uid-3')];
+  const [a, b] = await Promise.all([
+    pendingStrk20Discovery(db.as.worker, { holder: 'worker-a' }),
+    pendingStrk20Discovery(db.as.worker, { holder: 'worker-b' }),
+  ]);
+  const taken = [...a, ...b].map((t) => t.accountId);
+  expect(new Set(taken).size).toBe(taken.length);
+  expect(taken.length).toBeGreaterThan(0);
+  expect(taken.every((id) => accounts.some((account) => account.id === id))).toBe(true);
+});
+
+test('drops the lease with the account', async () => {
+  const held = await withKey('uid-gone');
+  await pendingStrk20Discovery(db.as.worker, { holder: 'worker-a' });
+  await db.admin.query('delete from starknet.accounts where id = $1', [held.id]);
+  const { rowCount } = await db.admin.query('select 1 from starknet.strk20_scan_leases where account_id = $1', [held.id]);
+  expect(rowCount).toBe(0);
 });
