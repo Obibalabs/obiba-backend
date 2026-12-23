@@ -108,3 +108,9 @@ test('screening consults the depositor account state', async () => {
   await expect(backend.review({ ...request, depositor: '0x3', chainId: '0x534e5f5345504f4c4941' })).resolves.toBe(false);
   expect(calls).toHaveLength(3);
 });
+
+it('runs as a full agent unless asked for a discovery-only one', () => {
+  expect(readStrk20AgentConfig(env()).role).toBe('full');
+  expect(readStrk20AgentConfig(env({ STRK20_AGENT_ROLE: 'discovery' })).role).toBe('discovery');
+  expect(() => readStrk20AgentConfig(env({ STRK20_AGENT_ROLE: 'reader' }))).toThrow('STRK20_AGENT_ROLE');
+});

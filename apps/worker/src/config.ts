@@ -99,6 +99,8 @@ const Schema = z
     STARKNET_INTERVAL_MS: z.coerce.number().int().min(2_000).max(300_000).default(8_000),
     STRK20_AGENT_URL: z.string().url().optional(),
     STRK20_AGENT_TOKEN: z.string().min(32).max(256).optional(),
+    STRK20_DISCOVERY_AGENT_URL: z.string().url().optional(),
+    STRK20_DISCOVERY_AGENT_TOKEN: z.string().min(32).max(256).optional(),
     STRK20_POOL_CONTRACT: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
     STRK20_POOL_CLASS_HASH: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
     STRK20_POOL_START_BLOCK: z.coerce.number().int().min(1).optional(),

@@ -18,6 +18,7 @@ export type Strk20AgentConfig = {
   keyTtlMs: number;
   approvalTimeoutMs: number;
   viewingKeyStoreSecret: string;
+  role: 'full' | 'discovery';
   databaseUrl: string;
   network: 'starknet-sepolia';
   rpcUrls: [string, string];
@@ -65,6 +66,12 @@ function felt(env: Strk20AgentEnvironment, name: string, limit: bigint): string 
   const value = text(env, name);
   if (!/^0x[0-9a-fA-F]{1,64}$/.test(value) || BigInt(value) === 0n || BigInt(value) >= limit) invalid(name);
   return normalizeHex(value);
+}
+
+function agentRole(env: Strk20AgentEnvironment): 'full' | 'discovery' {
+  const value = env.STRK20_AGENT_ROLE?.trim() || 'full';
+  if (value !== 'full' && value !== 'discovery') invalid('STRK20_AGENT_ROLE');
+  return value;
 }
 
 function kek(env: Strk20AgentEnvironment, name: string): string {
@@ -128,6 +135,7 @@ export function readStrk20AgentConfig(env: Strk20AgentEnvironment = process.env)
     keyTtlMs: integer(env, 'STRK20_AGENT_KEY_TTL_MS', 60_000, 3_600_000, 300_000),
     approvalTimeoutMs: integer(env, 'STRK20_AGENT_APPROVAL_TIMEOUT_MS', 30_000, 600_000, 120_000),
     viewingKeyStoreSecret: kek(env, 'STRK20_VIEWING_KEY_KEK'),
+    role: agentRole(env),
     databaseUrl: text(env, 'DATABASE_URL'),
     network: 'starknet-sepolia',
     rpcUrls: [primary, witness],

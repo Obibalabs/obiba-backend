@@ -35,7 +35,8 @@ async function readJson(req) {
 
 export async function startStrk20Agent(options) {
   const { host = '127.0.0.1', port, token, keyTtlMs = 300_000, approvalTimeoutMs = 120_000,
-    compatibility = null, logger = null, viewingKeyStoreSecret = null, ...runtimeConfig } = options;
+    compatibility = null, logger = null, viewingKeyStoreSecret = null, role = 'full', ...runtimeConfig } = options;
+  if (role !== 'full' && role !== 'discovery') throw new Error('STRK20 agent role unavailable');
   if (host !== '127.0.0.1' && host !== '::1') throw new Error('STRK20 agent must stay on loopback');
   if (typeof token !== 'string' || token.length < 32) throw new Error('STRK20 agent token unavailable');
   const keyStore = viewingKeyStoreSecret === null ? null : createStrk20KeyStore(runtimeConfig.workerPool, viewingKeyStoreSecret);
@@ -44,12 +45,13 @@ export async function startStrk20Agent(options) {
   const approvals = createStrk20Approvals(approvalTimeoutMs, approvalStore);
   const runtime = await createStrk20SavingsRuntime({
     ...runtimeConfig,
+    role,
     viewingKey: async (accountAddress) => vault.resolve(accountAddress),
     passkeyApproval: (userId, challenge) => approvals.request(userId, { ...challenge, requestId: randomUUID() }),
   });
   const note = (event, detail) => logger?.info?.({ event, ...detail }, 'strk20-agent');
 
-  const routes = {
+  const readRoutes = {
     'POST /key': async (body) => {
       if (typeof body.accountAddress !== 'string') throw new Error('Invalid request');
       await vault.seal(body.accountAddress, body.envelope ?? {}, keyTtlMs);
@@ -61,6 +63,13 @@ export async function startStrk20Agent(options) {
       await vault.release(String(body.accountAddress ?? ''));
       return { released: true };
     },
+    'POST /refresh': async (body) => {
+      await runtime.refresh(String(body.accountId ?? ''), String(body.uid ?? ''), BigInt(body.maxPoolFee ?? 0));
+      return { refreshed: true };
+    },
+  };
+
+  const writeRoutes = {
     'GET /approval': async (_body, url) => ({ challenge: await approvals.list(url.searchParams.get('userId') ?? '') }),
     'POST /approval': async (body) => {
       if (typeof body.userId !== 'string' || typeof body.digest !== 'string' || !Array.isArray(body.signature)) {
@@ -90,12 +99,10 @@ export async function startStrk20Agent(options) {
     },
     'POST /allowance': async (body) => runtime.approveAllowance(String(body.operationId ?? ''), String(body.userId ?? ''), String(body.asset ?? '')),
     'POST /execute': async (body) => runtime.execute(String(body.operationId ?? ''), String(body.userId ?? '')),
-    'POST /refresh': async (body) => {
-      await runtime.refresh(String(body.accountId ?? ''), String(body.uid ?? ''), BigInt(body.maxPoolFee ?? 0));
-      return { refreshed: true };
-    },
     'POST /reconcile': async () => runtime.reconcile(),
   };
+
+  const routes = role === 'discovery' ? readRoutes : { ...readRoutes, ...writeRoutes };
 
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
@@ -107,7 +114,8 @@ export async function startStrk20Agent(options) {
     };
     if (key === 'GET /health') {
       const report = compatibility ? await compatibility.report().catch(() => null) : null;
-      return reply(200, { status: 'ok', viewingKeyPublic: vault.publicKey, compatible: report?.compatible ?? null, checks: report?.checks ?? [] });
+      return reply(200, { status: 'ok', role, viewingKeyPublic: vault.publicKey,
+        compatible: report?.compatible ?? null, checks: report?.checks ?? [] });
     }
     const header = req.headers.authorization ?? '';
     if (!header.startsWith('Bearer ') || !constantTimeEquals(header.slice(7), token)) return reply(401, { error: 'unauthorized' });
@@ -116,7 +124,7 @@ export async function startStrk20Agent(options) {
     try {
       const body = req.method === 'GET' ? {} : await readJson(req);
       if (compatibility && key !== 'GET /approval' && key !== 'POST /approval' && key !== 'POST /approval/deny' &&
-          key !== 'POST /key/release' && key !== 'GET /keys') {
+          key !== 'POST /key/release' && key !== 'GET /keys' && key !== 'POST /key') {
         await compatibility.requireCompatible();
       }
       return reply(200, await route(body, url));
@@ -127,9 +135,10 @@ export async function startStrk20Agent(options) {
   });
   server.keepAliveTimeout = 5_000;
   await new Promise((resolve) => server.listen(port, host, resolve));
-  note('listening', { port });
+  note('listening', { port, role });
   return {
     port: server.address().port,
+    role,
     viewingKeyPublic: vault.publicKey,
     async close() {
       vault.clear();

@@ -400,6 +400,8 @@ export class WorkerRuntime {
             {
               agentUrl: cfg.STRK20_AGENT_URL,
               agentToken: cfg.STRK20_AGENT_TOKEN,
+              discoveryAgentUrl: cfg.STRK20_DISCOVERY_AGENT_URL ?? null,
+              discoveryAgentToken: cfg.STRK20_DISCOVERY_AGENT_TOKEN ?? null,
               rpcUrl: cfg.STARKNET_RPC_URL,
               witnessRpcUrl: cfg.STRK20_WITNESS_RPC_URL,
               proverUrl: cfg.STRK20_PROVER_URL,

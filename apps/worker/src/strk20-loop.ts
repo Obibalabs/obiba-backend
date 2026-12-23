@@ -22,6 +22,8 @@ import { publishUserEvents, type EventPublisher } from '@obiba/domain';
 export interface Strk20LoopConfig {
   agentUrl: string;
   agentToken: string;
+  discoveryAgentUrl?: string | null;
+  discoveryAgentToken?: string | null;
   rpcUrl: string;
   witnessRpcUrl: string;
   proverUrl: string;
@@ -35,6 +37,7 @@ export interface Strk20LoopConfig {
 
 export class Strk20WorkerLoop {
   readonly agent: Strk20AgentClient;
+  readonly discoveryAgent: Strk20AgentClient;
   readonly autoShield: Strk20AutoShield;
   readonly compatibility: Strk20CompatibilityMonitor;
   readonly noteIndexer: Strk20NoteIndexer;
@@ -52,6 +55,9 @@ export class Strk20WorkerLoop {
     private readonly publisher: EventPublisher | null = null,
   ) {
     this.agent = new Strk20AgentClient(cfg.agentUrl, cfg.agentToken);
+    this.discoveryAgent = cfg.discoveryAgentUrl
+      ? new Strk20AgentClient(cfg.discoveryAgentUrl, cfg.discoveryAgentToken ?? cfg.agentToken)
+      : this.agent;
     this.autoShield = new Strk20AutoShield(pool);
     this.indexStore = new PgIndexStore(pool);
     this.approvals = createStrk20ApprovalStore(pool);
@@ -122,14 +128,19 @@ export class Strk20WorkerLoop {
 
   private async discoverNotes(): Promise<number> {
     for (const address of await revokeStrk20OrphanKeys(this.pool)) {
-      await this.agent.releaseViewingKey(address).catch(() => undefined);
+      await Promise.all([
+        this.agent.releaseViewingKey(address).catch(() => undefined),
+        this.discoveryAgent === this.agent
+          ? Promise.resolve(undefined)
+          : this.discoveryAgent.releaseViewingKey(address).catch(() => undefined),
+      ]);
       this.log.info({ event: 'strk20.key.revoked' }, 'strk20 viewing key released');
     }
     const queue = await pendingStrk20Discovery(this.pool, { limit: this.discoveryBatch });
     let refreshed = 0;
     const lanes = Array.from({ length: Math.min(this.discoveryLanes, queue.length) }, async () => {
       for (let target = queue.shift(); target !== undefined; target = queue.shift()) {
-        const done = await this.agent
+        const done = await this.discoveryAgent
           .refresh(target.accountId, target.ownerUid, target.maxPoolFee)
           .then(() => true, () => false);
         if (done) {

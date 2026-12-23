@@ -10,7 +10,9 @@ const officialPoolStartBlock = 8_271_125;
 
 export async function createStrk20SavingsRuntime(config) {
   const { rpcUrls, workerPool, sdkDirectory, accountClassHash, resourceBounds, proverEndpoint, proverAuthorize,
-    compilerEndpoint, compilerAuthorize, compilerTrustedHosts = [], viewingKey, passkeyApproval, screener = null } = config;
+    compilerEndpoint, compilerAuthorize, compilerTrustedHosts = [], viewingKey, passkeyApproval, screener = null,
+    role = 'full' } = config;
+  if (role !== 'full' && role !== 'discovery') throw new Error('STRK20 Sepolia access unavailable');
   const proofBlockWaitMs = config.proofBlockWaitMs ?? 180_000;
   const proofBlockPollMs = config.proofBlockPollMs ?? 15_000;
   const settleWaitMs = config.settleWaitMs ?? 120_000;
@@ -33,8 +35,9 @@ export async function createStrk20SavingsRuntime(config) {
   const noteIndex = config.noteIndex ?? null;
   const [discovery, execute] = await Promise.all([
     loadStrk20Discovery(sdkDirectory, ...rpcUrls.map((url) => makeStrk20DiscoveryRpc(url, pool, noteIndex)), pool),
-    loadStrk20Execution(sdkDirectory),
+    role === 'full' ? loadStrk20Execution(sdkDirectory) : null,
   ]);
+  const writesRefused = () => { throw new Error('STRK20 runtime is read-only'); };
   async function withViewingKey(accountAddress, use) {
     const bytes = await viewingKey(accountAddress);
     if (!(bytes instanceof Uint8Array) || bytes.length !== 32) throw new Error('STRK20 viewing key unavailable');
@@ -85,7 +88,22 @@ export async function createStrk20SavingsRuntime(config) {
     return true;
   }
 
+  if (role === 'discovery') {
+    return {
+      role,
+      prepare: writesRefused,
+      approveAllowance: writesRefused,
+      execute: writesRefused,
+      reconcile: writesRefused,
+      async refresh(accountId, uid, maximumFee) {
+        const block = await proofBlock(accountId, maximumFee);
+        await operations.refreshNotes(accountId, uid, block, discover);
+      },
+    };
+  }
+
   return {
+    role,
     async prepare(intent) {
       const block = await proofBlock(intent.accountId, intent.maxPoolFee);
       if (intent.direction !== 'SHIELD') await operations.refreshNotes(intent.accountId, intent.uid, block, discover);
