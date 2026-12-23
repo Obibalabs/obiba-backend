@@ -17,6 +17,7 @@ export type Strk20AgentConfig = {
   token: string;
   keyTtlMs: number;
   approvalTimeoutMs: number;
+  viewingKeyStoreSecret: string;
   databaseUrl: string;
   network: 'starknet-sepolia';
   rpcUrls: [string, string];
@@ -64,6 +65,12 @@ function felt(env: Strk20AgentEnvironment, name: string, limit: bigint): string 
   const value = text(env, name);
   if (!/^0x[0-9a-fA-F]{1,64}$/.test(value) || BigInt(value) === 0n || BigInt(value) >= limit) invalid(name);
   return normalizeHex(value);
+}
+
+function kek(env: Strk20AgentEnvironment, name: string): string {
+  const value = text(env, name);
+  if (!/^[A-Za-z0-9+/]{43}=$/.test(value) || Buffer.from(value, 'base64').length !== 32) invalid(name);
+  return value;
 }
 
 function endpoint(env: Strk20AgentEnvironment, name: string, value = text(env, name)): string {
@@ -120,6 +127,7 @@ export function readStrk20AgentConfig(env: Strk20AgentEnvironment = process.env)
     token,
     keyTtlMs: integer(env, 'STRK20_AGENT_KEY_TTL_MS', 60_000, 3_600_000, 300_000),
     approvalTimeoutMs: integer(env, 'STRK20_AGENT_APPROVAL_TIMEOUT_MS', 30_000, 600_000, 120_000),
+    viewingKeyStoreSecret: kek(env, 'STRK20_VIEWING_KEY_KEK'),
     databaseUrl: text(env, 'DATABASE_URL'),
     network: 'starknet-sepolia',
     rpcUrls: [primary, witness],

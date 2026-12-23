@@ -1,4 +1,5 @@
 import { createDecipheriv, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync } from 'node:crypto';
+import type { Strk20KeyStore } from './strk20-viewing-keys';
 
 const KEY_INFO = Buffer.from('obiba-strk20-viewing-key', 'utf8');
 const X25519_SPKI_PREFIX = Buffer.from('302a300506032b656e032100', 'hex');
@@ -14,7 +15,7 @@ function decodeBase64(value: unknown, bytes: number): Buffer {
   return buffer;
 }
 
-export function createStrk20Vault() {
+export function createStrk20Vault(store: Strk20KeyStore | null = null, residentTtlMs = 900_000) {
   const { publicKey, privateKey } = generateKeyPairSync('x25519');
   const agentPublic = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32);
   const entries = new Map<string, { bytes: Buffer; expiresAt: number }>();
@@ -29,7 +30,7 @@ export function createStrk20Vault() {
   };
   return {
     publicKey: agentPublic.toString('base64'),
-    seal(address: string, envelope: Partial<Strk20Envelope>, ttlMs: number) {
+    async seal(address: string, envelope: Partial<Strk20Envelope>, ttlMs: number) {
       expire();
       if (!address) throw new Error('Invalid envelope');
       const ephemeral = decodeBase64(envelope.epk, 32);
@@ -53,6 +54,7 @@ export function createStrk20Vault() {
         const existing = entries.get(address);
         if (existing) existing.bytes.fill(0);
         entries.set(address, { bytes, expiresAt: Date.now() + ttlMs });
+        if (store) await store.put(address, bytes);
       } finally {
         secret.fill(0);
       }
@@ -67,12 +69,23 @@ export function createStrk20Vault() {
       if (!entry) throw new Error('STRK20 viewing key unavailable');
       return Uint8Array.from(entry.bytes);
     },
-    release(address: string) {
+    async resolve(address: string): Promise<Uint8Array> {
+      expire();
+      const entry = entries.get(address);
+      if (entry) return Uint8Array.from(entry.bytes);
+      if (!store) throw new Error('STRK20 viewing key unavailable');
+      const stored = await store.get(address);
+      if (!stored) throw new Error('STRK20 viewing key unavailable');
+      entries.set(address, { bytes: Buffer.from(stored.bytes), expiresAt: Date.now() + residentTtlMs });
+      return Uint8Array.from(stored.bytes);
+    },
+    async release(address: string) {
       const entry = entries.get(address);
       if (entry) {
         entry.bytes.fill(0);
         entries.delete(address);
       }
+      if (store) await store.revoke(address);
     },
     clear() {
       for (const [, entry] of entries) entry.bytes.fill(0);

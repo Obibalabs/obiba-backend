@@ -3,7 +3,7 @@ import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import service from '../dist/index.js';
 import { createStrk20SavingsRuntime } from './index.mjs';
 
-const { createStrk20Approvals, createStrk20Vault } = service;
+const { createStrk20Approvals, createStrk20KeyStore, createStrk20Vault } = service;
 const MAX_BODY = 262_144;
 
 function constantTimeEquals(a, b) {
@@ -35,14 +35,15 @@ async function readJson(req) {
 
 export async function startStrk20Agent(options) {
   const { host = '127.0.0.1', port, token, keyTtlMs = 300_000, approvalTimeoutMs = 120_000,
-    compatibility = null, logger = null, ...runtimeConfig } = options;
+    compatibility = null, logger = null, viewingKeyStoreSecret = null, ...runtimeConfig } = options;
   if (host !== '127.0.0.1' && host !== '::1') throw new Error('STRK20 agent must stay on loopback');
   if (typeof token !== 'string' || token.length < 32) throw new Error('STRK20 agent token unavailable');
-  const vault = createStrk20Vault();
+  const keyStore = viewingKeyStoreSecret === null ? null : createStrk20KeyStore(runtimeConfig.workerPool, viewingKeyStoreSecret);
+  const vault = createStrk20Vault(keyStore, keyTtlMs);
   const approvals = createStrk20Approvals(approvalTimeoutMs);
   const runtime = await createStrk20SavingsRuntime({
     ...runtimeConfig,
-    viewingKey: async (accountAddress) => vault.take(accountAddress),
+    viewingKey: async (accountAddress) => vault.resolve(accountAddress),
     passkeyApproval: (userId, challenge) => approvals.request(userId, { ...challenge, requestId: randomUUID() }),
   });
   const note = (event, detail) => logger?.info?.({ event, ...detail }, 'strk20-agent');
@@ -50,13 +51,13 @@ export async function startStrk20Agent(options) {
   const routes = {
     'POST /key': async (body) => {
       if (typeof body.accountAddress !== 'string') throw new Error('Invalid request');
-      vault.seal(body.accountAddress, body.envelope ?? {}, keyTtlMs);
-      note('key.sealed', {});
+      await vault.seal(body.accountAddress, body.envelope ?? {}, keyTtlMs);
+      note('key.sealed', { persisted: keyStore !== null });
       return { accepted: true };
     },
-    'GET /keys': async () => ({ keys: vault.sealed() }),
+    'GET /keys': async () => ({ keys: vault.sealed(), persistent: keyStore !== null }),
     'POST /key/release': async (body) => {
-      vault.release(String(body.accountAddress ?? ''));
+      await vault.release(String(body.accountAddress ?? ''));
       return { released: true };
     },
     'GET /approval': async (_body, url) => ({ challenge: approvals.list(url.searchParams.get('userId') ?? '') }),

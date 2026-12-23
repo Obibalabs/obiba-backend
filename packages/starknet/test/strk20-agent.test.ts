@@ -32,34 +32,34 @@ describe('strk20 viewing key vault', () => {
   it('unseals a key the device sealed and never exposes it afterwards', async () => {
     const vault = createStrk20Vault();
     const viewingKey = webcrypto.getRandomValues(new Uint8Array(32));
-    vault.seal('0xabc', await seal(vault.publicKey, viewingKey), 60_000);
+    await vault.seal('0xabc', await seal(vault.publicKey, viewingKey), 60_000);
     expect(Buffer.from(vault.take('0xabc'))).toEqual(Buffer.from(viewingKey));
-    vault.release('0xabc');
+    await vault.release('0xabc');
     expect(() => vault.take('0xabc')).toThrow();
   });
 
   it('rejects a tampered envelope', async () => {
     const vault = createStrk20Vault();
     const envelope = await seal(vault.publicKey, webcrypto.getRandomValues(new Uint8Array(32)));
-    expect(() => vault.seal('0xabc', { ...envelope, ct: encodeBase64(new Uint8Array(48)) }, 60_000)).toThrow();
+    await expect(vault.seal('0xabc', { ...envelope, ct: encodeBase64(new Uint8Array(48)) }, 60_000)).rejects.toThrow();
     expect(() => vault.take('0xabc')).toThrow();
   });
 
   it('rejects an envelope of the wrong size', async () => {
     const vault = createStrk20Vault();
     const envelope = await seal(vault.publicKey, webcrypto.getRandomValues(new Uint8Array(32)));
-    expect(() => vault.seal('0xabc', { ...envelope, epk: encodeBase64(new Uint8Array(16)) }, 60_000)).toThrow();
+    await expect(vault.seal('0xabc', { ...envelope, epk: encodeBase64(new Uint8Array(16)) }, 60_000)).rejects.toThrow();
   });
 
   it('expires a key after its lifetime', async () => {
     const vault = createStrk20Vault();
-    vault.seal('0xabc', await seal(vault.publicKey, webcrypto.getRandomValues(new Uint8Array(32))), -1);
+    await vault.seal('0xabc', await seal(vault.publicKey, webcrypto.getRandomValues(new Uint8Array(32))), -1);
     expect(() => vault.take('0xabc')).toThrow();
   });
 
   it('clears every key on shutdown', async () => {
     const vault = createStrk20Vault();
-    vault.seal('0xabc', await seal(vault.publicKey, webcrypto.getRandomValues(new Uint8Array(32))), 60_000);
+    await vault.seal('0xabc', await seal(vault.publicKey, webcrypto.getRandomValues(new Uint8Array(32))), 60_000);
     vault.clear();
     expect(() => vault.take('0xabc')).toThrow();
   });

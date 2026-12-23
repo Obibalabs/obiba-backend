@@ -95,6 +95,7 @@ async function main() {
     port: config.port,
     token: config.token,
     keyTtlMs: config.keyTtlMs,
+    viewingKeyStoreSecret: config.viewingKeyStoreSecret,
     approvalTimeoutMs: config.approvalTimeoutMs,
     compatibility,
     logger,

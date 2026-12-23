@@ -10,6 +10,7 @@ function env(overrides: Record<string, string | undefined> = {}): Record<string,
   return {
     STRK20_AGENT_PORT: '4100',
     STRK20_AGENT_TOKEN: 'a'.repeat(43),
+    STRK20_VIEWING_KEY_KEK: Buffer.alloc(32, 7).toString('base64'),
     DATABASE_URL: 'postgres://obiba@127.0.0.1:5432/obiba',
     STARKNET_RPC_URL: 'http://127.0.0.1:9545',
     STRK20_WITNESS_RPC_URL: 'https://starknet-sepolia-rpc.publicnode.com',
@@ -77,6 +78,9 @@ test('a remote compiler endpoint must be allowlisted', () => {
 
 test('a short agent token is refused', () => {
   expect(() => readStrk20AgentConfig(env({ STRK20_AGENT_TOKEN: 'short' }))).toThrow('STRK20_AGENT_TOKEN');
+  expect(() => readStrk20AgentConfig(env({ STRK20_VIEWING_KEY_KEK: undefined }))).toThrow('STRK20_VIEWING_KEY_KEK');
+  expect(() => readStrk20AgentConfig(env({ STRK20_VIEWING_KEY_KEK: Buffer.alloc(16).toString('base64') })))
+    .toThrow('STRK20_VIEWING_KEY_KEK');
 });
 
 test('the l2 gas bound may not drop below the documented amount', () => {
