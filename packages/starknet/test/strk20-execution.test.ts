@@ -296,6 +296,44 @@ describePg('STRK20 PostgreSQL reservations', () => {
       { entry_kind: 'SAVINGS_USDC', units: '-700' }, { entry_kind: 'SAVINGS_USDC', units: '300' }]);
   });
 
+  test('settles a shield from the notes already recorded for it when the viewing key is gone', async () => {
+    const shield = await db.reserve(intent({ direction: 'SHIELD', recipientId: undefined, amountUnits: 300n }));
+    await db.recordSubmission(shield.id, alice, '0x127', '0x1', block);
+    const settled = { number: 108, hash: '0x108' };
+    const verifySettlement = jest.fn(async () => ({ transactionHash: '0x127', blockNumber: settled.number,
+      blockHash: settled.hash, gasFee: 0n, poolFee: 0n }));
+    const settlement = { finalizedOperation: async () => ({ block: settled, status: 'SUCCEEDED' as const, gasFee: 0n }), verifySettlement };
+    await admin.query('insert into starknet.strk20_note_snapshots(account_id,block_number,block_hash) values ($1,$2,$3)',
+      [alice, settled.number, settled.hash]);
+    await admin.query(`insert into starknet.strk20_notes(note_id,account_id,nullifier,amount_units,created_block,verified_block,
+      verified_block_hash,created_tx_hash) values ('0x31',$1,'0x91',300,$2,$2,$3,'0x127')`, [alice, settled.number, settled.hash]);
+    const gone = async () => { throw new Error('STRK20 viewing key unavailable'); };
+
+    expect(await db.reconcile(shield.id, settlement, gone)).toBe('RECONCILED');
+    expect(verifySettlement).toHaveBeenCalledWith(expect.objectContaining({ outputNotes: ['0x31'], consumedNullifiers: [] }));
+    const { rows } = await admin.query(
+      'select entry_kind, units from starknet.strk20_ledger_entries where operation_id = $1 order by entry_kind', [shield.id]);
+    expect(rows).toEqual([{ entry_kind: 'PUBLIC_USDC', units: '-300' }, { entry_kind: 'SAVINGS_USDC', units: '300' }]);
+  });
+
+  test('refuses to settle from records when the note for the transaction was never recorded', async () => {
+    const shield = await db.reserve(intent({ direction: 'SHIELD', recipientId: undefined, amountUnits: 300n }));
+    await db.recordSubmission(shield.id, alice, '0x128', '0x1', block);
+    const settled = { number: 109, hash: '0x109' };
+    const verifySettlement = jest.fn();
+    const settlement = { finalizedOperation: async () => ({ block: settled, status: 'SUCCEEDED' as const, gasFee: 0n }), verifySettlement };
+    await admin.query('insert into starknet.strk20_note_snapshots(account_id,block_number,block_hash) values ($1,$2,$3)',
+      [alice, settled.number, settled.hash]);
+    const gone = async () => { throw new Error('STRK20 viewing key unavailable'); };
+
+    const batch = await db.runReconciliationBatch(settlement, gone);
+    expect(batch.settled).toBe(0);
+    expect(batch.failures).toContainEqual({ reason: 'STRK20 viewing key unavailable', count: batch.failed });
+    expect(verifySettlement).not.toHaveBeenCalled();
+    const state = await admin.query('select state from starknet.strk20_operations where id = $1', [shield.id]);
+    expect(['SUBMITTED', 'SUBMISSION_UNKNOWN']).toContain(state.rows[0].state);
+  });
+
   test('reports why a settled operation could not be reconciled instead of swallowing it', async () => {
     const shield = await db.reserve(intent({ direction: 'SHIELD', recipientId: undefined, amountUnits: 400n }));
     await db.recordSubmission(shield.id, alice, '0x126', '0x1', block);

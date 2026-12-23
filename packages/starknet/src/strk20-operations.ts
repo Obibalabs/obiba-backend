@@ -337,6 +337,21 @@ export class Strk20Operations {
     });
   }
 
+  private async recordedOutputs(accountId: string, tx: string, block: Strk20ProofBlock): Promise<Strk20DiscoveredNote[]> {
+    const { rows } = await this.db.query<NoteRow>(
+      `select n.note_id, n.nullifier, n.amount_units from starknet.strk20_notes n
+       join starknet.strk20_note_snapshots s on s.account_id = n.account_id
+       where n.account_id = $1 and n.created_tx_hash = $2 and n.created_block = $3 and n.spent_block is null
+         and n.verified_block = s.block_number and n.verified_block_hash = s.block_hash and s.block_number >= $3
+       order by n.note_id`,
+      [accountId, strk20Felt(tx), block.number],
+    );
+    return rows.map((row) => ({
+      id: row.note_id, nullifier: row.nullifier, amountUnits: row.amount_units,
+      createdBlock: block.number, transactionHash: tx,
+    }));
+  }
+
   private async saveObservedNote(client: PoolClient, accountId: string, block: Strk20ProofBlock, note: Strk20DiscoveredNote) {
     const id = strk20Felt(note.id);
     const nullifier = strk20Felt(note.nullifier);
@@ -486,21 +501,30 @@ export class Strk20Operations {
       });
     }
     const { block } = finalized;
-    const snapshots = await Promise.all([
-      discover(operation.source, block), operation.recipient ? discover(operation.recipient, block) : null,
-      this.db.query<NoteRow>(`select n.note_id, n.nullifier, n.amount_units from starknet.strk20_note_reservations r
-        join starknet.strk20_notes n on n.account_id = r.account_id and n.note_id = r.note_id
-        where r.operation_id = $1 and n.spent_block is null order by n.note_id`, [operationId]),
-    ]);
     const atReceipt = (snapshot: Awaited<ReturnType<Discovery>>) => {
       if (!snapshot.registered || snapshot.block?.number !== block.number || !hexEquals(snapshot.block.hash, block.hash)) {
         throw new Error('STRK20 note discovery pending');
       }
       return snapshot.notes.filter((note) => note.createdBlock === block.number && hexEquals(note.transactionHash, tx));
     };
-    const change = atReceipt(snapshots[0]);
-    const credits = snapshots[1] ? atReceipt(snapshots[1]) : [];
-    const inputs = snapshots[2].rows;
+    const outputs = async (address: string, accountId: string): Promise<Strk20DiscoveredNote[]> => {
+      try {
+        return atReceipt(await discover(address, block));
+      } catch (error) {
+        const recorded = await this.recordedOutputs(accountId, tx, block);
+        if (recorded.length === 0 && operation.direction !== 'WITHDRAW') throw error;
+        return recorded;
+      }
+    };
+    const [change, credits, reserved] = await Promise.all([
+      outputs(operation.source, operation.account_id),
+      operation.recipient && operation.recipient_id
+        ? outputs(operation.recipient, operation.recipient_id) : Promise.resolve<Strk20DiscoveredNote[]>([]),
+      this.db.query<NoteRow>(`select n.note_id, n.nullifier, n.amount_units from starknet.strk20_note_reservations r
+        join starknet.strk20_notes n on n.account_id = r.account_id and n.note_id = r.note_id
+        where r.operation_id = $1 and n.spent_block is null order by n.note_id`, [operationId]),
+    ]);
+    const inputs = reserved.rows;
     const sum = (notes: Strk20DiscoveredNote[]) => notes.reduce((total, note) => total + BigInt(note.amountUnits), 0n);
     const debit = inputs.reduce((total, note) => total + BigInt(note.amount_units), 0n);
     const amount = BigInt(operation.amount_units);
