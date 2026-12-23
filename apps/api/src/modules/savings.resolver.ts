@@ -75,6 +75,7 @@ export class SavingsBalanceSourceView {
   @Field(() => String, { nullable: true }) availableUnits!: string | null;
   @Field(() => String, { nullable: true }) pendingUnits!: string | null;
   @Field(() => String, { nullable: true }) confirmedUnits!: string | null;
+  @Field(() => String, { nullable: true }) unshieldedUnits!: string | null;
   @Field() source!: string;
   @Field(() => String, { nullable: true }) verifiedAt!: string | null;
   @Field() counted!: boolean;
@@ -87,6 +88,7 @@ export class SavingsBalanceView {
   @Field() availableUnits!: string;
   @Field() pendingUnits!: string;
   @Field(() => String, { nullable: true }) confirmedUnits!: string | null;
+  @Field() unshieldedUnits!: string;
   @Field() totalUnits!: string;
   @Field() complete!: boolean;
   @Field(() => [SavingsBalanceSourceView]) sources!: SavingsBalanceSourceView[];
@@ -296,6 +298,7 @@ export class SavingsResolver {
       availableUnits: balance.availableUnits,
       pendingUnits: balance.pendingUnits,
       confirmedUnits: balance.confirmedUnits,
+      unshieldedUnits: balance.unshieldedUnits,
       totalUnits: balance.totalUnits,
       complete: balance.complete,
       sources: balance.sources.map((s) => ({
@@ -304,6 +307,7 @@ export class SavingsResolver {
         availableUnits: s.availableUnits,
         pendingUnits: s.pendingUnits,
         confirmedUnits: s.confirmedUnits,
+        unshieldedUnits: s.unshieldedUnits,
         source: s.source,
         verifiedAt: s.verifiedAt,
         counted: s.counted,

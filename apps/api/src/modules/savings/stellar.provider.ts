@@ -118,6 +118,7 @@ export class StellarSavingsProvider implements ConfidentialSavingsProvider {
       availableUnits: null,
       pendingUnits: null,
       confirmedUnits: null,
+      unshieldedUnits: null,
       source: business ? 'CUSTODY' : 'DEVICE',
       role: account.balanceRole,
       verifiedAt: null,

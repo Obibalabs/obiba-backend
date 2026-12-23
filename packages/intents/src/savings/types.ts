@@ -91,6 +91,7 @@ export interface SavingsBalance {
   availableUnits: string | null;
   pendingUnits: string | null;
   confirmedUnits: string | null;
+  unshieldedUnits: string | null;
   source: SavingsBalanceSource;
   role: SavingsBalanceRole;
   verifiedAt: string | null;

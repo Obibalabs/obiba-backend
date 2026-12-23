@@ -62,18 +62,20 @@ test('separates deep notes from notes that are not deep enough yet', async () =>
     availableUnits: 1_000_000n,
     pendingUnits: 2_500_000n,
     confirmedUnits: 1_000_000n,
+    unshieldedUnits: 0n,
     blockNumber: 200,
     decimals: 6,
   });
 });
 
-test('counts money waiting in the public account as pending', async () => {
+test('keeps money parked in the public account apart from money on the way', async () => {
   await scanned(200);
   await note('0xaa', 1_000_000n, 150);
   await db.admin.query('update starknet.accounts set public_balance_units = 400000 where id = $1', [account]);
   const snapshot = await readStrk20BalanceSnapshot(db.as.worker, account);
   expect(snapshot!.availableUnits).toBe(1_000_000n);
-  expect(snapshot!.pendingUnits).toBe(400_000n);
+  expect(snapshot!.pendingUnits).toBe(0n);
+  expect(snapshot!.unshieldedUnits).toBe(400_000n);
 });
 
 test('writes a snapshot, reports the first write as a change and a repeat as none', async () => {

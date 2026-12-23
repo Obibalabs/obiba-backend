@@ -62,6 +62,7 @@ function balance(over: Partial<SavingsBalance> & { providerId: string }): Saving
     availableUnits: '0',
     pendingUnits: '0',
     confirmedUnits: null,
+    unshieldedUnits: null,
     source: 'LEDGER',
     role: 'PRODUCT_BALANCE',
     verifiedAt: '2026-12-22T00:00:00.000Z',
@@ -146,6 +147,26 @@ describe('aggregateSavingsBalances', () => {
     expect(result.totalUnits).toBe('38000000');
     expect(result.complete).toBe(true);
     expect(result.confirmedUnits).toBeNull();
+  });
+
+  it('keeps money parked in public out of pending but still inside the total', () => {
+    const result = aggregateSavingsBalances([
+      balance({ providerId: 'strk20', decimals: 6, availableUnits: '5100000', pendingUnits: '0',
+        unshieldedUnits: '11100000' }),
+    ]);
+    expect(result.availableUnits).toBe('5100000');
+    expect(result.pendingUnits).toBe('0');
+    expect(result.unshieldedUnits).toBe('11100000');
+    expect(result.totalUnits).toBe('16200000');
+  });
+
+  it('treats a provider with no public leg as nothing parked', () => {
+    const result = aggregateSavingsBalances([
+      balance({ providerId: 'stellar', decimals: 7, availableUnits: '11200000', pendingUnits: '0',
+        unshieldedUnits: null, source: 'DEVICE' }),
+    ]);
+    expect(result.unshieldedUnits).toBe('0');
+    expect(result.totalUnits).toBe('11200000');
   });
 
   it('reports confirmed only when every counted provider reports it', () => {

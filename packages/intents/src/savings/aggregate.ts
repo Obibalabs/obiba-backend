@@ -15,6 +15,7 @@ export interface AggregatedSavingsSource {
   availableUnits: string | null;
   pendingUnits: string | null;
   confirmedUnits: string | null;
+  unshieldedUnits: string | null;
   source: SavingsBalanceSource;
   role: SavingsBalanceRole;
   verifiedAt: string | null;
@@ -27,6 +28,7 @@ export interface AggregatedSavingsBalance {
   availableUnits: string;
   pendingUnits: string;
   confirmedUnits: string | null;
+  unshieldedUnits: string;
   totalUnits: string;
   backingUnits: string | null;
   complete: boolean;
@@ -67,11 +69,15 @@ export function aggregateSavingsBalances(balances: readonly SavingsBalance[]): A
   let available = 0n;
   let pending = 0n;
   let confirmed = 0n;
+  let unshielded = 0n;
   let confirmedKnown = usable.length > 0;
 
   for (const balance of usable) {
     available += BigInt(rescaleUnits(balance.availableUnits as string, balance.decimals, decimals));
     pending += BigInt(rescaleUnits(balance.pendingUnits as string, balance.decimals, decimals));
+    if (balance.unshieldedUnits !== null) {
+      unshielded += BigInt(rescaleUnits(balance.unshieldedUnits, balance.decimals, decimals));
+    }
     if (balance.confirmedUnits === null) confirmedKnown = false;
     else confirmed += BigInt(rescaleUnits(balance.confirmedUnits, balance.decimals, decimals));
   }
@@ -80,6 +86,9 @@ export function aggregateSavingsBalances(balances: readonly SavingsBalance[]): A
   for (const balance of usableBacking) {
     backed += BigInt(rescaleUnits(balance.availableUnits as string, balance.decimals, decimals));
     backed += BigInt(rescaleUnits(balance.pendingUnits as string, balance.decimals, decimals));
+    if (balance.unshieldedUnits !== null) {
+      backed += BigInt(rescaleUnits(balance.unshieldedUnits, balance.decimals, decimals));
+    }
   }
 
   return {
@@ -87,7 +96,8 @@ export function aggregateSavingsBalances(balances: readonly SavingsBalance[]): A
     availableUnits: available.toString(),
     pendingUnits: pending.toString(),
     confirmedUnits: confirmedKnown ? confirmed.toString() : null,
-    totalUnits: (available + pending).toString(),
+    unshieldedUnits: unshielded.toString(),
+    totalUnits: (available + pending + unshielded).toString(),
     backingUnits: backing.length > 0 && usableBacking.length === backing.length ? backed.toString() : null,
     complete: product.length > 0 && usable.length === product.length,
     backingComplete: backing.length > 0 && usableBacking.length === backing.length,
@@ -98,6 +108,7 @@ export function aggregateSavingsBalances(balances: readonly SavingsBalance[]): A
       availableUnits: b.availableUnits,
       pendingUnits: b.pendingUnits,
       confirmedUnits: b.confirmedUnits,
+      unshieldedUnits: b.unshieldedUnits,
       source: b.source,
       role: b.role,
       verifiedAt: b.verifiedAt,

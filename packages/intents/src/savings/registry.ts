@@ -242,6 +242,7 @@ function emptyBalance(account: SavingsAccountDescriptor, reason: string): Saving
     availableUnits: null,
     pendingUnits: null,
     confirmedUnits: null,
+    unshieldedUnits: null,
     source: account.balanceSource,
     role: account.balanceRole,
     verifiedAt: null,

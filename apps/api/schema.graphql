@@ -2182,6 +2182,7 @@ type SavingsBalanceSourceView {
   providerId: String!
   source: String!
   unavailableReason: String
+  unshieldedUnits: String
   verifiedAt: String
 }
 
@@ -2193,6 +2194,7 @@ type SavingsBalanceView {
   pendingUnits: String!
   sources: [SavingsBalanceSourceView!]!
   totalUnits: String!
+  unshieldedUnits: String!
 }
 
 type SavingsCustodyView {

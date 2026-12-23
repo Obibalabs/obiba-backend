@@ -84,6 +84,7 @@ export interface Strk20BalanceSnapshot {
   availableUnits: bigint;
   pendingUnits: bigint;
   confirmedUnits: bigint;
+  unshieldedUnits: bigint;
   blockNumber: number;
   blockHash: string;
   verifiedAt: string;
@@ -97,6 +98,7 @@ export async function readStrk20BalanceSnapshot(db: Pool, accountId: string): Pr
     available_units: string;
     pending_units: string;
     confirmed_units: string;
+    unshielded_units: string;
     block_number: string;
     block_hash: string;
     checked_at: Date;
@@ -134,7 +136,8 @@ export async function readStrk20BalanceSnapshot(db: Pool, accountId: string): Pr
      )
      select a.owner_uid,
             c.available::text as available_units,
-            (c.pending + a.public_balance_units + f.units)::text as pending_units,
+            (c.pending + f.units)::text as pending_units,
+            a.public_balance_units::text as unshielded_units,
             c.confirmed::text as confirmed_units,
             s.block_number::text as block_number,
             s.block_hash,
@@ -151,6 +154,7 @@ export async function readStrk20BalanceSnapshot(db: Pool, accountId: string): Pr
     availableUnits: BigInt(row.available_units),
     pendingUnits: BigInt(row.pending_units),
     confirmedUnits: BigInt(row.confirmed_units),
+    unshieldedUnits: BigInt(row.unshielded_units),
     blockNumber: Number(row.block_number),
     blockHash: row.block_hash,
     verifiedAt: row.checked_at.toISOString(),
@@ -163,25 +167,26 @@ export async function writeStrk20BalanceSnapshot(
 ): Promise<{ written: boolean; changed: boolean }> {
   const { rows } = await db.query<{ written: boolean; changed: boolean }>(
     `with prior as (
-       select available_units, pending_units, confirmed_units
+       select available_units, pending_units, confirmed_units, unshielded_units
          from indexing.balance_snapshots where provider_id = $1 and account_ref = $2
      ),
      upsert as (
        insert into indexing.balance_snapshots (provider_id, account_ref, owner_uid, decimals, available_units,
-         pending_units, confirmed_units, block_number, block_hash, providers_agreed, verified_at)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, true, $10)
+         pending_units, confirmed_units, unshielded_units, block_number, block_hash, providers_agreed, verified_at)
+       values ($1, $2, $3, $4, $5, $6, $7, $11, $8, $9, true, $10)
        on conflict (provider_id, account_ref) do update
          set owner_uid = excluded.owner_uid, decimals = excluded.decimals,
              available_units = excluded.available_units, pending_units = excluded.pending_units,
-             confirmed_units = excluded.confirmed_units, block_number = excluded.block_number,
+             confirmed_units = excluded.confirmed_units, unshielded_units = excluded.unshielded_units,
+             block_number = excluded.block_number,
              block_hash = excluded.block_hash, providers_agreed = excluded.providers_agreed,
              verified_at = excluded.verified_at
          where indexing.balance_snapshots.block_number <= excluded.block_number
        returning account_ref
      )
      select exists (select 1 from upsert) as written,
-            coalesce((select (available_units, pending_units, confirmed_units)
-                        is distinct from ($5::numeric, $6::numeric, $7::numeric) from prior), true) as changed`,
+            coalesce((select (available_units, pending_units, confirmed_units, unshielded_units)
+                        is distinct from ($5::numeric, $6::numeric, $7::numeric, $11::numeric) from prior), true) as changed`,
     [
       SNAPSHOT_PROVIDER,
       snapshot.accountId,
@@ -193,6 +198,7 @@ export async function writeStrk20BalanceSnapshot(
       snapshot.blockNumber,
       snapshot.blockHash,
       snapshot.verifiedAt,
+      snapshot.unshieldedUnits.toString(),
     ],
   );
   const row = rows[0];

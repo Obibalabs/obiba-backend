@@ -173,6 +173,7 @@ export class Strk20SavingsProvider implements ConfidentialSavingsProvider {
       availableUnits: null,
       pendingUnits: null,
       confirmedUnits: null,
+      unshieldedUnits: null,
       source: 'LEDGER',
       role: account.balanceRole,
       verifiedAt: null,
@@ -186,6 +187,7 @@ export class Strk20SavingsProvider implements ConfidentialSavingsProvider {
         available_units: string | null;
         pending_units: string | null;
         confirmed_units: string | null;
+        unshielded_units: string | null;
         verified_at: Date | null;
       }>('select * from starknet.strk20_savings_balance_split($1)', [account.accountRef]);
       const first = live.rows[0] ?? null;
@@ -194,9 +196,11 @@ export class Strk20SavingsProvider implements ConfidentialSavingsProvider {
         available_units: string;
         pending_units: string;
         confirmed_units: string;
+        unshielded_units: string | null;
         verified_at: Date;
       }>(
-        `select available_units::text, pending_units::text, confirmed_units::text, verified_at
+        `select available_units::text, pending_units::text, confirmed_units::text,
+                unshielded_units::text, verified_at
            from indexing.balance_snapshots
           where provider_id = 'starknet-strk20' and account_ref = $1 and providers_agreed`,
         [account.accountRef],
@@ -213,6 +217,7 @@ export class Strk20SavingsProvider implements ConfidentialSavingsProvider {
       availableUnits: row.available_units,
       pendingUnits: row.pending_units,
       confirmedUnits: row.confirmed_units,
+      unshieldedUnits: row.unshielded_units ?? '0',
       source: 'LEDGER',
       role: account.balanceRole,
       verifiedAt: row.verified_at?.toISOString() ?? null,
