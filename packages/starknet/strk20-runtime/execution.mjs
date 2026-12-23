@@ -3,7 +3,8 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import service from '../dist/index.js';
 
-const { assertStrk20Shield, authorizeStrk20Invoke, CIRCLE_SEPOLIA_USDC, prepareStrk20Allowance, prepareStrk20ProofInvoke,
+const { assertStrk20Shield, assertStrk20Transfer, assertStrk20Withdraw, authorizeStrk20Invoke, CIRCLE_SEPOLIA_USDC,
+  prepareStrk20Allowance, prepareStrk20ProofInvoke,
   prepareStrk20Submission, STRK20_SEPOLIA, STARKNET_SEPOLIA_CHAIN_ID, strk20Felt, strk20InvokeDigest,
   strk20NextNoteIndex, strk20SelfChannelKey, STRK20_VIEWING_KEY_LIMIT } = service;
 const asset = strk20Felt(CIRCLE_SEPOLIA_USDC.address);
@@ -118,6 +119,10 @@ export async function loadStrk20Execution(sdkDirectory) {
         const decision = assertStrk20Shield(call.calldata.map(felt), { account: sendingAccount, token: asset,
           viewingKey, maxUnits: amount, noteIndexFrom, noteIndexLookahead: 8 });
         if (decision.amountUnits !== amount) throw new Error('STRK20 shield rejected');
+      } else if (intent.direction === 'WITHDRAW') {
+        assertStrk20Withdraw(call.calldata.map(felt), { account: sendingAccount, token: asset, amountUnits: amount });
+      } else {
+        assertStrk20Transfer(call.calldata.map(felt));
       }
       const live = await chain.inspectDeployment();
       await chain.verifyProofBlock(block.number, block.hash, intent.maxPoolFee, live);

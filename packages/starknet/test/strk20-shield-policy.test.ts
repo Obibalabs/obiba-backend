@@ -1,6 +1,7 @@
 import {
-  assertStrk20Shield, decodeStrk20Apply, strk20ChannelKey, strk20NoteId, strk20NoteStorageAddress,
-  strk20NextNoteIndex, strk20Nullifier, strk20PublicKey, strk20SelfChannelKey, strk20SubchannelMarker,
+  assertStrk20Shield, assertStrk20Transfer, assertStrk20Withdraw, decodeStrk20Apply, strk20ChannelKey,
+  strk20NoteId, strk20NoteStorageAddress, strk20NextNoteIndex, strk20Nullifier, strk20PublicKey,
+  strk20SelfChannelKey, strk20SubchannelMarker,
 } from '../src/strk20-shield-policy';
 
 const account = '0x76ea222d7e68da929bf5829bed95cb76acdbd2993a4675ff3c3af29e277fd94';
@@ -202,5 +203,86 @@ describe('strk20NextNoteIndex', () => {
 
   it('refuses a channel beyond the probe limit', async () => {
     await expect(strk20NextNoteIndex(reader(5000).read, channelKey, token, 4096)).rejects.toThrow();
+  });
+});
+
+const changeNote = strk20NoteId(strk20SelfChannelKey(account, viewingKey), token, 3);
+const changePacked = '0x863a1251f0afb05d28d676d037e2032a91058a75cb316f42cbca4fc502644d';
+
+function withdrawCalldata(input: {
+  payTo?: string; payToken?: string; payAmount?: bigint; emitTo?: string; emitToken?: string; emitAmount?: bigint;
+  amount?: bigint; extra?: string[]; count?: string;
+} = {}) {
+  const amount = input.amount ?? 100000n;
+  const hex = (value: bigint) => '0x' + value.toString(16);
+  return [
+    input.count ?? '0x5',
+    '0x3', input.payTo ?? account, input.payToken ?? token, hex(input.payAmount ?? amount),
+    '0x5', '0x11', '0x12', '0x13', input.emitTo ?? account, input.emitToken ?? token, hex(input.emitAmount ?? amount),
+    '0x9', strk20Nullifier(strk20SelfChannelKey(account, viewingKey), token, 0, viewingKey),
+    '0x0', strk20NoteStorageAddress(changeNote), '0x1', changePacked,
+    '0x8', changeNote, changePacked,
+    ...(input.extra ?? []),
+    '0x1',
+  ];
+}
+
+describe('a withdrawal may only pay the account that authorized it', () => {
+  it('accepts the payout the owner asked for', () => {
+    expect(assertStrk20Withdraw(withdrawCalldata(), { account, token, amountUnits: 100000n })).toEqual({ amountUnits: 100000n });
+  });
+
+  it('refuses a payout to any other address', () => {
+    expect(() => assertStrk20Withdraw(withdrawCalldata({ payTo: other }), { account, token, amountUnits: 100000n }))
+      .toThrow('STRK20 withdrawal rejected');
+    expect(() => assertStrk20Withdraw(withdrawCalldata({ emitTo: other }), { account, token, amountUnits: 100000n }))
+      .toThrow('STRK20 withdrawal rejected');
+  });
+
+  it('refuses another amount or another token than the one authorized', () => {
+    for (const changed of [{ payAmount: 100001n }, { emitAmount: 100001n }, { payToken: other }, { emitToken: other }]) {
+      expect(() => assertStrk20Withdraw(withdrawCalldata(changed), { account, token, amountUnits: 100000n }))
+        .toThrow('STRK20 withdrawal rejected');
+    }
+  });
+
+  it('refuses a second payout or a deposit smuggled into the same actions', () => {
+    const second = withdrawCalldata({ count: '0x6', extra: ['0x3', other, token, '0x1'] });
+    expect(() => assertStrk20Withdraw(second, { account, token, amountUnits: 100000n })).toThrow('STRK20 withdrawal rejected');
+    const deposit = withdrawCalldata({ count: '0x6', extra: ['0x6', account, token, '0x1'] });
+    expect(() => assertStrk20Withdraw(deposit, { account, token, amountUnits: 100000n })).toThrow('STRK20 withdrawal rejected');
+    const invoke = withdrawCalldata({ count: '0x6', extra: ['0xa', '0x1', '0x1', other] });
+    expect(() => assertStrk20Withdraw(invoke, { account, token, amountUnits: 100000n })).toThrow('STRK20 withdrawal rejected');
+  });
+
+  it('refuses a withdrawal with no payout at all', () => {
+    const none = [
+      '0x2',
+      '0x9', strk20Nullifier(strk20SelfChannelKey(account, viewingKey), token, 0, viewingKey),
+      '0x8', changeNote, changePacked,
+      '0x1',
+    ];
+    expect(() => assertStrk20Withdraw(none, { account, token, amountUnits: 100000n })).toThrow('STRK20 withdrawal rejected');
+  });
+
+  it('rejects a policy that is not an amount', () => {
+    expect(() => assertStrk20Withdraw(withdrawCalldata(), { account, token, amountUnits: 0n })).toThrow('Invalid STRK20 payout policy');
+  });
+});
+
+describe('a private transfer may not pay out public money', () => {
+  it('accepts actions that only move notes', () => {
+    const notesOnly = [
+      '0x2',
+      '0x9', strk20Nullifier(strk20SelfChannelKey(account, viewingKey), token, 0, viewingKey),
+      '0x8', changeNote, changePacked,
+      '0x1',
+    ];
+    expect(() => assertStrk20Transfer(notesOnly)).not.toThrow();
+  });
+
+  it('refuses a transfer that also withdraws or deposits', () => {
+    expect(() => assertStrk20Transfer(withdrawCalldata())).toThrow('STRK20 transfer rejected');
+    expect(() => assertStrk20Transfer(shieldCalldata())).toThrow('STRK20 transfer rejected');
   });
 });

@@ -78,6 +78,81 @@ test('keeps money parked in the public account apart from money on the way', asy
   expect(snapshot!.unshieldedUnits).toBe(400_000n);
 });
 
+test('counts a settled withdrawal the chain sync has not caught up with yet', async () => {
+  await scanned(200);
+  await note('0xaa', 1_000_000n, 150);
+  await db.admin.query('update starknet.accounts set public_balance_units = 0, last_synced_block = 100 where id = $1', [account]);
+  const operation = randomUUID();
+  await db.admin.query(
+    `insert into starknet.strk20_operations(id, account_id, request_key, direction, amount_units, max_gas_fee, max_pool_fee,
+       state, transaction_hash, reservation_expires_at)
+     values ($1, $2, $3, 'WITHDRAW', 700000, 1000, 100, 'RECONCILED', '0xdd', now() + interval '5 minutes')`,
+    [operation, account, randomUUID()],
+  );
+  await db.admin.query(
+    `insert into starknet.strk20_ledger_entries(operation_id, account_id, entry_kind, units, settled_block, settled_block_hash)
+     values ($1, $2, 'PUBLIC_USDC', 700000, 150, '0xabc')`,
+    [operation, account],
+  );
+
+  const waiting = await readStrk20BalanceSnapshot(db.as.worker, account);
+  expect(waiting!.unshieldedUnits).toBe(700_000n);
+
+  await db.admin.query('update starknet.accounts set public_balance_units = 700000, last_synced_block = 200 where id = $1', [account]);
+  const synced = await readStrk20BalanceSnapshot(db.as.worker, account);
+  expect(synced!.unshieldedUnits).toBe(700_000n);
+});
+
+test('does not keep counting public money a shield has already spent', async () => {
+  await scanned(200);
+  await note('0xaa', 1_000_000n, 150);
+  await db.admin.query('update starknet.accounts set public_balance_units = 400000, last_synced_block = 100 where id = $1', [account]);
+  const operation = randomUUID();
+  await db.admin.query(
+    `insert into starknet.strk20_operations(id, account_id, request_key, direction, amount_units, max_gas_fee, max_pool_fee,
+       state, transaction_hash, reservation_expires_at)
+     values ($1, $2, $3, 'SHIELD', 400000, 1000, 100, 'RECONCILED', '0xde', now() + interval '5 minutes')`,
+    [operation, account, randomUUID()],
+  );
+  await db.admin.query(
+    `insert into starknet.strk20_ledger_entries(operation_id, account_id, entry_kind, units, settled_block, settled_block_hash)
+     values ($1, $2, 'PUBLIC_USDC', -400000, 150, '0xabc')`,
+    [operation, account],
+  );
+  const snapshot = await readStrk20BalanceSnapshot(db.as.worker, account);
+  expect(snapshot!.unshieldedUnits).toBe(0n);
+});
+
+test('the balance the API reads agrees with the snapshot, settled withdrawal included', async () => {
+  await scanned(200);
+  await note('0xaa', 1_000_000n, 150);
+  await db.admin.query('update starknet.accounts set public_balance_units = 0, last_synced_block = 100 where id = $1', [account]);
+  const operation = randomUUID();
+  await db.admin.query(
+    `insert into starknet.strk20_operations(id, account_id, request_key, direction, amount_units, max_gas_fee, max_pool_fee,
+       state, transaction_hash, reservation_expires_at)
+     values ($1, $2, $3, 'WITHDRAW', 700000, 1000, 100, 'RECONCILED', '0xdf', now() + interval '5 minutes')`,
+    [operation, account, randomUUID()],
+  );
+  await db.admin.query(
+    `insert into starknet.strk20_ledger_entries(operation_id, account_id, entry_kind, units, settled_block, settled_block_hash)
+     values ($1, $2, 'PUBLIC_USDC', 700000, 150, '0xabc')`,
+    [operation, account],
+  );
+
+  const client = await db.as.app.connect();
+  try {
+    await client.query('begin');
+    await client.query("select set_config('obiba.uid','uid-1',true)");
+    const { rows } = await client.query(
+      'select available_units, pending_units, unshielded_units from starknet.strk20_savings_balance_split($1)', [account]);
+    expect(rows).toEqual([{ available_units: '1000000', pending_units: '0', unshielded_units: '700000' }]);
+  } finally {
+    await client.query('rollback');
+    client.release();
+  }
+});
+
 test('writes a snapshot, reports the first write as a change and a repeat as none', async () => {
   await scanned(200);
   await note('0xaa', 1_000_000n, 150);

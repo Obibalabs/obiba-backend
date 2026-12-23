@@ -155,6 +155,51 @@ export function assertStrk20Shield(calldata: string[], policy: Strk20ShieldPolic
   return { amountUnits, noteId: note[0]!, noteIndex: matchedIndex };
 }
 
+export type Strk20PayoutPolicy = {
+  account: string;
+  token: string;
+  amountUnits: bigint;
+};
+
+const payoutForbidden = new Set<Strk20ActionName>(['TransferFrom', 'EmitDeposit', 'EmitViewingKeySet',
+  'EmitOpenNoteCreated', 'Invoke', 'InvokeWithComputation']);
+
+function payoutPolicy(policy: Strk20PayoutPolicy) {
+  if (typeof policy.amountUnits !== 'bigint' || policy.amountUnits <= 0n || policy.amountUnits >= u128) {
+    throw new Error('Invalid STRK20 payout policy');
+  }
+  return { account: strk20Felt(policy.account, addressLimit), token: strk20Felt(policy.token, addressLimit) };
+}
+
+export function assertStrk20Withdraw(calldata: string[], policy: Strk20PayoutPolicy): { amountUnits: bigint } {
+  const { account, token } = payoutPolicy(policy);
+  const { actions } = decodeStrk20Apply(calldata);
+  for (const action of actions) if (payoutForbidden.has(action.name)) throw new Error('STRK20 withdrawal rejected');
+  const only = (name: Strk20ActionName) => {
+    const matched = actions.filter((action) => action.name === name);
+    if (matched.length !== 1) throw new Error('STRK20 withdrawal rejected');
+    return matched[0]!.fields;
+  };
+  const paid = only('TransferTo');
+  const emitted = only('EmitWithdrawal');
+  if (paid[0] !== account || paid[1] !== token) throw new Error('STRK20 withdrawal rejected');
+  const amountUnits = BigInt(paid[2]!);
+  if (amountUnits !== policy.amountUnits) throw new Error('STRK20 withdrawal rejected');
+  if (emitted[3] !== account || emitted[4] !== token || BigInt(emitted[5]!) !== amountUnits) {
+    throw new Error('STRK20 withdrawal rejected');
+  }
+  return { amountUnits };
+}
+
+export function assertStrk20Transfer(calldata: string[]): void {
+  const { actions } = decodeStrk20Apply(calldata);
+  for (const action of actions) {
+    if (payoutForbidden.has(action.name) || action.name === 'TransferTo' || action.name === 'EmitWithdrawal') {
+      throw new Error('STRK20 transfer rejected');
+    }
+  }
+}
+
 export async function strk20NextNoteIndex(
   readNoteToken: (noteId: string) => Promise<bigint>,
   channelKey: string,
