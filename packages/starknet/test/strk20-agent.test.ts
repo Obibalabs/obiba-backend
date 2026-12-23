@@ -69,11 +69,11 @@ describe('strk20 approvals', () => {
   it('resolves only the challenge the device signed', async () => {
     const approvals = createStrk20Approvals(5_000);
     const pending = approvals.request('user-1', { digest: '0x1', stage: 'SUBMIT' });
-    expect(approvals.list('user-1')?.digest).toBe('0x1');
-    expect(() => approvals.approve('user-1', '0x2', ['0x2'])).toThrow();
-    approvals.approve('user-1', '0x1', ['0x2']);
+    expect((await approvals.list('user-1'))?.digest).toBe('0x1');
+    await expect(approvals.approve('user-1', '0x2', ['0x2'])).rejects.toThrow();
+    await approvals.approve('user-1', '0x1', ['0x2']);
     await expect(pending).resolves.toEqual(['0x2']);
-    expect(approvals.list('user-1')).toBeNull();
+    expect(await approvals.list('user-1')).toBeNull();
   });
 
   it('rejects a superseded request and a decline', async () => {
@@ -81,7 +81,7 @@ describe('strk20 approvals', () => {
     const first = approvals.request('user-1', { digest: '0x1', stage: 'SUBMIT' });
     const second = approvals.request('user-1', { digest: '0x3', stage: 'SUBMIT' });
     await expect(first).rejects.toThrow();
-    approvals.deny('user-1');
+    await approvals.deny('user-1');
     await expect(second).rejects.toThrow();
   });
 
@@ -90,12 +90,12 @@ describe('strk20 approvals', () => {
     await expect(approvals.request('user-1', { digest: '0x1', stage: 'PROOF' })).rejects.toThrow();
   });
 
-  it('keeps users apart', () => {
+  it('keeps users apart', async () => {
     const approvals = createStrk20Approvals(5_000);
     void approvals.request('user-1', { digest: '0x1', stage: 'SUBMIT' }).catch(() => undefined);
-    expect(approvals.list('user-2')).toBeNull();
-    expect(() => approvals.approve('user-2', '0x1', ['0x2'])).toThrow();
-    approvals.deny('user-1');
+    expect(await approvals.list('user-2')).toBeNull();
+    await expect(approvals.approve('user-2', '0x1', ['0x2'])).rejects.toThrow();
+    await approvals.deny('user-1');
   });
 });
 

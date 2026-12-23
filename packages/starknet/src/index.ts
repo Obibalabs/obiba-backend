@@ -29,4 +29,5 @@ export * from './strk20-sponsor';
 export * from './strk20-submission-recovery';
 export * from './strk20-indexer';
 export * from './strk20-viewing-keys';
+export * from './strk20-approval-store';
 export * from './strk20-discovery';

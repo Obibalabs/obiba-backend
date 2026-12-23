@@ -1,5 +1,6 @@
 import { createDecipheriv, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync } from 'node:crypto';
 import { normalizeHex } from './assets';
+import type { Strk20ApprovalStore } from './strk20-approval-store';
 import type { Strk20KeyStore } from './strk20-viewing-keys';
 
 const KEY_INFO = Buffer.from('obiba-strk20-viewing-key', 'utf8');
@@ -105,20 +106,39 @@ export function createStrk20Vault(store: Strk20KeyStore | null = null, residentT
   };
 }
 
-export function createStrk20Approvals(timeoutMs: number) {
+export function createStrk20Approvals(
+  timeoutMs: number,
+  store: Strk20ApprovalStore | null = null,
+  pollMs = 1_000,
+  sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+) {
   type Entry = {
     challenge: Strk20ApprovalRequest;
     resolve: (signature: string[]) => void;
     reject: (error: Error) => void;
   };
   const pending = new Map<string, Entry>();
+  const settled = async (digest: string): Promise<string[] | null> => {
+    if (!store) return null;
+    const outcome = await store.outcome(digest).catch(() => ({ state: 'PENDING' as const }));
+    if (outcome.state === 'APPROVED') return outcome.signature;
+    if (outcome.state === 'PENDING') return null;
+    throw new Error(
+      outcome.state === 'DENIED' ? 'STRK20 approval declined'
+        : outcome.state === 'SUPERSEDED' ? 'STRK20 approval superseded'
+        : 'STRK20 approval timed out',
+    );
+  };
   return {
-    list(userId: string): Strk20ApprovalRequest | null {
-      return pending.get(userId)?.challenge ?? null;
+    async list(userId: string): Promise<Strk20ApprovalRequest | null> {
+      const held = pending.get(userId)?.challenge;
+      if (held) return held;
+      return store ? store.pending(userId) : null;
     },
-    request(userId: string, challenge: Strk20ApprovalRequest): Promise<string[]> {
+    async request(userId: string, challenge: Strk20ApprovalRequest): Promise<string[]> {
       pending.get(userId)?.reject(new Error('STRK20 approval superseded'));
-      return new Promise<string[]>((resolve, reject) => {
+      if (store) await store.open(userId, challenge, timeoutMs);
+      const waited = new Promise<string[]>((resolve, reject) => {
         const timer = setTimeout(() => {
           pending.delete(userId);
           reject(new Error('STRK20 approval timed out'));
@@ -129,13 +149,35 @@ export function createStrk20Approvals(timeoutMs: number) {
           reject: (error) => { clearTimeout(timer); pending.delete(userId); reject(error); },
         });
       });
+      if (!store) return waited;
+      const deadline = Date.now() + timeoutMs;
+      const polled = (async () => {
+        while (Date.now() < deadline) {
+          await sleep(pollMs);
+          if (!pending.has(userId)) return waited;
+          const signature = await settled(challenge.digest);
+          if (signature) return signature;
+        }
+        throw new Error('STRK20 approval timed out');
+      })();
+      try {
+        return await Promise.race([waited, polled]);
+      } finally {
+        pending.get(userId)?.reject(new Error('STRK20 approval superseded'));
+        await store.forget(challenge.digest).catch(() => undefined);
+      }
     },
-    approve(userId: string, digest: string, signature: string[]) {
+    async approve(userId: string, digest: string, signature: string[]) {
       const entry = pending.get(userId);
-      if (!entry || entry.challenge.digest !== digest) throw new Error('STRK20 approval unavailable');
-      entry.resolve(signature);
+      const recorded = store ? await store.approve(userId, digest, signature) : false;
+      if (entry && entry.challenge.digest === digest) {
+        entry.resolve(signature);
+        return;
+      }
+      if (!recorded) throw new Error('STRK20 approval unavailable');
     },
-    deny(userId: string) {
+    async deny(userId: string) {
+      if (store) await store.deny(userId).catch(() => undefined);
       pending.get(userId)?.reject(new Error('STRK20 approval declined'));
     },
   };

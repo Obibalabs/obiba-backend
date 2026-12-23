@@ -3,7 +3,7 @@ import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import service from '../dist/index.js';
 import { createStrk20SavingsRuntime } from './index.mjs';
 
-const { createStrk20Approvals, createStrk20KeyStore, createStrk20Vault } = service;
+const { createStrk20ApprovalStore, createStrk20Approvals, createStrk20KeyStore, createStrk20Vault } = service;
 const MAX_BODY = 262_144;
 
 function constantTimeEquals(a, b) {
@@ -40,7 +40,8 @@ export async function startStrk20Agent(options) {
   if (typeof token !== 'string' || token.length < 32) throw new Error('STRK20 agent token unavailable');
   const keyStore = viewingKeyStoreSecret === null ? null : createStrk20KeyStore(runtimeConfig.workerPool, viewingKeyStoreSecret);
   const vault = createStrk20Vault(keyStore, keyTtlMs);
-  const approvals = createStrk20Approvals(approvalTimeoutMs);
+  const approvalStore = runtimeConfig.workerPool ? createStrk20ApprovalStore(runtimeConfig.workerPool) : null;
+  const approvals = createStrk20Approvals(approvalTimeoutMs, approvalStore);
   const runtime = await createStrk20SavingsRuntime({
     ...runtimeConfig,
     viewingKey: async (accountAddress) => vault.resolve(accountAddress),
@@ -60,16 +61,16 @@ export async function startStrk20Agent(options) {
       await vault.release(String(body.accountAddress ?? ''));
       return { released: true };
     },
-    'GET /approval': async (_body, url) => ({ challenge: approvals.list(url.searchParams.get('userId') ?? '') }),
+    'GET /approval': async (_body, url) => ({ challenge: await approvals.list(url.searchParams.get('userId') ?? '') }),
     'POST /approval': async (body) => {
       if (typeof body.userId !== 'string' || typeof body.digest !== 'string' || !Array.isArray(body.signature)) {
         throw new Error('Invalid request');
       }
-      approvals.approve(body.userId, body.digest, body.signature);
+      await approvals.approve(body.userId, body.digest, body.signature);
       return { accepted: true };
     },
     'POST /approval/deny': async (body) => {
-      approvals.deny(String(body.userId ?? ''));
+      await approvals.deny(String(body.userId ?? ''));
       return { denied: true };
     },
     'POST /prepare': async (body) => {
