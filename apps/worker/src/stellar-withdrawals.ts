@@ -3,7 +3,7 @@ import type { Logger } from 'pino';
 import type { Pool } from 'pg';
 import { withTx } from '@obiba/db';
 import { publishUserEvents, type EventPublisher } from '@obiba/domain';
-import type { SettlementEvidence, SettlementVerifiers } from '@obiba/intents';
+import { routedPayoutNetwork, type SettlementEvidence, type SettlementVerifiers } from '@obiba/intents';
 
 export interface HolderState {
   exists: boolean;
@@ -201,11 +201,7 @@ export class StellarWithdrawals {
   private matchesEnvironment(row: DueRow): boolean {
     if (row.network === this.opts.network) return true;
     if (row.route !== 'intents') return false;
-    const isMainnet = this.opts.network === 'stellar-mainnet';
-    const allowed = isMainnet
-      ? new Set(['base', 'ethereum', 'arbitrum', 'bsc', 'solana', 'near'])
-      : new Set(['base-sepolia', 'ethereum-sepolia', 'arbitrum-sepolia', 'bsc-testnet', 'aurora-testnet', 'solana-devnet', 'near-testnet']);
-    return allowed.has(row.network);
+    return routedPayoutNetwork(row.network, this.opts.network === 'stellar-mainnet');
   }
 
   async run(limit = 10): Promise<number> {

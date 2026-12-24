@@ -5,9 +5,9 @@ import type { Pool, PoolClient } from 'pg';
 import { withUserTx } from '@obiba/db';
 import { USDC_DECIMALS, killSwitchKey } from '@obiba/domain';
 import {
-  OneClickClient, OneClickRoutingProvider, TidepoolCatalog, chooseRoute, computeExchangeRate, normalizeStarknetAddress, rescaleUnits, routeLimits,
-  routedAssets, validRefundAddress, withdrawalNetworks,
-  type DestinationAsset, type PayoutRail, type SavingsAccountDescriptor, type SavingsContext, type WithdrawalAsset, type WithdrawalExecution,
+  OneClickClient, OneClickRoutingProvider, TESTNET_SETTLEMENT_URLS, TidepoolCatalog, chooseCombinedRoute, chooseRoute, combinedLimits, computeExchangeRate, liveRouteLimits, normalizeStarknetAddress, rescaleUnits, routeLimits,
+  routedAssets, validPayoutAddress, withdrawalNetworks,
+  type DestinationAsset, type LiveLimits, type PayoutRail, type SavingsAccountDescriptor, type SavingsContext, type WithdrawalAsset, type WithdrawalExecution,
   type WithdrawalNetwork, type WithdrawalProblem, type WithdrawalSource,
 } from '@obiba/intents';
 import { deriveOnchainOpId, networkDrawAuthorization } from '@obiba/starknet-service';
@@ -26,18 +26,29 @@ export const VERIFIABLE_NETWORKS_KEY = 'withdrawals:verifiable-networks';
 export const PLAN_TTL_SECONDS = 90;
 const TRANSFER_WINDOW_SECONDS = 600;
 const SLIPPAGE_BPS = 100;
+const CATALOG_TTL_MS = 15_000;
+const BITCOIN_BLOCK_SECONDS = 900;
+const XRP_REQUIRES_TAG = 0x00020000;
 const STARKNET_USDC_KEY = 'USDC_STARKNET_DIRECT';
 const STELLAR_USDC_KEY = 'USDC_STELLAR_DIRECT';
-const ETA_SECONDS: Record<WithdrawalExecution, number> = { ACCOUNT_TRANSFER: 45, LEDGER_PAYOUT: 45, SAVINGS_DIRECT: 90, SAVINGS_ROUTED: 135 };
+const ETA_SECONDS: Record<WithdrawalExecution, number> = { ACCOUNT_TRANSFER: 45, LEDGER_PAYOUT: 45, SAVINGS_DIRECT: 90, SAVINGS_ROUTED: 135, COMBINED: 180 };
 
 export interface WithdrawalPlanInput {
   sourceKind: 'PUBLIC' | 'SAVINGS';
   sourceAccountId: string | null;
   providerId: string | null;
+  parts: Array<{ providerId: string; amount: string }> | null;
   assetKey: string;
   recipient: string;
   memo: string | null;
   amount: string;
+}
+
+export interface StoredPart {
+  providerId: string;
+  sourceNetwork: string;
+  amount: string;
+  custodyAddress: string;
 }
 
 export interface StoredPlan {
@@ -58,6 +69,7 @@ export interface StoredPlan {
   minOut: string;
   expiresAt: string;
   held: boolean;
+  parts: StoredPart[];
   transfer: { accountId: string; accountAddress: string; credentialId: string; nonce: string; expires: number } | null;
 }
 
@@ -92,7 +104,7 @@ type Room = { enabled: boolean; min_units: string; max_units: string; daily_left
 const least = (a: bigint, b: bigint) => (a < b ? a : b);
 
 export function approvedByPasskey(plan: Pick<StoredPlan, 'execution' | 'providerId'>): boolean {
-  return plan.execution === 'LEDGER_PAYOUT' || plan.execution === 'SAVINGS_ROUTED' ||
+  return plan.execution === 'LEDGER_PAYOUT' || plan.execution === 'COMBINED' || plan.execution === 'SAVINGS_ROUTED' ||
     (plan.execution === 'SAVINGS_DIRECT' && plan.providerId !== STRK20_SAVINGS_PROVIDER_ID);
 }
 
@@ -106,7 +118,7 @@ export class WithdrawalOrders {
     @Inject(PG_POOL) private readonly pool: Pool,
     @Inject(REDIS) private readonly redis: Redis,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
-    @Inject(ONECLICK) oneclick: OneClickClient,
+    @Inject(ONECLICK) private readonly oneclick: OneClickClient,
     private readonly starknet: StarknetBackendService,
     private readonly savings: SavingsProviders,
     @Inject(PRIVATE_BALANCES) private readonly balances: PrivateBalances,
@@ -115,7 +127,7 @@ export class WithdrawalOrders {
     this.staticDestinations = withdrawalDestinations(config);
     this.catalog = config.DEPOSIT_NETWORKS === 'tidepool' && !config.WITHDRAW_DESTINATIONS
       ? new TidepoolCatalog(oneclick, {
-          destinationAssetId: config.STELLAR_ROUTING_USDC_ASSET ?? '__none__', isTestnet, fallbackOrigins: [], fallbackDestinations: [],
+          destinationAssetId: config.STELLAR_ROUTING_USDC_ASSET ?? '__none__', isTestnet, fallbackOrigins: [], fallbackDestinations: [], everyChain: true, ttlMs: CATALOG_TTL_MS,
         })
       : null;
     this.router = new OneClickRoutingProvider(oneclick, {
@@ -253,13 +265,18 @@ export class WithdrawalOrders {
     }
     if (account.providerId === STELLAR_SAVINGS_PROVIDER_ID) {
       if (float.savingsIssuer === null) return null;
-      const oneToken = float.savingsIssuer === float.stellarAsset && float.savingsIssuer === this.config.STELLAR_USDC_ISSUER;
+      const oneToken = float.savingsIssuer === float.stellarAsset;
       return {
         kind: 'SAVINGS', providerId: account.providerId, network: this.stellarNetwork(), availableUnits: null,
         directUnits: cap, directAssetKey: STELLAR_USDC_KEY, custodyAddress: oneToken ? (this.config.STELLAR_SETTLEMENT_CUSTODY_ADDRESS ?? null) : null,
       };
     }
     return null;
+  }
+
+  private combined(source: WithdrawalSource, asset: WithdrawalAsset, rails: PayoutRail[]) {
+    const limits = combinedLimits(source, asset, rails);
+    return { combinedMinUnits: limits?.minUnits.toString() ?? null, combinedMaxUnits: limits?.maxUnits.toString() ?? null };
   }
 
   async describe(ctx: SavingsContext) {
@@ -281,7 +298,7 @@ export class WithdrawalOrders {
           id: state.id, kind: state.source.kind, providerId: state.source.providerId, network: state.source.network,
           assets: networks.flatMap((network) => network.assets.flatMap((asset) => {
             const limits = routeLimits(state.source, asset, state.rails);
-            return limits ? [{ assetKey: asset.key, sameAsset: limits.sameAsset, minUnits: limits.minUnits.toString(),
+            return limits ? [{ assetKey: asset.key, sameAsset: limits.sameAsset, ...this.combined(state.source, asset, state.rails), minUnits: limits.minUnits.toString(),
               maxUnits: limits.maxUnits >= 10n ** 30n ? null : limits.maxUnits.toString() }] : [];
           })),
         })),
@@ -291,7 +308,7 @@ export class WithdrawalOrders {
 
   private recipientOf(asset: WithdrawalAsset, raw: string): string | null {
     const value = raw.trim();
-    if (!validRefundAddress(asset.chain, value)) return null;
+    if (!validPayoutAddress(asset.chain, value, !this.mainnet())) return null;
     if (asset.chain !== 'starknet') return value;
     if (/^0x[0-9a-fA-F]{40}$/.test(value)) return null;
     return normalizeStarknetAddress(value);
@@ -312,7 +329,65 @@ export class WithdrawalOrders {
       const body = (await res.json()) as { balances?: Array<{ asset_code?: string; asset_issuer?: string; is_authorized?: boolean }> };
       return (body.balances ?? []).some((b) => b.asset_code === asset.symbol && b.asset_issuer === asset.issuer && b.is_authorized !== false);
     }
+    if (asset.chain === 'xrp' && !this.mainnet()) {
+      const result = (await this.ask(TESTNET_SETTLEMENT_URLS['xrp-testnet']!, { method: 'account_info', params: [{ account: recipient, ledger_index: 'validated' }] })) as {
+        result?: { error?: string; account_data?: { Flags?: number } };
+      };
+      if (result.result?.error === 'actNotFound') return false;
+      if (!result.result?.account_data) throw new Error('ledger unavailable');
+      return ((result.result.account_data.Flags ?? 0) & XRP_REQUIRES_TAG) === 0;
+    }
+    if (asset.chain === 'near' && !/^[0-9a-f]{64}$/.test(recipient)) {
+      const result = (await this.ask(this.config.NEAR_RPC_URLS[0]!, {
+        jsonrpc: '2.0', id: 1, method: 'query', params: { request_type: 'view_account', finality: 'final', account_id: recipient },
+      })) as { result?: unknown; error?: { cause?: { name?: string } } };
+      if (result.result) return true;
+      if (result.error?.cause?.name === 'UNKNOWN_ACCOUNT') return false;
+      throw new Error('ledger unavailable');
+    }
     return true;
+  }
+
+  private async liveLimits(asset: WithdrawalAsset, float: FloatState, recipient?: string): Promise<LiveLimits> {
+    const rail = float.rails.find((r) => r.id === 'intents');
+    if (!rail?.enabled || !float.stellarFunder || !this.config.STELLAR_ROUTING_USDC_ASSET) return { state: 'closed' };
+    return liveRouteLimits(this.oneclick, asset, {
+      originAsset: this.config.STELLAR_ROUTING_USDC_ASSET, refundTo: float.stellarFunder, recipient, minUnits: rail.minUnits,
+      maxUnits: least(rail.maxUnits, rail.roomUnits), inputScale: 10n,
+    });
+  }
+
+  async limits(ctx: SavingsContext, assetKey: string) {
+    const { float, networks, main } = await withUserTx(this.pool, ctx.uid, async (c) => {
+      const state = await this.floats(c);
+      return { float: state, networks: await this.networks(state), main: await this.publicState(c, state, null) };
+    });
+    const asset = networks.flatMap((n) => n.assets).find((a) => a.key === assetKey);
+    if (!asset || !main) return [];
+    const live = asset.assetId === null ? null : await this.liveLimits(asset, float);
+    const priced = live?.state === 'open' ? { ...asset, routeMinUnits: live.minUnits, routeMaxUnits: live.maxUnits } : asset;
+    const { accounts } = await this.savings.registry.describeAccounts(ctx).catch(() => ({ accounts: [] as SavingsAccountDescriptor[] }));
+    const sources = [
+      { id: main.sourceAccountId, source: main.source, rails: main.rails },
+      ...accounts.flatMap((account) => {
+        const source = this.savingsSource(account, null, float);
+        return source ? [{ id: account.providerId, source, rails: float.rails }] : [];
+      }),
+    ];
+    return sources.flatMap(({ id, source, rails }) => {
+      const usable = live && live.state !== 'open' ? rails.filter((r) => r.id !== 'intents') : rails;
+      const limits = routeLimits(source, priced, usable);
+      return limits ? [{ id, kind: source.kind, providerId: source.providerId, network: source.network, assets: [{ assetKey, sameAsset: limits.sameAsset, ...this.combined(source, priced, usable),
+        minUnits: limits.minUnits.toString(), maxUnits: limits.maxUnits >= 10n ** 30n ? null : limits.maxUnits.toString() }] }] : [];
+    });
+  }
+
+  private async ask(url: string, body: unknown): Promise<unknown> {
+    const res = await fetch(url, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(8_000), redirect: 'error',
+    });
+    if (!res.ok) throw new Error('ledger unavailable');
+    return res.json();
   }
 
   async plan(ctx: SavingsContext, input: WithdrawalPlanInput): Promise<WithdrawalPlan> {
@@ -321,11 +396,18 @@ export class WithdrawalOrders {
       stored: null, sameAsset: false, rate: null, providerFeeUsd: null, etaSeconds: null,
     });
     const units = BigInt(input.amount);
-    const account = input.sourceKind === 'SAVINGS'
-      ? (await this.savings.registry.describeAccounts(ctx)).accounts.find((a) => a.providerId === input.providerId) ?? null : null;
-    if (input.sourceKind === 'SAVINGS' && !account) return none('UNAVAILABLE');
-    const balance = account ? await this.savings.registry.get(account.providerId).readBalance(ctx, account).catch(() => null) : null;
-    const available = balance?.availableUnits != null ? BigInt(rescaleUnits(balance.availableUnits, balance.decimals, USDC_DECIMALS)) : null;
+    const wanted = input.sourceKind === 'SAVINGS' ? (input.parts ?? [{ providerId: input.providerId!, amount: input.amount }]) : [];
+    const known = wanted.length > 0 ? (await this.savings.registry.describeAccounts(ctx)).accounts : [];
+    const held = await Promise.all(wanted.flatMap((part) => {
+      const found = known.find((a) => a.providerId === part.providerId);
+      return found ? [(async () => {
+        const balance = await this.savings.registry.get(found.providerId).readBalance(ctx, found).catch(() => null);
+        return { account: found, units: BigInt(part.amount),
+          available: balance?.availableUnits != null ? BigInt(rescaleUnits(balance.availableUnits, balance.decimals, USDC_DECIMALS)) : null };
+      })()] : [];
+    }));
+    if (held.length !== wanted.length) return none('UNAVAILABLE');
+    const account = held[0]?.account ?? null;
     const read = await withUserTx(this.pool, ctx.uid, async (c) => {
       const float = await this.floats(c);
       const networks = await this.networks(float);
@@ -338,14 +420,18 @@ export class WithdrawalOrders {
       ? { ...listed, issuer: read.float.savingsIssuer } : listed;
     const recipient = this.recipientOf(asset, input.recipient);
     if (!recipient) return none('INVALID_ADDRESS');
-    const source = account ? this.savingsSource(account, available, read.float) : read.main.source;
-    if (!source) return none('UNAVAILABLE');
+    const sources = held.flatMap((h) => {
+      const from = this.savingsSource(h.account, h.available, read.float);
+      return from ? [{ source: from, units: h.units }] : [];
+    });
+    if (sources.length !== held.length) return none('UNAVAILABLE');
+    const source = sources[0]?.source ?? read.main.source;
     const own = [read.float.starknetFunder, read.float.stellarFunder, source.custodyAddress];
     if (own.some((address) => address !== null && (asset.chain === 'starknet' ? normalizeStarknetAddress(address) : address) === recipient)) return none('INVALID_ADDRESS');
     if (read.main.transfer && source.kind === 'PUBLIC' && asset.chain === 'starknet' &&
         normalizeStarknetAddress(read.main.transfer.accountAddress) === recipient) return none('INVALID_ADDRESS');
 
-    const decision = chooseRoute(source, asset, account ? read.float.rails : read.main.rails, units);
+    const decision = input.parts ? chooseCombinedRoute(sources, asset, read.float.rails, units) : chooseRoute(source, asset, account ? read.float.rails : read.main.rails, units);
     if (!decision.ok) return none(decision.problem, decision.minUnits, decision.maxUnits);
     try {
       if (!(await this.recipientReady(asset, recipient))) return none('RECIPIENT_NOT_READY');
@@ -366,21 +452,31 @@ export class WithdrawalOrders {
         refundAddress: read.float.stellarFunder!, recipientAddress: recipient, depositMode: 'MEMO', slippageBps: SLIPPAGE_BPS,
         deadlineIso: new Date(now + 3_600_000).toISOString(),
       }).catch(() => null);
-      if (!quote || !/^[1-9]\d*$/.test(quote.amountOut) || !/^[1-9]\d*$/.test(quote.minAmountOut)) return none('QUOTE_UNAVAILABLE');
+      if (!quote || !/^[1-9]\d*$/.test(quote.amountOut) || !/^[1-9]\d*$/.test(quote.minAmountOut)) {
+        const live = await this.liveLimits(asset, read.float, recipient);
+        if (live.state === 'closed') return none('UNAVAILABLE');
+        if (live.state === 'open' && units < live.minUnits) return none('BELOW_MINIMUM', live.minUnits, live.maxUnits);
+        if (live.state === 'open' && units > live.maxUnits) return none('ABOVE_MAXIMUM', live.minUnits, live.maxUnits);
+        return none('QUOTE_UNAVAILABLE');
+      }
       expectedOut = BigInt(quote.amountOut);
       minOut = BigInt(quote.minAmountOut);
       if (minOut > expectedOut) return none('QUOTE_UNAVAILABLE');
       providerFeeUsd = quote.providerSpreadUsd;
-      etaSeconds += quote.timeEstimateSeconds ?? 60;
+      etaSeconds += (quote.timeEstimateSeconds ?? 60) + (asset.chain === 'btc' ? BITCOIN_BLOCK_SECONDS : 0);
       expiresAt = Math.min(expiresAt, Date.parse(quote.deadline));
     }
     const stored: StoredPlan = {
-      planId: randomBytes(16).toString('hex'), uid: ctx.uid, sourceKind: source.kind, sourceAccountId: read.main.sourceAccountId, providerId: source.providerId,
+      planId: randomBytes(16).toString('hex'), uid: ctx.uid, sourceKind: source.kind, sourceAccountId: read.main.sourceAccountId,
+      providerId: route.execution === 'COMBINED' ? null : source.providerId,
       execution: route.execution, payoutRail: route.rail, sourceNetwork: route.execution === 'ACCOUNT_TRANSFER' ? asset.network
         : route.rail && source.kind === 'PUBLIC' ? (route.rail === 'starknet_direct' ? asset.network : this.stellarNetwork()) : source.network,
       amount: units.toString(), asset, recipient,
       memo: route.rail === 'direct' ? input.memo : null, custodyAddress: route.execution === 'SAVINGS_ROUTED' ? source.custodyAddress : null,
       expectedOut: expectedOut.toString(), minOut: minOut.toString(), expiresAt: new Date(expiresAt).toISOString(), held: false,
+      parts: route.execution === 'COMBINED' ? sources.map((s) => ({
+        providerId: s.source.providerId!, sourceNetwork: s.source.network, amount: s.units.toString(), custodyAddress: s.source.custodyAddress!,
+      })) : [],
       transfer: route.execution === 'ACCOUNT_TRANSFER' && read.main.transfer
         ? { ...read.main.transfer, nonce: '0x' + randomBytes(15).toString('hex').replace(/^0+/, '1'), expires: Math.floor(now / 1000) + TRANSFER_WINDOW_SECONDS } : null,
     };
@@ -412,7 +508,8 @@ export class WithdrawalOrders {
 
   binding(plan: StoredPlan): string {
     return ['withdrawal', plan.planId, plan.sourceKind, plan.providerId ?? '', plan.sourceAccountId, plan.execution, plan.amount, plan.asset.key,
-      plan.asset.network, plan.recipient, plan.memo ?? '', plan.minOut].join(':');
+      plan.asset.network, plan.recipient, plan.memo ?? '', plan.minOut,
+      ...plan.parts.map((p) => [p.providerId, p.sourceNetwork, p.amount, p.custodyAddress].join('/'))].join(':');
   }
 
   transferAuthorization(plan: StoredPlan) {
@@ -443,7 +540,12 @@ export class WithdrawalOrders {
         amountOut: plan.expectedOut, minAmountOut: plan.minOut,
       },
     };
-    const { rows } = await c.query<{ status: string; withdrawal: OrderJson | null }>('select * from ops.open_withdrawal_order($1::jsonb)', [JSON.stringify(order)]);
+    const { rows } = plan.execution === 'COMBINED'
+      ? await c.query<{ status: string; withdrawal: OrderJson | null }>('select * from ops.open_combined_withdrawal($1::jsonb, $2::jsonb)', [
+          JSON.stringify(order), JSON.stringify(plan.parts.map((p) => ({
+            provider_id: p.providerId, source_network: p.sourceNetwork, amount: p.amount, custody_address: p.custodyAddress,
+          })))])
+      : await c.query<{ status: string; withdrawal: OrderJson | null }>('select * from ops.open_withdrawal_order($1::jsonb)', [JSON.stringify(order)]);
     return rows[0]!;
   }
 
@@ -461,6 +563,7 @@ export class WithdrawalOrders {
 }
 
 export interface OrderJson {
+  sources?: OrderJson[];
   orderId: string;
   sourceKind: string;
   sourceAccountId: string;

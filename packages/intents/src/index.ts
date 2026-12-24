@@ -421,7 +421,7 @@ export function validRefundAddress(chain: OriginAsset['chain'], address: string)
   }
 }
 
-export type DestinationChain = 'evm' | 'stellar' | 'starknet' | 'solana' | 'near';
+export type DestinationChain = 'evm' | 'stellar' | 'starknet' | 'solana' | 'near' | 'sui' | 'btc' | 'xrp';
 
 export interface DestinationAsset {
   key: string;
@@ -795,16 +795,17 @@ export function buildDynamicOrigins(tokens: OneClickToken[], options: { destinat
   return out;
 }
 
-export function buildDynamicDestinations(tokens: OneClickToken[], options: { sourceAssetId: string; isTestnet: boolean }): DestinationAsset[] {
+export function buildDynamicDestinations(tokens: OneClickToken[], options: { sourceAssetId: string; isTestnet: boolean; everyChain?: boolean }): DestinationAsset[] {
   const chains = options.isTestnet ? TESTNET_CHAINS : MAINNET_CHAINS;
+  const extra = options.everyChain ? new Set<string>(['sui', 'btc', 'xrp']) : new Set<string>();
   const out: DestinationAsset[] = [];
   const seenKeys = new Set<string>();
   for (const t of tokens) {
     if (!t || typeof t.assetId !== 'string' || typeof t.symbol !== 'string' || typeof t.blockchain !== 'string') continue;
     if (t.assetId === options.sourceAssetId) continue;
     const meta = chains[t.blockchain.toLowerCase()];
-    if (!meta || !meta.withdrawable) continue;
-    if (meta.chain !== 'evm' && meta.chain !== 'stellar' && meta.chain !== 'solana' && meta.chain !== 'near') continue;
+    if (!meta || (!meta.withdrawable && !extra.has(meta.chain))) continue;
+    if (meta.chain !== 'evm' && meta.chain !== 'stellar' && meta.chain !== 'solana' && meta.chain !== 'near' && !extra.has(meta.chain)) continue;
     if (!Number.isInteger(t.decimals) || t.decimals < 0 || t.decimals > 24) continue;
     const key = tokenKey(t.symbol, meta.suffix);
     if (!/^[A-Z0-9_]{2,32}$/.test(key) || seenKeys.has(key)) continue;
@@ -817,7 +818,7 @@ export function buildDynamicDestinations(tokens: OneClickToken[], options: { sou
     out.push({
       key,
       label: `${t.symbol} on ${meta.networkName}`,
-      chain: meta.chain,
+      chain: meta.chain as DestinationChain,
       network: meta.network,
       networkName: meta.networkName,
       assetId: t.assetId,
@@ -848,6 +849,7 @@ export class TidepoolCatalog {
       fallbackDestinations: DestinationAsset[];
       ttlMs?: number;
       now?: () => number;
+      everyChain?: boolean;
     },
   ) {}
 
@@ -861,7 +863,9 @@ export class TidepoolCatalog {
       .tokens()
       .then((tokens) => {
         const origins = buildDynamicOrigins(tokens, { destinationAssetId: this.options.destinationAssetId, isTestnet: this.options.isTestnet });
-        const destinations = buildDynamicDestinations(tokens, { sourceAssetId: this.options.destinationAssetId, isTestnet: this.options.isTestnet });
+        const destinations = buildDynamicDestinations(tokens, {
+          sourceAssetId: this.options.destinationAssetId, isTestnet: this.options.isTestnet, everyChain: this.options.everyChain,
+        });
         const ttl = this.options.ttlMs ?? 5 * 60 * 1000;
         this.cached = { origins, destinations, expiresAt: (this.options.now ?? Date.now)() + ttl };
         return { origins, destinations };

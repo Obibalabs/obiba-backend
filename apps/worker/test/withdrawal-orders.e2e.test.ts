@@ -300,6 +300,133 @@ describePg('Withdrawal orders', () => {
     expect(await wallet()).toEqual({ posted: '5000000', held: '0' });
   });
 
+  const combined = async (over: Record<string, unknown> = {}, parts?: Array<Record<string, unknown>>) => {
+    const order = {
+      order_id: randomUUID(), client_ref: randomUUID().replace(/-/g, ''), source_account_id: main, execution: 'COMBINED', payout_rail: 'intents',
+      source_network: 'stellar-testnet', amount: '8510000', network: 'base-sepolia', recipient: EVM, memo: null, target: evmTarget,
+      expected_out: '8490000', min_out: '8400000', ...over,
+    };
+    const list = parts ?? [
+      { provider_id: 'stellar-confidential', source_network: 'stellar-testnet', amount: '6510000', custody_address: STELLAR_FUNDER },
+      { provider_id: 'starknet-strk20', source_network: 'starknet-sepolia', amount: '2000000', custody_address: CUSTODY },
+    ];
+    return asUser(async (c) => (await c.query<{ status: string; withdrawal: any }>(
+      'select * from ops.open_combined_withdrawal($1::jsonb, $2::jsonb)', [JSON.stringify(order), JSON.stringify(list)])).rows[0]!).then((row) => ({ ...row, order, list }));
+  };
+  const relay = (id: string) => asUser(async (c) => (await c.query<{ s: string }>('select ops.bind_withdrawal_relay($1, $2) as s', [id, 'relay-' + id])).rows[0]!.s);
+  const confirm = async (id: string, tx: string) => (await work.query<{ s: string }>('select ops.confirm_withdrawal_source($1, $2) as s', [id, tx])).rows[0]!.s;
+  const failPart = async (id: string, review = false) => (await work.query<{ s: string }>('select ops.fail_withdrawal_source($1, $2, $3) as s', [id, 'source_failed', review])).rows[0]!.s;
+  const plain = () => (randomUUID() + randomUUID()).replace(/-/g, '');
+  const partsOf = (row: { withdrawal: any }) => row.withdrawal.sources.map((s: any) => s.orderId) as [string, string];
+  const payouts = async () => (await admin.query('select order_id, amount::text as amount, destination from ops.personal_withdrawals where uid = $1', [uid])).rows;
+
+  test('two confidential sources become one payment of the full amount', async () => {
+    const row = await combined();
+    expect(row.status).toBe('OK');
+    const [stellar, strk] = partsOf(row);
+    expect(row.withdrawal.sources.map((s: any) => [s.providerId, s.amount, s.state])).toEqual([
+      ['stellar-confidential', '6510000', 'AWAITING_AUTHORIZATION'], ['starknet-strk20', '2000000', 'AWAITING_AUTHORIZATION']]);
+    expect(await relay(stellar)).toBe('OK');
+    expect((await state(row.order.order_id)).state).toBe('AWAITING_AUTHORIZATION');
+    const operation = await strk20(strk, 2_000_000n, CUSTODY);
+    expect(await bind(strk, operation)).toBe('OK');
+    expect((await state(row.order.order_id)).state).toBe('SOURCE_PENDING');
+
+    const tx = plain();
+    expect(await confirm(stellar, tx)).toBe('COLLECTED');
+    expect(await confirm(stellar, tx)).toBe('COLLECTED');
+    expect((await state(row.order.order_id)).state).toBe('SOURCE_PENDING');
+    expect(await wallet()).toEqual({ posted: '6510000', held: '6510000' });
+    expect(await payouts()).toEqual([]);
+
+    const strkTx = hex();
+    await strk20Confirmed(operation, strkTx);
+    paid(strkTx, POOL, CUSTODY, 2_000_000n);
+    const router = jest.fn(async () => quote({ amountOut: '8490000', minAmountOut: '8400000' }));
+    await worker(router).run();
+    expect((await state(row.order.order_id)).state).toBe('PAYING_OUT');
+    expect(await payouts()).toEqual([{ order_id: row.order.order_id, amount: '8510000', destination: DEPOSIT }]);
+    expect(router.mock.calls.map(([q]: any) => [q.dry, q.amount, q.recipientAddress])).toEqual([[true, '85100000', EVM], [false, '85100000', EVM]]);
+    expect(await wallet()).toEqual({ posted: '8510000', held: '8510000' });
+
+    const mine = await asUser(async (c) => (await c.query<{ w: any }>('select w from ops.my_withdrawal_orders(10) as w')).rows.map((r) => r.w));
+    expect(mine.map((w) => w.orderId)).toEqual([row.order.order_id]);
+    expect(mine[0].sources.map((s: any) => s.state)).toEqual(['COLLECTED', 'COLLECTED']);
+  });
+
+  test('a failed source never completes the withdrawal and keeps what already moved', async () => {
+    const row = await combined();
+    const [stellar, strk] = partsOf(row);
+    await relay(stellar);
+    await bind(strk, await strk20(strk, 2_000_000n, CUSTODY));
+    expect(await confirm(stellar, plain())).toBe('COLLECTED');
+    expect(await failPart(strk)).toBe('OK');
+    expect(await state(row.order.order_id)).toMatchObject({ state: 'RETURNED', failure: 'source_failed', destination_tx: null });
+    expect(await wallet()).toEqual({ posted: '6510000', held: '0' });
+    expect(await payouts()).toEqual([]);
+  });
+
+  test('a source that fails first stops the rest and waits for the one already moving', async () => {
+    const row = await combined();
+    const [stellar, strk] = partsOf(row);
+    await relay(stellar);
+    const cancelled = await asUser(async (c) => (await c.query<{ s: string }>('select ops.cancel_withdrawal_order($1) as s', [row.order.order_id])).rows[0]!.s);
+    expect(cancelled).toBe('OK');
+    expect((await state(strk)).state).toBe('EXPIRED');
+    expect((await state(row.order.order_id)).state).toBe('SOURCE_PENDING');
+    expect(await confirm(stellar, plain())).toBe('COLLECTED');
+    expect((await state(row.order.order_id)).state).toBe('RETURNED');
+    expect(await wallet()).toEqual({ posted: '6510000', held: '0' });
+  });
+
+  test('an unknown source outcome is never reported as settled', async () => {
+    const row = await combined();
+    const [stellar, strk] = partsOf(row);
+    await relay(stellar);
+    await bind(strk, await strk20(strk, 2_000_000n, CUSTODY));
+    await failPart(strk, true);
+    await confirm(stellar, plain());
+    expect(await state(row.order.order_id)).toMatchObject({ state: 'REVIEW', failure: 'outcome_unknown' });
+    expect(await wallet()).toEqual({ posted: '6510000', held: '0' });
+  });
+
+  test('sources confirming at the same moment still pay out once', async () => {
+    const row = await combined();
+    const [stellar, strk] = partsOf(row);
+    await relay(stellar);
+    await bind(strk, await strk20(strk, 2_000_000n, CUSTODY));
+    expect(await Promise.all([confirm(stellar, plain()), confirm(strk, hex())])).toEqual(['COLLECTED', 'COLLECTED']);
+    expect((await payouts()).map((p) => p.amount)).toEqual(['8510000']);
+    expect((await state(row.order.order_id)).state).toBe('PAYING_OUT');
+  });
+
+  test('a combined withdrawal nobody authorizes expires without moving money', async () => {
+    const row = await combined();
+    await admin.query("update ops.withdrawal_orders set created_at = now() - interval '16 minutes' where uid = $1", [uid]);
+    await worker().run();
+    expect((await state(row.order.order_id)).state).toBe('EXPIRED');
+    expect(await wallet()).toEqual({ posted: '0', held: '0' });
+  });
+
+  test('a combined withdrawal is refused when its parts do not add up, repeat a source or exceed the room', async () => {
+    const [a, b] = (await combined()).list as [any, any];
+    expect((await combined({}, [a, { ...b, amount: '1000000' }])).status).toBe('INVALID');
+    expect((await combined({ amount: '13020000' }, [a, a])).status).toBe('INVALID');
+    expect((await combined({ amount: '6510000' }, [a])).status).toBe('INVALID');
+    await admin.query('update ops.stellar_withdrawal_policy set max_units = 8000000');
+    expect((await combined()).status).toBe('ABOVE_MAXIMUM');
+  });
+
+  test('repeating a combined request returns the first one and another person cannot touch its parts', async () => {
+    const first = await combined();
+    const again = await combined({ client_ref: first.order.client_ref });
+    expect(again).toMatchObject({ status: 'OK', withdrawal: { orderId: first.order.order_id } });
+    expect((await combined({ client_ref: first.order.client_ref, recipient: '0x' + '2'.repeat(40) })).status).toBe('CONFLICT');
+    const [stellar] = partsOf(first);
+    const other = await asUser(async (c) => (await c.query<{ s: string }>('select ops.bind_withdrawal_relay($1, $2) as s', [stellar, 'relay-other-person'])).rows[0]!.s, 'uid-someone-else');
+    expect(other).toBe('NOT_FOUND');
+  });
+
   test('a quote below the accepted minimum releases the hold', async () => {
     await fund(20_000_000n);
     const { order } = await routed();

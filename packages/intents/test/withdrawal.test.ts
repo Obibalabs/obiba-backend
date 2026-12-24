@@ -1,5 +1,5 @@
 import {
-  SettlementVerifiers, chooseRoute, evmVerifier, routeLimits, routedAssets, slippageForMinimum, solanaVerifier, stellarVerifier, validRefundAddress, withdrawalNetworks,
+  OneClickError, SettlementVerifiers, bitcoinVerifier, buildDynamicDestinations, liveRouteLimits, nearVerifier, probeLadder, routedPayoutNetwork, suiVerifier, TESTNET_SETTLEMENT_URLS, validPayoutAddress, xrpVerifier, chooseCombinedRoute, chooseRoute, combinedLimits, evmVerifier, routeLimits, routedAssets, slippageForMinimum, solanaVerifier, stellarVerifier, validRefundAddress, withdrawalNetworks,
   type DestinationAsset, type PayoutRail, type SettlementCheck, type WithdrawalAsset, type WithdrawalSource,
 } from '../src';
 
@@ -75,6 +75,30 @@ describe('Withdrawal route choice', () => {
   });
 });
 
+describe('One withdrawal from several places', () => {
+  const second: WithdrawalSource = { ...savings, providerId: 'q', network: 'stellar-testnet', availableUnits: null, directAssetKey: stellarUsdc.key, custodyAddress: 'G' };
+  const parts = (a: bigint, b: bigint) => [{ source: savings, units: a * M }, { source: second, units: b * M }];
+
+  test('collects every part and pays out on one rail for the full amount', () => {
+    expect(chooseCombinedRoute(parts(2n, 6n), baseUsdc, rails, 8n * M)).toMatchObject({ ok: true, route: { execution: 'COMBINED', rail: 'intents' } });
+    expect(chooseCombinedRoute(parts(2n, 6n), starknetUsdc, rails, 8n * M)).toMatchObject({ ok: true, route: { execution: 'COMBINED', rail: 'starknet_direct', sameAsset: true } });
+  });
+
+  test('refuses parts that do not add up, repeat a source, overdraw or cannot be collected', () => {
+    expect(chooseCombinedRoute(parts(2n, 5n), baseUsdc, rails, 8n * M)).toMatchObject({ ok: false, problem: 'UNAVAILABLE' });
+    expect(chooseCombinedRoute([{ source: savings, units: M }, { source: savings, units: M }], baseUsdc, rails, 2n * M)).toMatchObject({ ok: false, problem: 'UNAVAILABLE' });
+    expect(chooseCombinedRoute(parts(101n, 1n), baseUsdc, rails, 102n * M)).toMatchObject({ ok: false, problem: 'INSUFFICIENT_FUNDS' });
+    expect(chooseCombinedRoute([{ source: savings, units: M }, { source: { ...second, custodyAddress: null }, units: M }], baseUsdc, rails, 2n * M)).toMatchObject({ ok: false, problem: 'UNAVAILABLE' });
+  });
+
+  test('the total, not each part, must fit the payout limits', () => {
+    expect(combinedLimits(savings, baseUsdc, rails)).toEqual({ minUnits: M, maxUnits: 500n * M });
+    expect(combinedLimits(publicSource, baseUsdc, rails)).toBeNull();
+    expect(chooseCombinedRoute([{ source: savings, units: M / 2n }, { source: second, units: M / 2n }], baseUsdc, rails, M)).toMatchObject({ ok: true });
+    expect(chooseCombinedRoute(parts(1n, 500n), baseUsdc, rails, 501n * M)).toMatchObject({ ok: false, problem: 'ABOVE_MAXIMUM' });
+  });
+});
+
 describe('Delivery evidence', () => {
   const hash = '0x' + 'a'.repeat(64);
   const to = '0x' + '1'.repeat(40);
@@ -115,5 +139,129 @@ describe('Delivery evidence', () => {
     expect(await solanaVerifier('solana-devnet', 'https://rpc', respond(meta)).verify({ ...base, native: true })).toMatchObject({ state: 'verified', amount: 200n });
     expect(await solanaVerifier('solana-devnet', 'https://rpc', respond({ ...meta, postTokenBalances: row('50') })).verify(base)).toMatchObject({ state: 'mismatch' });
     expect(await solanaVerifier('solana-devnet', 'https://rpc', respond({ ...meta, err: {} })).verify(base)).toMatchObject({ state: 'mismatch', reason: 'reverted' });
+  });
+});
+
+const answer = (body: unknown, status = 200) => (async () => new Response(JSON.stringify(body), { status })) as unknown as typeof fetch;
+
+describe('Delivery evidence on the newer networks', () => {
+  const near58 = 'HbvZkKh7tW9QmmHQDQG71HLpMvXjYtucbrmH75ffTXqF';
+  const base = { issuer: null, confirmations: 1, minAmount: 100n };
+
+  test('NEAR counts only the right token paid to the right account', async () => {
+    const wallet = '5c'.repeat(32);
+    const token = 'usdc.tidepool-sandbox.testnet';
+    const tx = (over: { receiver?: string; owner?: string; amount?: string; status?: object } = {}) => ({ transactions: [{
+      execution_outcome: { outcome: { status: { SuccessReceiptId: 'x' } } },
+      receipts: [{ receipt: { receiver_id: over.receiver ?? token }, execution_outcome: { outcome: { status: over.status ?? { SuccessValue: '' }, logs: [
+        'note', `EVENT_JSON:${JSON.stringify({ standard: 'nep141', event: 'ft_transfer', data: [{ old_owner_id: 'v', new_owner_id: over.owner ?? wallet, amount: over.amount ?? '100' }] })}`] } } }],
+    }] });
+    const check = { ...base, hashes: [near58], network: 'near-testnet', token, symbol: 'USDC', native: false, recipient: wallet };
+    expect(await nearVerifier('near-testnet', 'https://x', answer(tx())).verify(check)).toMatchObject({ state: 'verified', amount: 100n, txHash: near58 });
+    expect(await nearVerifier('near-testnet', 'https://x', answer(tx({ amount: '99' }))).verify(check)).toMatchObject({ state: 'mismatch', reason: 'amount' });
+    expect(await nearVerifier('near-testnet', 'https://x', answer(tx({ receiver: 'fake.testnet' }))).verify(check)).toEqual({ state: 'pending' });
+    expect(await nearVerifier('near-testnet', 'https://x', answer(tx({ owner: 'other.testnet' }))).verify(check)).toEqual({ state: 'pending' });
+    expect(await nearVerifier('near-testnet', 'https://x', answer(tx({ status: { Failure: {} } }))).verify(check)).toEqual({ state: 'pending' });
+    expect(await nearVerifier('near-testnet', 'https://x', answer({}, 503)).verify(check)).toEqual({ state: 'pending' });
+  });
+
+  test('Sui needs a final transaction and the exact coin', async () => {
+    const wallet = '0x' + 'a7'.repeat(32);
+    const coin = '0x71a32ced7702bba9a8d23a122971d5973baa610f1689306176ac4f364d68bb3c::tusdc::TUSDC';
+    const tx = (over: { status?: string; checkpoint?: object | null; coin?: string; owner?: string } = {}) => ({ data: { transaction: { effects: {
+      status: over.status ?? 'SUCCESS', checkpoint: over.checkpoint === undefined ? { sequenceNumber: 1 } : over.checkpoint,
+      balanceChanges: { nodes: [{ owner: { address: over.owner ?? wallet }, amount: '100', coinType: { repr: over.coin ?? coin } }] } } } } });
+    const check = { ...base, hashes: ['AnKoQ2JjWSK2bPVdcxznBX4gYcsJknPwWGZV1U8BHWhq'], network: 'sui-testnet', token: coin, symbol: 'USDC', native: false, recipient: wallet };
+    const run = (body: unknown, over = {}) => suiVerifier('sui-testnet', 'https://x', answer(body)).verify({ ...check, ...over });
+    expect(await run(tx())).toMatchObject({ state: 'verified', amount: 100n });
+    expect(await run(tx({ coin: `0x${'0'.repeat(63)}2::sui::SUI` }), { native: true, token: null })).toMatchObject({ state: 'verified' });
+    expect(await run(tx({ coin: '0x1::tusdc::TUSDC' }))).toMatchObject({ state: 'mismatch' });
+    expect(await run(tx({ owner: '0x' + '1'.repeat(64) }))).toMatchObject({ state: 'mismatch' });
+    expect(await run(tx({ status: 'FAILURE' }))).toMatchObject({ state: 'mismatch', reason: 'reverted' });
+    expect(await run(tx({ checkpoint: null }))).toEqual({ state: 'pending' });
+    expect(await run({ data: { transaction: null } })).toEqual({ state: 'pending' });
+  });
+
+  test('XRP uses the delivered amount of a validated payment', async () => {
+    const wallet = 'rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe';
+    const tx = (over = {}, meta = {}) => ({ result: { validated: true, Destination: wallet, TransactionType: 'Payment', Amount: '900', meta: { TransactionResult: 'tesSUCCESS', delivered_amount: '100', ...meta }, ...over } });
+    const check = { ...base, hashes: ['98C5B2E846FEF88AD08D465B10573CDFA441372E14F3ADE07630C6235CF8645A'], network: 'xrp-testnet', token: null, symbol: 'XRP', native: true, recipient: wallet };
+    const run = (body: unknown) => xrpVerifier('xrp-testnet', 'https://x', answer(body)).verify(check);
+    expect(await run(tx())).toMatchObject({ state: 'verified', amount: 100n });
+    expect(await run(tx({}, { delivered_amount: '1' }))).toMatchObject({ state: 'mismatch', reason: 'amount' });
+    expect(await run(tx({}, { delivered_amount: { currency: 'USD', value: '100' } }))).toMatchObject({ state: 'mismatch' });
+    expect(await run(tx({ Destination: 'rOther' }))).toMatchObject({ state: 'mismatch' });
+    expect(await run(tx({ validated: false }))).toEqual({ state: 'pending' });
+    expect(await run({ result: { error: 'txnNotFound' } })).toEqual({ state: 'pending' });
+  });
+
+  test('Bitcoin waits for a block and ignores change outputs', async () => {
+    const wallet = 'tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx';
+    const tx = (confirmed: boolean, value = 100, to = wallet) => ({ vout: [{ scriptpubkey_address: to, value }, { scriptpubkey_address: 'tb1qchange', value: 9_999 }], status: { confirmed } });
+    const check = { ...base, hashes: ['2f294a58d155730d36b578ba8306004260e4831b55c874afeda1eefb77ce3c1a'], network: 'bitcoin-testnet', token: null, symbol: 'BTC', native: true, recipient: wallet };
+    const run = (body: unknown, status = 200) => bitcoinVerifier('bitcoin-testnet', 'https://x/', answer(body, status)).verify(check);
+    expect(await run(tx(true))).toMatchObject({ state: 'verified', amount: 100n });
+    expect(await run(tx(false))).toEqual({ state: 'pending' });
+    expect(await run(tx(true, 99))).toMatchObject({ state: 'mismatch', reason: 'amount' });
+    expect(await run(tx(true, 100, 'tb1qother'))).toMatchObject({ state: 'mismatch' });
+    expect(await run({}, 404)).toEqual({ state: 'pending' });
+  });
+});
+
+test('every testnet network with a delivery check can also be paid', () => {
+  for (const network of Object.keys(TESTNET_SETTLEMENT_URLS)) expect(routedPayoutNetwork(network, false)).toBe(true);
+  expect(routedPayoutNetwork('bitcoin-testnet', true)).toBe(false);
+  expect(routedPayoutNetwork('zcash-testnet', false)).toBe(false);
+});
+
+describe('Addresses on the newer networks', () => {
+  test.each([
+    ['btc', 'tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx', true], ['btc', 'tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsy', false],
+    ['btc', 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4', false], ['btc', '1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa', false], ['btc', 'mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn', true],
+    ['xrp', 'rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe', true], ['xrp', 'rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYf', false],
+    ['sui', '0x' + 'a7'.repeat(32), true], ['sui', '0x' + '0'.repeat(64), false], ['sui', '0x' + '1'.repeat(40), false],
+    ['near', 'ama.testnet', true], ['near', 'ama.near', false], ['near', '5c'.repeat(32), true], ['near', 'ama', false],
+    ['solana', '11111111111111111111111111111111', false],
+  ] as const)('%s %s is %s on testnet', (chain, address, ok) => {
+    expect(validPayoutAddress(chain, address, true)).toBe(ok);
+  });
+});
+
+describe('What a route can carry right now', () => {
+  const ask = (accepts: (units: bigint) => boolean | 'down') => {
+    const quote = jest.fn(async (body: { amount: string; dry: boolean }) => {
+      const verdict = accepts(BigInt(body.amount) / 10n);
+      if (verdict === true) return {} as never;
+      throw new OneClickError('x', verdict === 'down' ? 'ONECLICK_UNAVAILABLE' : 'ROUTE_UNSUPPORTED');
+    });
+    return { quote } as never as Parameters<typeof liveRouteLimits>[0] & { quote: jest.Mock };
+  };
+  const options = { originAsset: 'nep141:o', refundTo: 'G', minUnits: M, maxUnits: 10n * M, inputScale: 10n };
+  const btc = { assetId: 'nep141:btc', chain: 'btc' as const };
+
+  test('asks the provider with trial quotes only and returns the range it accepts', async () => {
+    expect(probeLadder(M, 10n * M)).toEqual([M, 2n * M, 5n * M, 10n * M]);
+    const client = ask((u) => u >= 5n * M);
+    expect(await liveRouteLimits(client, btc, options)).toEqual({ state: 'open', minUnits: 5n * M, maxUnits: 10n * M });
+    expect(client.quote.mock.calls.every(([body]) => body.dry === true)).toBe(true);
+  });
+
+  test('a refused route is closed and an outage is not mistaken for a refusal', async () => {
+    expect(await liveRouteLimits(ask(() => false), btc, options)).toEqual({ state: 'closed' });
+    expect(await liveRouteLimits(ask(() => 'down'), btc, options)).toEqual({ state: 'unknown' });
+    expect(await liveRouteLimits(ask(() => true), btc, { ...options, maxUnits: M / 2n })).toEqual({ state: 'closed' });
+  });
+
+  test('those limits narrow the routed rail but never a direct one', () => {
+    const narrowed = { ...baseUsdc, routeMinUnits: 5n * M, routeMaxUnits: 20n * M };
+    expect(routeLimits(publicSource, narrowed, rails)).toMatchObject({ minUnits: 5n * M, maxUnits: 20n * M });
+    expect(routeLimits(publicSource, { ...starknetUsdc, routeMinUnits: 5n * M, routeMaxUnits: 6n * M }, rails)).toMatchObject({ minUnits: 1n, maxUnits: 500n * M });
+  });
+
+  test('the extra networks are listed only where they are asked for', () => {
+    const tokens = ['sui', 'btc', 'xrp', 'zec', 'hypercore', 'base'].map((blockchain) => ({ assetId: 'nep141:' + blockchain, symbol: 'USDC', blockchain, decimals: 6, contractAddress: blockchain === 'base' ? '0x' + '1'.repeat(40) : undefined })) as never;
+    const list = (everyChain?: boolean) => buildDynamicDestinations(tokens, { sourceAssetId: 'x', isTestnet: true, everyChain }).map((d) => d.network);
+    expect(list()).toEqual(['base-sepolia']);
+    expect(list(true).sort()).toEqual(['base-sepolia', 'bitcoin-testnet', 'sui-testnet', 'xrp-testnet']);
   });
 });

@@ -83,7 +83,7 @@ export class WithdrawalOrderWorker {
     }
     const { rows } = await this.pool.query<{ s: string }>('select ops.confirm_withdrawal_source($1, $2) as s', [row.order_id, row.tx_hash.toLowerCase()]);
     const state = rows[0]?.s ?? 'UNKNOWN';
-    if (state !== 'COMPLETED' && state !== 'PAYING_OUT' && state !== 'RETURNED') {
+    if (state !== 'COMPLETED' && state !== 'PAYING_OUT' && state !== 'RETURNED' && state !== 'COLLECTED') {
       this.log.error({ orderId: row.order_id, state }, 'withdrawal source confirmation rejected');
       return false;
     }

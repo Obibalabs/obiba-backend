@@ -195,7 +195,7 @@ const CHAIN_TX_EXPLORERS: Record<string, string> = {
   'stellar-testnet': 'https://stellar.expert/explorer/testnet/tx/',
   solana: 'https://explorer.solana.com/tx/',
   tron: 'https://tronscan.org/#/transaction/',
-  'bitcoin-testnet': 'https://mempool.space/testnet/tx/',
+  'bitcoin-testnet': 'https://mempool.space/testnet4/tx/',
   'sui-testnet': 'https://suiscan.xyz/testnet/tx/',
   'xrp-testnet': 'https://testnet.xrpl.org/transactions/',
 };

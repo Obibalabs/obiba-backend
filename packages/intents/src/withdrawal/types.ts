@@ -1,7 +1,7 @@
 export type WithdrawalSourceKind = 'PUBLIC' | 'SAVINGS';
-export type WithdrawalExecution = 'ACCOUNT_TRANSFER' | 'LEDGER_PAYOUT' | 'SAVINGS_DIRECT' | 'SAVINGS_ROUTED';
+export type WithdrawalExecution = 'ACCOUNT_TRANSFER' | 'LEDGER_PAYOUT' | 'SAVINGS_DIRECT' | 'SAVINGS_ROUTED' | 'COMBINED';
 export type PayoutRailId = 'starknet_direct' | 'direct' | 'intents';
-export type WithdrawalChainFamily = 'starknet' | 'stellar' | 'evm' | 'solana' | 'near';
+export type WithdrawalChainFamily = 'starknet' | 'stellar' | 'evm' | 'solana' | 'near' | 'sui' | 'btc' | 'xrp';
 
 export type WithdrawalProblem =
   | 'INVALID_ADDRESS'
@@ -24,6 +24,8 @@ export interface WithdrawalAsset {
   issuer: string | null;
   native: boolean;
   confirmations: number;
+  routeMinUnits?: bigint;
+  routeMaxUnits?: bigint;
 }
 
 export interface WithdrawalNetwork {

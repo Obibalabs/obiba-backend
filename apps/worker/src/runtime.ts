@@ -12,7 +12,7 @@ import { FastNearTxIndex, KmsSigner, LocalSigner, NearRpc, RedisNonceSource, Sto
 import { base58 } from '@scure/base';
 import type { WorkerConfig } from './config';
 import { DepositPoller, OutboxDispatcher, Provisioner, Reconciler, Relayer, type Budget } from './core';
-import { DepositRouteRegistry, EvmRpc, MAINNET_DESTINATIONS, OneClickClient, OneClickRoutingProvider, SettlementVerifiers, STELLAR_PASSPHRASES, StellarMemoDepositAdapter, TIDEPOOL_NEAR_USDC, TidepoolCatalog, originsFor, parseDestinations, walletOrigins, evmVerifier, payoutNetwork, solanaVerifier, stellarVerifier } from '@obiba/intents';
+import { DepositRouteRegistry, EvmRpc, MAINNET_DESTINATIONS, OneClickClient, OneClickRoutingProvider, SettlementVerifiers, STELLAR_PASSPHRASES, StellarMemoDepositAdapter, TIDEPOOL_NEAR_USDC, TidepoolCatalog, originsFor, parseDestinations, walletOrigins, TESTNET_SETTLEMENT_URLS, payoutNetwork, routedPayoutNetwork, settlementVerifierFor } from '@obiba/intents';
 import { EvmSourceWatcher, JsonRpcEvm, type WatchedNetwork } from './evm-watcher';
 import { InvoicePaymentTracker, SandboxSettler, WithdrawalTracker } from './tracking';
 import { RecoveryRunner } from './recovery';
@@ -70,11 +70,16 @@ function signers(cfg: WorkerConfig): { factory: Signer; relayer: Signer } {
 export function withdrawalVerifiers(cfg: WorkerConfig): SettlementVerifiers {
   const mainnet = cfg.NEAR_NETWORK === 'mainnet';
   const horizon = cfg.STELLAR_HORIZON_URL ?? (mainnet ? 'https://horizon.stellar.org' : 'https://horizon-testnet.stellar.org');
-  return new SettlementVerifiers([
-    ...Object.entries(cfg.EVM_RPC_URLS).map(([network, url]) => evmVerifier(payoutNetwork(network), new EvmRpc(url))),
-    stellarVerifier(mainnet ? 'stellar-mainnet' : 'stellar-testnet', horizon),
-    ...(cfg.SOLANA_RPC_URL ? [solanaVerifier(mainnet ? 'solana' : 'solana-devnet', cfg.SOLANA_RPC_URL)] : []),
-  ]);
+  const urls: Record<string, string> = {
+    ...(mainnet ? {} : TESTNET_SETTLEMENT_URLS),
+    ...cfg.EVM_RPC_URLS,
+    ...(cfg.SOLANA_RPC_URL ? { [mainnet ? 'solana' : 'solana-devnet']: cfg.SOLANA_RPC_URL } : {}),
+    [mainnet ? 'stellar-mainnet' : 'stellar-testnet']: horizon,
+  };
+  return new SettlementVerifiers(Object.entries(urls)
+    .map(([network, url]) => [payoutNetwork(network), url] as const)
+    .filter(([network]) => network.startsWith('stellar') || routedPayoutNetwork(network, mainnet))
+    .map(([network, url]) => settlementVerifierFor(network, url)));
 }
 
 export class WorkerRuntime {

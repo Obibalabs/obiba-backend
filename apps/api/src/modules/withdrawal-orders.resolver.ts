@@ -49,6 +49,8 @@ export class WithdrawalReachView {
   @Field() sameAsset!: boolean;
   @Field() minUnits!: string;
   @Field(() => String, { nullable: true }) maxUnits!: string | null;
+  @Field(() => String, { nullable: true }) combinedMinUnits!: string | null;
+  @Field(() => String, { nullable: true }) combinedMaxUnits!: string | null;
 }
 
 @ObjectType()
@@ -67,10 +69,17 @@ export class WithdrawalCatalogView {
 }
 
 @InputType()
+export class WithdrawalPartInput {
+  @Field() providerId!: string;
+  @Field() amount!: string;
+}
+
+@InputType()
 export class PlanWithdrawalInput {
   @Field() sourceKind!: string;
   @Field(() => ID, { nullable: true }) sourceAccountId!: string | null;
   @Field(() => String, { nullable: true }) providerId!: string | null;
+  @Field(() => [WithdrawalPartInput], { nullable: true }) parts!: WithdrawalPartInput[] | null;
   @Field() assetKey!: string;
   @Field() recipient!: string;
   @Field(() => String, { nullable: true }) memo!: string | null;
@@ -151,6 +160,7 @@ export class WithdrawalOrderView {
   @Field() createdAt!: string;
   @Field(() => String, { nullable: true }) sourceConfirmedAt!: string | null;
   @Field(() => String, { nullable: true }) completedAt!: string | null;
+  @Field(() => [WithdrawalOrderView]) sources!: WithdrawalOrderView[];
 }
 
 @ObjectType()
@@ -166,9 +176,10 @@ export function toOrderView(o: OrderJson): WithdrawalOrderView {
     id: o.orderId, sourceKind: o.sourceKind, sourceAccountId: o.sourceAccountId, providerId: o.providerId, execution: o.execution,
     sourceNetwork: o.sourceNetwork, amount: o.amount, network: o.network, networkName: o.networkName, assetKey: o.assetKey, symbol: o.symbol,
     decimals: o.decimals, recipient: o.recipient, memo: o.memo, expectedOut: o.expectedOut, minOut: o.minOut,
-    payTo: o.sourceKind === 'SAVINGS' ? (o.custodyAddress ?? o.recipient) : null, state: o.state, sourceTx: o.sourceTx,
+    payTo: o.sourceKind === 'SAVINGS' && o.execution !== 'COMBINED' ? (o.custodyAddress ?? o.recipient) : null, state: o.state, sourceTx: o.sourceTx,
     destinationTx: o.destinationTx, received: o.received, failure: o.failure, createdAt: iso(o.createdAt)!,
     sourceConfirmedAt: iso(o.sourceConfirmedAt), completedAt: iso(o.completedAt),
+    sources: (o.sources ?? []).map(toOrderView),
   };
 }
 
@@ -197,6 +208,13 @@ export class WithdrawalOrdersResolver {
     return this.orders.describe(this.context(req));
   }
 
+  @Query(() => [WithdrawalSourceView])
+  @RateLimit('savings_step')
+  withdrawalLimits(@Context('req') req: ObibaRequest, @Args('assetKey') assetKey: string): Promise<WithdrawalSourceView[]> {
+    if (!/^[A-Z0-9_]{2,40}$/.test(assetKey)) throw appError('BAD_INPUT', 'assetKey');
+    return this.orders.limits(this.context(req), assetKey);
+  }
+
   @Mutation(() => WithdrawalPlanView)
   @RateLimit('savings_step')
   async planWithdrawal(@Context('req') req: ObibaRequest, @Args('input') input: PlanWithdrawalInput): Promise<WithdrawalPlanView> {
@@ -206,11 +224,14 @@ export class WithdrawalOrdersResolver {
     if (!/^[A-Z0-9_]{2,40}$/.test(input.assetKey)) throw appError('BAD_INPUT', 'assetKey');
     if (input.recipient.length > 220) throw appError('BAD_INPUT', 'recipient');
     if (input.sourceAccountId && !UUID.test(input.sourceAccountId)) throw appError('BAD_INPUT', 'sourceAccountId');
-    if ((kind === 'SAVINGS') !== Boolean(input.providerId)) throw appError('BAD_INPUT', 'providerId');
+    const parts = input.parts?.length ? input.parts : null;
+    if (parts && (kind !== 'SAVINGS' || input.providerId || parts.length < 2 || parts.length > 6 ||
+        parts.some((p) => !UNITS.test(p.amount) || !/^[a-z0-9-]{2,40}$/.test(p.providerId)))) throw appError('BAD_INPUT', 'parts');
+    if (!parts && (kind === 'SAVINGS') !== Boolean(input.providerId)) throw appError('BAD_INPUT', 'providerId');
     const memo = input.memo?.trim() || null;
     if (memo && (Buffer.byteLength(memo) > 28 || /[\r\n]/.test(memo))) throw appError('BAD_INPUT', 'memo');
     const plan = await this.orders.plan(this.context(req), {
-      sourceKind: kind, sourceAccountId: input.sourceAccountId ?? null, providerId: input.providerId ?? null,
+      sourceKind: kind, sourceAccountId: input.sourceAccountId ?? null, providerId: input.providerId ?? null, parts,
       assetKey: input.assetKey, recipient: input.recipient, memo, amount: input.amount,
     });
     const s = plan.stored;
@@ -320,7 +341,7 @@ export class WithdrawalOrdersResolver {
   async prepareSavingsWithdrawal(@Context('req') req: ObibaRequest, @Args('id', { type: () => ID }) id: string): Promise<SavingsOperationView> {
     const ctx = this.context(req);
     const order = await this.mine(ctx.uid, id);
-    if (order.sourceKind !== 'SAVINGS' || (order.state !== 'AWAITING_AUTHORIZATION' && order.state !== 'SOURCE_PENDING')) throw appError('CONFLICT');
+    if (order.sourceKind !== 'SAVINGS' || !order.providerId || (order.state !== 'AWAITING_AUTHORIZATION' && order.state !== 'SOURCE_PENDING')) throw appError('CONFLICT');
     const provider = this.savings.registry.get(order.providerId!);
     const handle = await this.savings.registry.prepareOperation(ctx, {
       verb: 'WITHDRAW', amountUnits: order.amount, decimals: 6, requestKey: order.orderId, recipientAccountRef: null,

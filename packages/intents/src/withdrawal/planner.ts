@@ -3,7 +3,7 @@ import type {
   PayoutRail, RouteDecision, WithdrawalAsset, WithdrawalChainFamily, WithdrawalNetwork, WithdrawalRoute, WithdrawalSource,
 } from './types';
 
-const FAMILIES = new Set<string>(['starknet', 'stellar', 'evm', 'solana', 'near']);
+const FAMILIES = new Set<string>(['starknet', 'stellar', 'evm', 'solana', 'near', 'sui', 'btc', 'xrp']);
 const NETWORK_ALIASES: Record<string, string> = { stellar: 'stellar-mainnet' };
 
 export function payoutNetwork(network: string): string {
@@ -53,11 +53,14 @@ function candidates(source: WithdrawalSource, asset: WithdrawalAsset, rails: rea
   const ranked = [...rails].sort((a, b) => Number(a.id === 'intents') - Number(b.id === 'intents'));
   for (const rail of ranked) {
     if (!rail.enabled || !rail.settles(asset)) continue;
-    const ceiling = rail.maxUnits < rail.roomUnits ? rail.maxUnits : rail.roomUnits;
-    if (ceiling < rail.minUnits) continue;
+    const routed = rail.id === 'intents';
+    const floor = routed && asset.routeMinUnits !== undefined && asset.routeMinUnits > rail.minUnits ? asset.routeMinUnits : rail.minUnits;
+    const limit = rail.maxUnits < rail.roomUnits ? rail.maxUnits : rail.roomUnits;
+    const ceiling = routed && asset.routeMaxUnits !== undefined && asset.routeMaxUnits < limit ? asset.routeMaxUnits : limit;
+    if (ceiling < floor) continue;
     out.push({
       execution: source.kind === 'SAVINGS' ? 'SAVINGS_ROUTED' : 'LEDGER_PAYOUT',
-      rail: rail.id, sameAsset: rail.id !== 'intents', minUnits: rail.minUnits, maxUnits: ceiling,
+      rail: rail.id, sameAsset: !routed, minUnits: floor, maxUnits: ceiling,
     });
   }
   return out;
@@ -82,6 +85,35 @@ export function chooseRoute(source: WithdrawalSource, asset: WithdrawalAsset, ra
   }
   const route = candidates(source, asset, rails).find((r) => units >= r.minUnits && units <= r.maxUnits);
   if (route) return { ok: true, route };
+  return { ok: false, problem: units < limits.minUnits ? 'BELOW_MINIMUM' : 'ABOVE_MAXIMUM', ...limits };
+}
+
+export interface CombinedPart {
+  source: WithdrawalSource;
+  units: bigint;
+}
+
+export function combinedLimits(source: WithdrawalSource, asset: WithdrawalAsset, rails: readonly PayoutRail[]): { minUnits: bigint; maxUnits: bigint } | null {
+  if (source.kind !== 'SAVINGS' || !source.custodyAddress) return null;
+  const routes = candidates(source, asset, rails).filter((r) => r.execution === 'SAVINGS_ROUTED');
+  if (routes.length === 0) return null;
+  return {
+    minUnits: routes.reduce((low, r) => (r.minUnits < low ? r.minUnits : low), routes[0]!.minUnits),
+    maxUnits: routes.reduce((high, r) => (r.maxUnits > high ? r.maxUnits : high), 0n),
+  };
+}
+
+export function chooseCombinedRoute(parts: readonly CombinedPart[], asset: WithdrawalAsset, rails: readonly PayoutRail[], units: bigint): RouteDecision {
+  const refuse = (problem: 'UNAVAILABLE' | 'INSUFFICIENT_FUNDS', limits?: { minUnits: bigint; maxUnits: bigint }): RouteDecision =>
+    ({ ok: false, problem, minUnits: limits?.minUnits ?? null, maxUnits: limits?.maxUnits ?? null });
+  const providers = new Set(parts.map((p) => p.source.providerId));
+  if (parts.length < 2 || providers.size !== parts.length || parts.some((p) => p.units <= 0n) || parts.reduce((sum, p) => sum + p.units, 0n) !== units) return refuse('UNAVAILABLE');
+  const reach = parts.map((p) => combinedLimits(p.source, asset, rails));
+  const limits = reach[0];
+  if (!limits || reach.some((r) => r === null)) return refuse('UNAVAILABLE');
+  if (parts.some((p) => p.source.availableUnits !== null && p.units > p.source.availableUnits)) return refuse('INSUFFICIENT_FUNDS', limits);
+  const route = candidates(parts[0]!.source, asset, rails).find((r) => r.execution === 'SAVINGS_ROUTED' && units >= r.minUnits && units <= r.maxUnits);
+  if (route) return { ok: true, route: { ...route, execution: 'COMBINED' } };
   return { ok: false, problem: units < limits.minUnits ? 'BELOW_MINIMUM' : 'ABOVE_MAXIMUM', ...limits };
 }
 

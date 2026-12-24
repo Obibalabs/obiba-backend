@@ -1630,6 +1630,7 @@ input PlanWithdrawalInput {
   amount: String!
   assetKey: String!
   memo: String
+  parts: [WithdrawalPartInput!]
   providerId: String
   recipient: String!
   sourceAccountId: ID
@@ -1881,6 +1882,7 @@ type Query {
   unreadNotificationCount: Int!
   withdrawal(id: String!): WithdrawalView
   withdrawalCatalog: WithdrawalCatalogView!
+  withdrawalLimits(assetKey: String!): [WithdrawalSourceView!]!
   withdrawalOptions: [WithdrawalOption!]!
   withdrawalOrder(id: ID!): WithdrawalOrderView
   withdrawalOrders(first: Int! = 10): [WithdrawalOrderView!]!
@@ -2862,8 +2864,14 @@ type WithdrawalOrderView {
   sourceKind: String!
   sourceNetwork: String!
   sourceTx: String
+  sources: [WithdrawalOrderView!]!
   state: String!
   symbol: String!
+}
+
+input WithdrawalPartInput {
+  amount: String!
+  providerId: String!
 }
 
 type WithdrawalPlanView {
@@ -2886,6 +2894,8 @@ type WithdrawalPlanView {
 
 type WithdrawalReachView {
   assetKey: String!
+  combinedMaxUnits: String
+  combinedMinUnits: String
   maxUnits: String
   minUnits: String!
   sameAsset: Boolean!
