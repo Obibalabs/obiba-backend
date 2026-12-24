@@ -1,0 +1,390 @@
+import { randomUUID } from 'node:crypto';
+import { Pool, type PoolClient } from 'pg';
+import pino from 'pino';
+import { SettlementError, type SettlementVerifiers } from '@obiba/intents';
+import { EVENT_KEYS } from '@obiba/starknet-service';
+import { StarknetWithdrawalWorker, submissionRefused } from '../src/starknet-withdrawals';
+import { StellarWithdrawals } from '../src/stellar-withdrawals';
+import { WithdrawalOrderWorker } from '../src/withdrawal-orders';
+
+const PG_URL = process.env.STARKNET_PG_TEST_URL;
+const describePg = PG_URL ? describe : describe.skip;
+const log = pino({ level: 'silent' });
+const STELLAR_FUNDER = 'GAIH3ULLFQ4DGSECF2AR555KZ4KNDGEKN4AFI4SU2M7B43MGK3QJZNSR';
+const DEPOSIT = 'GCEZWKCA5VLDNRLN3RPRJMRZOX3Z6G5CHCGSNFHEYVXM3XOJMDS674JZ';
+const CUSTODY = '0x7771';
+const POOL = '0x9001';
+const TOKEN = '0x4001';
+const RECIPIENT = '0x0' + '5'.repeat(63);
+const EVM = '0x1111111111111111111111111111111111111111';
+const hex = () => '0x1' + randomUUID().replace(/-/g, '') + randomUUID().replace(/-/g, '').slice(0, 30);
+
+describePg('Withdrawal orders', () => {
+  const admin = new Pool({ connectionString: PG_URL });
+  const app = new Pool({ connectionString: PG_URL, options: '-c role=obiba_app' });
+  const work = new Pool({ connectionString: PG_URL, options: '-c role=obiba_worker' });
+  let uid: string;
+  let main: string;
+  let ledgerRef: string;
+  let starknet: string;
+  let accountAddress: string;
+  const receipts = new Map<string, unknown>();
+  const reader = { getTransactionReceipt: async (tx: string) => (receipts.get(tx) ?? null) as never };
+
+  const asUser = async <T>(run: (c: PoolClient) => Promise<T>, as = uid): Promise<T> => {
+    const c = await app.connect();
+    try {
+      await c.query('begin');
+      await c.query("select set_config('obiba.uid', $1, true)", [as]);
+      const out = await run(c);
+      await c.query('commit');
+      return out;
+    } catch (err) {
+      await c.query('rollback').catch(() => undefined);
+      throw err;
+    } finally {
+      c.release();
+    }
+  };
+
+  const paid = (tx: string, from: string, to: string, units: bigint, over: Record<string, unknown> = {}) =>
+    receipts.set(tx, {
+      blockNumber: 900, finalityStatus: 'ACCEPTED_ON_L2', executionStatus: 'SUCCEEDED',
+      events: [{ fromAddress: TOKEN, keys: [EVENT_KEYS.Transfer, from, to], data: ['0x' + units.toString(16), '0x0'] }], ...over,
+    });
+
+  const fund = async (units: bigint, ref = ledgerRef) => {
+    const id = async (kind: string, ref: string) =>
+      (await admin.query<{ id: string }>("select ledger.ensure_account('REAL', $1, $2, 'USDC') as id", [kind, ref])).rows[0]!.id;
+    await admin.query("select ledger.post_real_journal($1, 'DEPOSIT', $2::jsonb, '{}'::jsonb)", ['test_fund:' + randomUUID(), JSON.stringify([
+      { account_id: await id('EXTERNAL', 'external:test'), amount: (-units).toString(), currency: 'USDC' },
+      { account_id: await id('WALLET', ref), amount: units.toString(), currency: 'USDC' },
+    ])]);
+  };
+
+  const wallet = async () => (await admin.query<{ posted: string; held: string }>(
+    `select coalesce(sum(b.posted), 0)::text as posted, coalesce(sum(b.held), 0)::text as held from ledger.accounts a
+       join ledger.balances b on b.account_id = a.id where a.domain = 'REAL' and a.ref = $1 and a.currency = 'USDC'`, [ledgerRef])).rows[0]!;
+
+  const networkUnits = async () => (await admin.query<{ v: string }>('select public_balance_units::text as v from starknet.accounts where id = $1', [starknet])).rows[0]!.v;
+
+  const starknetTarget = { key: 'USDC_STARKNET_DIRECT', symbol: 'USDC', networkName: 'Starknet Sepolia', decimals: 6, assetId: null, token: TOKEN, issuer: null, native: false };
+  const evmTarget = { key: 'USDC_BASE_SEPOLIA', symbol: 'USDC', networkName: 'Base Sepolia', decimals: 6, assetId: 'nep141:base-test', token: '0x' + '3'.repeat(40), issuer: null, native: false, confirmations: 6 };
+
+  const open = async (over: Record<string, unknown> = {}) => {
+    const order = {
+      order_id: randomUUID(), client_ref: randomUUID().replace(/-/g, ''), source_kind: 'PUBLIC', source_account_id: main, provider_id: null,
+      execution: 'LEDGER_PAYOUT', payout_rail: 'starknet_direct', source_network: 'starknet-sepolia', amount: '5000000', network: 'starknet-sepolia',
+      recipient: RECIPIENT, memo: null, custody_address: null, expected_out: '5000000', min_out: '5000000', target: starknetTarget, ...over,
+    };
+    const row = await asUser(async (c) => (await c.query<{ status: string; withdrawal: Record<string, unknown> | null }>(
+      'select * from ops.open_withdrawal_order($1::jsonb)', [JSON.stringify(order)])).rows[0]!);
+    return { ...row, order };
+  };
+  const routed = (over: Record<string, unknown> = {}) => open({ payout_rail: 'intents', source_network: 'stellar-testnet', network: 'base-sepolia', recipient: EVM,
+    target: evmTarget, expected_out: '4990000', min_out: '4940100', ...over });
+  const savings = (over: Record<string, unknown> = {}) => open({ source_kind: 'SAVINGS', provider_id: 'starknet-strk20', execution: 'SAVINGS_DIRECT', payout_rail: null, ...over });
+
+  const state = async (id: unknown) => (await admin.query<{ state: string; failure: string | null; source_tx: string | null; destination_tx: string | null; received: string | null }>(
+    'select state, failure, source_tx, destination_tx, received from ops.withdrawal_orders where order_id = $1', [id])).rows[0]!;
+  const payout = async (id: unknown) => (await admin.query('select * from ops.personal_withdrawals where order_id = $1', [id])).rows[0]!;
+
+  const publicOperation = async (units: bigint, recipient = RECIPIENT) => {
+    const id = randomUUID();
+    await admin.query(`insert into starknet.operations (id, account_id, owner_uid, account_class, idempotency_key, onchain_op_id, operation_type,
+        asset_contract, public_amount_units, destination_address, call_payload, status)
+      values ($1, $2, $3, 'PERSONAL', $4, $5, 'PUBLIC_TRANSFER', $6, $7, $8, '[]'::jsonb, 'QUEUED')`,
+      [id, starknet, uid, 'withdrawal:' + id, '0x' + id.replace(/-/g, ''), TOKEN, units.toString(), recipient]);
+    return id;
+  };
+  const relayed = (id: string, status: string, tx: string | null) =>
+    admin.query('update starknet.operations set status = $2, tx_hash = $3, block_number = 900 where id = $1', [id, status, tx]);
+  const strk20 = async (orderId: unknown, units: bigint, destination: string) => {
+    const id = randomUUID();
+    await admin.query(`insert into starknet.strk20_operations (id, account_id, request_key, direction, amount_units, max_gas_fee, max_pool_fee, reservation_expires_at, destination_address)
+      values ($1, $2, $3, 'WITHDRAW', $4, 0, 0, now() + interval '10 minutes', $5)`, [id, starknet, orderId, units.toString(), destination.replace(/^0x0+/, '0x')]);
+    return id;
+  };
+  const bind = (orderId: unknown, operation: string) => asUser(async (c) =>
+    (await c.query<{ s: string }>('select ops.bind_withdrawal_savings_operation($1, $2) as s', [orderId, operation])).rows[0]!.s);
+  const strk20Confirmed = (id: string, tx: string) => admin.query(
+    `update starknet.strk20_operations set state = 'RECONCILED', transaction_hash = $2, submission_nonce = '0x1', proof_block_number = 1, proof_block_hash = '0x1',
+       l2_confirmed_at = now(), l2_confirmed_block = 900 where id = $1`, [id, tx]);
+
+  const quote = (over: Record<string, unknown> = {}) => ({ amountOut: '4990000', minAmountOut: '4940100', depositAddress: DEPOSIT, depositMemo: '1234', deadline: new Date(Date.now() + 3_600_000).toISOString(), ...over });
+  const worker = (router: jest.Mock | null = null) => new WithdrawalOrderWorker(work, log, {
+    starknetReaders: [reader, reader], starknetToken: TOKEN, poolAddress: POOL, router: router ? { quoteRoute: router } : null, originAsset: 'nep141:stellar-usdc', paused: async () => false,
+  });
+
+  beforeEach(async () => {
+    uid = 'uid-wd-' + randomUUID().slice(0, 8);
+    ledgerRef = 'pa:' + randomUUID();
+    starknet = randomUUID();
+    accountAddress = '0x1' + randomUUID().replace(/-/g, '');
+    receipts.clear();
+    await admin.query('update ops.withdrawal_orders set withdrawal_id = null');
+    await admin.query('delete from ops.personal_withdrawals');
+    await admin.query('delete from ops.withdrawal_orders');
+    for (const table of ['stellar_withdrawal_policy', 'starknet_withdrawal_policy']) {
+      await admin.query(`insert into ops.${table}(id, enabled, min_units, max_units, daily_units, funder_reserve_units, status_max_age_seconds)
+        values (1, true, 1000000, 500000000, 5000000000, 0, 600) on conflict (id) do update set enabled = true, min_units = 1000000, max_units = 500000000,
+        daily_units = 5000000000, funder_reserve_units = 0, status_max_age_seconds = 600`);
+    }
+    await admin.query(`insert into ops.starknet_funder_status (id, account, usdc_contract, network, usdc_units, strk_units, checked_at, updated_at)
+      values (1, $1, $2, 'starknet-sepolia', 1000000000, 5000000000000000, now(), now()) on conflict (id) do update set account = excluded.account, usdc_units = excluded.usdc_units, checked_at = now()`, [CUSTODY, TOKEN]);
+    await admin.query(`insert into ops.stellar_funder_status (id, account, asset, usdc_units, route_asset, route_usdc_units, native_stroops, checked_at)
+      values (1, $1, $2, 1000000000, $2, 1000000000, 1000000000, now()) on conflict (id) do update set account = excluded.account, usdc_units = excluded.usdc_units,
+      route_asset = excluded.route_asset, route_usdc_units = excluded.route_usdc_units, checked_at = now()`, [STELLAR_FUNDER, 'USDC:' + STELLAR_FUNDER]);
+    await admin.query("insert into identity.users (uid, display_name, phone_e164, email) values ($1, 'Withdraw Tester', $2, $3)",
+      [uid, '+2332' + Math.floor(Math.random() * 1e8).toString().padStart(8, '0'), uid + '@example.test']);
+    main = (await admin.query<{ id: string }>(`insert into identity.personal_accounts (uid, account_type, slot, label, status, network, network_name, asset, asset_decimals, ledger_ref)
+      values ($1, 'PUBLIC', 1, 'Main', 'ACTIVE', 'stellar-testnet', 'Stellar', 'USDC', 6, $2) returning id`, [uid, ledgerRef])).rows[0]!.id;
+    await admin.query(`insert into starknet.accounts (id, owner_uid, business_id, account_class, smart_account_address, stark_public_key, passkey_x, passkey_y, asset_contract,
+        gateway_contract, ledger_contract, public_balance_units, status, gateway_admitted, can_receive, passkey_enabled)
+      values ($1, $2, null, 'PERSONAL', $3, '0x0', '0x11', '0x12', $4, '0x4002', '0x4003', 30000000, 'ACTIVE', true, true, true)`, [starknet, uid, accountAddress, TOKEN]);
+  });
+
+  afterAll(async () => {
+    await Promise.all([admin.end(), app.end(), work.end()]);
+  });
+
+  test('a public same-network withdrawal leaves the account once and completes only on a matching receipt', async () => {
+    await fund(30_000_000n, 'starknet:' + starknet);
+    const operation = await publicOperation(5_000_000n);
+    const opened = await open({ execution: 'ACCOUNT_TRANSFER', payout_rail: null, starknet_account_id: starknet, starknet_operation_id: operation });
+    expect(opened).toMatchObject({ status: 'OK', withdrawal: { state: 'SOURCE_PENDING' } });
+    const id = opened.order.order_id;
+    const tx = hex();
+    await relayed(operation, 'CONFIRMED', tx);
+    await worker().run();
+    expect((await state(id)).state).toBe('SOURCE_PENDING');
+    paid(tx, accountAddress, RECIPIENT, 5_000_000n);
+    await Promise.all([worker().run(), worker().run()]);
+    await worker().run();
+    expect(await state(id)).toMatchObject({ state: 'COMPLETED', destination_tx: tx, received: '5' });
+    expect(await networkUnits()).toBe('25000000');
+    expect((await admin.query('select count(*)::int as n from ledger.journals where op_ref = $1', ['withdrawal_order_source:' + id])).rows[0].n).toBe(1);
+  });
+
+  test('a receipt that pays someone else goes to review and never completes', async () => {
+    const operation = await publicOperation(5_000_000n);
+    const { order } = await open({ execution: 'ACCOUNT_TRANSFER', payout_rail: null, starknet_account_id: starknet, starknet_operation_id: operation });
+    const tx = hex();
+    await relayed(operation, 'CONFIRMED', tx);
+    paid(tx, accountAddress, '0x6666', 5_000_000n);
+    await worker().run();
+    expect(await state(order.order_id)).toMatchObject({ state: 'REVIEW', failure: 'outcome_unknown', destination_tx: null });
+  });
+
+  test('a reverted transfer fails and leaves the balance alone', async () => {
+    const operation = await publicOperation(5_000_000n);
+    const { order } = await open({ execution: 'ACCOUNT_TRANSFER', payout_rail: null, starknet_account_id: starknet, starknet_operation_id: operation });
+    await relayed(operation, 'REVERTED', hex());
+    await worker().run();
+    expect((await state(order.order_id)).state).toBe('FAILED');
+    expect(await networkUnits()).toBe('30000000');
+  });
+
+  test('an operation for another recipient or amount cannot back an order', async () => {
+    const wrong = await publicOperation(5_000_000n, '0x1234');
+    expect((await open({ execution: 'ACCOUNT_TRANSFER', payout_rail: null, starknet_account_id: starknet, starknet_operation_id: wrong })).status).toBe('INVALID');
+    const small = await publicOperation(4_000_000n);
+    expect((await open({ execution: 'ACCOUNT_TRANSFER', payout_rail: null, starknet_account_id: starknet, starknet_operation_id: small })).status).toBe('INVALID');
+  });
+
+  test('money already leaving on-chain cannot be withdrawn twice', async () => {
+    const first = await publicOperation(20_000_000n);
+    expect((await open({ execution: 'ACCOUNT_TRANSFER', payout_rail: null, amount: '20000000', expected_out: '20000000', min_out: '20000000', starknet_account_id: starknet, starknet_operation_id: first })).status).toBe('OK');
+    const second = await publicOperation(20_000_000n);
+    expect((await open({ execution: 'ACCOUNT_TRANSFER', payout_rail: null, amount: '20000000', expected_out: '20000000', min_out: '20000000', starknet_account_id: starknet, starknet_operation_id: second })).status).toBe('INSUFFICIENT_FUNDS');
+  });
+
+  test('a repeated request returns the same withdrawal and holds the money once', async () => {
+    await fund(20_000_000n);
+    const client_ref = randomUUID().replace(/-/g, '');
+    const results = await Promise.all([open({ client_ref }), open({ client_ref }), open({ client_ref })]);
+    expect(results.map((r) => r.status)).toEqual(['OK', 'OK', 'OK']);
+    expect(new Set(results.map((r) => r.withdrawal!.orderId)).size).toBe(1);
+    expect(await wallet()).toEqual({ posted: '20000000', held: '5000000' });
+    expect((await open({ client_ref, amount: '6000000', expected_out: '6000000', min_out: '6000000' })).status).toBe('CONFLICT');
+  });
+
+  test('a payout refused for lack of funds leaves no order and no hold', async () => {
+    await fund(1_000_000n);
+    expect((await open()).status).toBe('INSUFFICIENT_FUNDS');
+    expect((await admin.query('select count(*)::int as n from ops.withdrawal_orders where uid = $1', [uid])).rows[0].n).toBe(0);
+    expect(await wallet()).toEqual({ posted: '1000000', held: '0' });
+  });
+
+  const payoutChain = (over: Record<string, unknown> = {}) => ({
+    funderAddress: CUSTODY, usdcContract: TOKEN, network: 'starknet-sepolia', funderBalances: async () => ({ usdcUnits: 1_000_000_000n, strkUnits: 5_000_000_000_000_000n }),
+    isRecipientContractDeployed: async () => true, sendUsdc: jest.fn(async () => ({ txHash: hex() })), txStatus: async () => ({ state: 'pending' as const, blockNumber: null }), ...over,
+  });
+
+  test('a payout whose send times out is reviewed, not sent again', async () => {
+    await fund(20_000_000n);
+    const { order } = await open();
+    const sendUsdc = jest.fn(async () => { throw new Error('request timed out'); });
+    const w = new StarknetWithdrawalWorker(work, payoutChain({ sendUsdc }) as never, log, { paused: async () => false });
+    await w.run();
+    await w.run();
+    expect(sendUsdc).toHaveBeenCalledTimes(1);
+    expect(await state(order.order_id)).toMatchObject({ state: 'REVIEW', failure: 'outcome_unknown' });
+    expect(await wallet()).toEqual({ posted: '20000000', held: '5000000' });
+  });
+
+  test('a payout the node refused is retried safely', async () => {
+    await fund(20_000_000n);
+    const { order } = await open();
+    const sendUsdc = jest.fn().mockRejectedValueOnce(new Error('Invalid transaction nonce')).mockResolvedValue({ txHash: hex() });
+    const w = new StarknetWithdrawalWorker(work, payoutChain({ sendUsdc }) as never, log, { paused: async () => false });
+    await w.run();
+    await w.run();
+    await w.run();
+    expect(sendUsdc).toHaveBeenCalledTimes(2);
+    expect((await state(order.order_id)).state).toBe('PAYING_OUT');
+  });
+
+  test('only definite refusals count as refused', () => {
+    expect(submissionRefused(new Error('Invalid transaction nonce'))).toBe(true);
+    for (const message of ['fetch failed', 'request timed out', 'socket hang up', 'insufficient response before timeout', 'something odd']) expect(submissionRefused(new Error(message))).toBe(false);
+  });
+
+  test('confidential money goes straight to the wallet and is not added to the public balance', async () => {
+    const { order } = await savings();
+    const operation = await strk20(order.order_id, 5_000_000n, RECIPIENT);
+    expect(await bind(order.order_id, operation)).toBe('OK');
+    const tx = hex();
+    await strk20Confirmed(operation, tx);
+    paid(tx, POOL, RECIPIENT, 5_000_000n);
+    await worker().run();
+    await worker().run();
+    expect(await state(order.order_id)).toMatchObject({ state: 'COMPLETED', destination_tx: tx });
+    expect(await wallet()).toEqual({ posted: '0', held: '0' });
+    expect(await networkUnits()).toBe('30000000');
+  });
+
+  test('a savings operation for a different wallet or amount cannot be bound', async () => {
+    const { order } = await savings();
+    expect(await bind(order.order_id, await strk20(order.order_id, 5_000_000n, '0x1234'))).not.toBe('OK');
+    await admin.query('delete from starknet.strk20_operations where account_id = $1', [starknet]);
+    const other = await savings();
+    expect(await bind(other.order.order_id, await strk20(other.order.order_id, 4_000_000n, RECIPIENT))).not.toBe('OK');
+    expect((await state(order.order_id)).state).toBe('AWAITING_AUTHORIZATION');
+  });
+
+  const routedSavings = async () => {
+    const { order } = await routed({ source_kind: 'SAVINGS', provider_id: 'starknet-strk20', execution: 'SAVINGS_ROUTED', source_network: 'starknet-sepolia', custody_address: CUSTODY });
+    const operation = await strk20(order.order_id, 5_000_000n, CUSTODY);
+    expect(await bind(order.order_id, operation)).toBe('OK');
+    const tx = hex();
+    await strk20Confirmed(operation, tx);
+    paid(tx, POOL, CUSTODY, 5_000_000n);
+    return order.order_id;
+  };
+
+  test('a routed confidential withdrawal is not complete when only the source has settled', async () => {
+    const id = await routedSavings();
+    const router = jest.fn(async () => quote());
+    await worker(router).run();
+    expect((await state(id)).state).toBe('PAYING_OUT');
+    expect(await wallet()).toEqual({ posted: '5000000', held: '5000000' });
+    expect(await payout(id)).toMatchObject({ quote_pending: false, destination: DEPOSIT, memo_id: '1234' });
+    expect(router.mock.calls.map(([q]: any) => [q.dry, q.recipientAddress, q.refundAddress])).toEqual([[true, EVM, STELLAR_FUNDER], [false, EVM, STELLAR_FUNDER]]);
+  });
+
+  test('a routed confidential withdrawal whose route is gone stays in the public balance', async () => {
+    const id = await routedSavings();
+    await worker(jest.fn(async () => quote({ amountOut: '4000000', minAmountOut: '3960000' }))).run();
+    expect(await state(id)).toMatchObject({ state: 'RETURNED', failure: 'price_moved' });
+    expect(await wallet()).toEqual({ posted: '5000000', held: '0' });
+  });
+
+  test('a quote below the accepted minimum releases the hold', async () => {
+    await fund(20_000_000n);
+    const { order } = await routed();
+    await worker(jest.fn(async () => quote({ amountOut: '4940000', minAmountOut: '4900000' }))).run();
+    expect(await state(order.order_id)).toMatchObject({ state: 'FAILED', failure: 'price_moved' });
+    expect(await wallet()).toEqual({ posted: '20000000', held: '0' });
+  });
+
+  test('a routing outage waits instead of failing', async () => {
+    await fund(20_000_000n);
+    const { order } = await routed();
+    await worker(jest.fn(async () => { throw new SettlementError('QUOTE_UNAVAILABLE', 'down'); })).run();
+    expect((await state(order.order_id)).state).toBe('PAYING_OUT');
+    expect((await payout(order.order_id)).quote_pending).toBe(true);
+    await worker(jest.fn(async () => { throw new SettlementError('INVALID_ADDRESS', 'bad'); })).run();
+    expect(await state(order.order_id)).toMatchObject({ state: 'FAILED', failure: 'invalid_destination' });
+  });
+
+  const routing = async (deadline?: string) => {
+    await fund(20_000_000n);
+    const { order } = await routed();
+    await worker(jest.fn(async () => quote(deadline ? { deadline } : {}))).run();
+    return order.order_id;
+  };
+  const stellar = (status: Record<string, unknown>, verify: jest.Mock | null, chain: Record<string, unknown> = {}) => new StellarWithdrawals(work, {
+    funder: STELLAR_FUNDER, routes: ['direct', 'intents'], holder: async () => ({ exists: true, native: 10n ** 10n, trustline: true, authorized: true, usdc: 10n ** 12n }),
+    build: async () => ({ envelope: 'AAAA', hash: 'c'.repeat(64), validUntil: Math.floor(Date.now() / 1000) + 120 }), send: async () => 'pending',
+    status: async () => ({ state: 'success', ledger: 5, fee: 100n, closeTime: 1 }), ...chain,
+  } as never, log, {
+    network: 'stellar-testnet', asset: 'USDC:' + STELLAR_FUNDER, routeAsset: 'USDC:' + STELLAR_FUNDER, ttlSeconds: 120, retentionSeconds: 3600, graceSeconds: 30, paused: async () => false,
+    intents: { status: async () => status as never }, verifiers: verify ? ({ verify } as unknown as SettlementVerifiers) : null,
+  });
+  const success = { status: 'SUCCESS', swapDetails: { destinationChainTxHashes: [{ hash: '0x' + 'd'.repeat(64) }], amountOut: '4990000' } };
+
+  test('a routed withdrawal completes only when delivery is seen on the destination network', async () => {
+    const id = await routing();
+    const verify = jest.fn().mockResolvedValue({ state: 'pending' });
+    for (let i = 0; i < 4; i++) await stellar(success, verify).run();
+    expect((await payout(id)).state).toBe('ROUTING');
+    expect(await state(id)).toMatchObject({ state: 'PAYING_OUT', destination_tx: null });
+    expect((await state(id)).source_tx).toBe('c'.repeat(64));
+    verify.mockResolvedValue({ state: 'verified', txHash: '0x' + 'd'.repeat(64), amount: 4_990_000n });
+    await stellar(success, verify).run();
+    expect(await state(id)).toMatchObject({ state: 'COMPLETED', destination_tx: '0x' + 'd'.repeat(64), received: '4.99' });
+    expect(verify).toHaveBeenLastCalledWith(expect.objectContaining({ network: 'base-sepolia', recipient: EVM, token: evmTarget.token, minAmount: 4_940_100n }));
+    expect(await wallet()).toEqual({ posted: '15000000', held: '0' });
+  });
+
+  test('a provider success with no matching delivery goes to review', async () => {
+    const id = await routing();
+    for (let i = 0; i < 4; i++) await stellar(success, jest.fn().mockResolvedValue({ state: 'mismatch', reason: 'amount' })).run();
+    expect(await state(id)).toMatchObject({ state: 'REVIEW', failure: 'delivery_unverified', destination_tx: null });
+  });
+
+  test('a refund goes back to the balance once', async () => {
+    const id = await routing();
+    const refunded = { status: 'REFUNDED', swapDetails: { refundedAmount: '49000000' } };
+    for (let i = 0; i < 5; i++) await stellar(refunded, jest.fn()).run();
+    expect(await state(id)).toMatchObject({ state: 'RETURNED', failure: 'refunded' });
+    expect(await wallet()).toEqual({ posted: '19900000', held: '0' });
+  });
+
+  test('an attached quote that is about to lapse is never paid', async () => {
+    const id = await routing(new Date(Date.now() + 60_000).toISOString());
+    const send = jest.fn();
+    await stellar(success, jest.fn(), { send }).run();
+    expect(send).not.toHaveBeenCalled();
+    expect(await state(id)).toMatchObject({ state: 'FAILED', failure: 'quote_expired' });
+    expect(await wallet()).toEqual({ posted: '20000000', held: '0' });
+  });
+
+  test('an order nobody authorized expires and cannot be bound afterwards', async () => {
+    const { order } = await savings();
+    await admin.query("update ops.withdrawal_orders set created_at = now() - interval '20 minutes' where order_id = $1", [order.order_id]);
+    await worker().run();
+    expect((await state(order.order_id)).state).toBe('EXPIRED');
+    expect(await bind(order.order_id, await strk20(order.order_id, 5_000_000n, RECIPIENT))).not.toBe('OK');
+  });
+
+  test('another user cannot see, cancel or bind an order', async () => {
+    const { order } = await savings();
+    const operation = await strk20(order.order_id, 5_000_000n, RECIPIENT);
+    const stranger = 'uid-stranger';
+    expect(await asUser(async (c) => (await c.query('select * from ops.my_withdrawal_orders(10, $1)', [order.order_id])).rowCount, stranger)).toBe(0);
+    expect(await asUser(async (c) => (await c.query('select ops.cancel_withdrawal_order($1) as s', [order.order_id])).rows[0].s, stranger)).not.toBe('OK');
+    expect(await asUser(async (c) => (await c.query('select ops.bind_withdrawal_savings_operation($1, $2) as s', [order.order_id, operation])).rows[0].s, stranger)).not.toBe('OK');
+  });
+});

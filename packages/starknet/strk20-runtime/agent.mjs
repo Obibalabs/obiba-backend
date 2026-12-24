@@ -110,6 +110,7 @@ export async function startStrk20Agent(options) {
         maxGasFee: BigInt(intent.maxGasFee ?? 0),
         maxPoolFee: BigInt(intent.maxPoolFee ?? 0),
         recipientId: intent.recipientId ?? undefined,
+        destinationAddress: intent.destinationAddress ?? undefined,
       });
       return { operationId: prepared.id, state: prepared.state, notes: prepared.notes,
         expiresAt: new Date(prepared.expiresAt).toISOString() };

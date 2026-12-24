@@ -24,12 +24,14 @@ export type Strk20Intent = {
   maxGasFee: bigint;
   maxPoolFee: bigint;
   recipientId?: string;
+  destinationAddress?: string;
 };
 
 type OperationRow = {
   id: string;
   direction: Strk20Intent['direction'];
   recipient_id: string | null;
+  destination_address: string | null;
   amount_units: string;
   max_gas_fee: string;
   max_pool_fee: string;
@@ -49,6 +51,7 @@ type NoteRow = { note_id: string; nullifier: string; amount_units: string };
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const u128 = 1n << 128n;
+const addressLimit = (1n << 251n) - 256n;
 
 export type Strk20AuthorizationStage = 'ALLOWANCE' | 'PROOF' | 'SUBMIT';
 export type Strk20AuthorizationBinding = {
@@ -95,20 +98,23 @@ export class Strk20Operations {
   async reserve(intent: Strk20Intent, proofBlock?: Strk20ProofBlock) {
     const { direction, accountId, amountUnits, maxPoolFee, maxGasFee, uid } = intent;
     const recipientId = intent.recipientId?.toLowerCase() ?? null;
+    const requested = intent.destinationAddress ? strk20Felt(intent.destinationAddress, addressLimit) : null;
     if (!uuid.test(accountId) || !uuid.test(intent.requestKey) || !uid ||
         !['SHIELD', 'TRANSFER', 'WITHDRAW'].includes(direction) || amountUnits <= 0n || amountUnits >= u128 ||
         maxGasFee < 0n || maxGasFee >= u128 || maxPoolFee < 0n || maxPoolFee >= u128 ||
-        (direction === 'TRANSFER' ? !recipientId || !uuid.test(recipientId) || recipientId === accountId.toLowerCase() : recipientId !== null)) {
+        (direction === 'TRANSFER' ? !recipientId || !uuid.test(recipientId) || recipientId === accountId.toLowerCase() : recipientId !== null) ||
+        (requested !== null && (direction !== 'WITHDRAW' || requested === '0x0'))) {
       throw new Error('Invalid STRK20 intent');
     }
     if (direction !== 'SHIELD' && (!proofBlock || !Number.isSafeInteger(proofBlock.number) || proofBlock.number < 10 ||
         strk20Felt(proofBlock.hash) === '0x0')) throw new Error('STRK20 proof block unavailable');
     return this.transaction(async (client) => {
-      const [account] = (await client.query<{ asset_contract: string; public_balance_units: string }>(
-        `select asset_contract, public_balance_units from starknet.accounts where id = $1 and owner_uid = $2
+      const [account] = (await client.query<{ asset_contract: string; public_balance_units: string; smart_account_address: string }>(
+        `select asset_contract, public_balance_units, smart_account_address from starknet.accounts where id = $1 and owner_uid = $2
          and account_class = 'PERSONAL' and status = 'ACTIVE' and passkey_enabled and not frozen for update`, [accountId, uid],
       )).rows;
       if (!account || !hexEquals(account.asset_contract, CIRCLE_SEPOLIA_USDC.address)) throw new Error('STRK20 account unavailable');
+      const destination = requested !== null && !hexEquals(requested, account.smart_account_address) ? requested : null;
       if (recipientId) {
         const [recipient] = (await client.query<{ asset_contract: string }>(
           `select asset_contract from starknet.accounts where id = $1 and account_class = 'PERSONAL'
@@ -126,7 +132,8 @@ export class Strk20Operations {
         'select * from starknet.strk20_operations where account_id = $1 and request_key = $2', [accountId, intent.requestKey],
       )).rows;
       if (prior) {
-        if (prior.direction !== direction || prior.recipient_id !== recipientId || BigInt(prior.amount_units) !== amountUnits ||
+        if (prior.direction !== direction || prior.recipient_id !== recipientId || prior.destination_address !== destination ||
+            BigInt(prior.amount_units) !== amountUnits ||
             BigInt(prior.max_gas_fee) !== maxGasFee || BigInt(prior.max_pool_fee) !== maxPoolFee) throw new Error('STRK20 request changed');
         return this.view(client, prior);
       }
@@ -163,9 +170,9 @@ export class Strk20Operations {
       }
       const [operation] = (await client.query<OperationRow>(
         `insert into starknet.strk20_operations(id, account_id, recipient_id, request_key, direction, amount_units,
-           max_gas_fee, max_pool_fee, reservation_expires_at)
-         values ($1,$2,$3,$4,$5,$6,$7,$8,now() + interval '5 minutes') returning *`,
-        [randomUUID(), accountId, recipientId, intent.requestKey, direction, amountUnits.toString(), String(maxGasFee), String(maxPoolFee)],
+           max_gas_fee, max_pool_fee, destination_address, reservation_expires_at)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,now() + interval '5 minutes') returning *`,
+        [randomUUID(), accountId, recipientId, intent.requestKey, direction, amountUnits.toString(), String(maxGasFee), String(maxPoolFee), destination],
       )).rows;
       await client.query(
         `insert into starknet.strk20_note_reservations(note_id, account_id, operation_id)
@@ -198,7 +205,8 @@ export class Strk20Operations {
       if (!row || (row.direction === 'TRANSFER' && !row.recipient)) throw new Error('STRK20 operation unavailable');
       return {
         intent: { uid, accountId: row.account_id, requestKey: row.request_key, direction: row.direction, amountUnits: BigInt(row.amount_units),
-          maxGasFee: BigInt(row.max_gas_fee), maxPoolFee: BigInt(row.max_pool_fee), recipientId: row.recipient_id ?? undefined },
+          maxGasFee: BigInt(row.max_gas_fee), maxPoolFee: BigInt(row.max_pool_fee), recipientId: row.recipient_id ?? undefined,
+          destinationAddress: row.destination_address ?? undefined },
         operation: await this.view(client, row),
         account: { id: row.account_id, address: row.source, uid: row.owner_uid, classHash: strk20Felt(accountClassHash), accountClass: 'PERSONAL' },
         recipient: row.recipient ? { id: row.recipient_id, address: row.recipient, accountClass: 'PERSONAL' } : null,
@@ -208,7 +216,7 @@ export class Strk20Operations {
 
   private static authorizationColumns(digest: string, binding: Strk20AuthorizationBinding) {
     const address = (value: string) => {
-      const felt = strk20Felt(value, (1n << 251n) - 256n);
+      const felt = strk20Felt(value, addressLimit);
       if (felt === '0x0') throw new Error('Invalid STRK20 authorization');
       return felt;
     };
@@ -219,12 +227,12 @@ export class Strk20Operations {
         !authorizationStages.has(binding.stage) || typeof amount !== 'bigint' || amount <= 0n || amount >= u128 ||
         typeof binding.maxGasFee !== 'bigint' || binding.maxGasFee < 0n || binding.maxGasFee >= u128 ||
         typeof binding.maxPoolFee !== 'bigint' || binding.maxPoolFee < 0n || binding.maxPoolFee >= u128 ||
-        (binding.direction === 'TRANSFER') !== (recipient !== null)) {
+        (binding.direction === 'TRANSFER' && recipient === null) || (binding.direction === 'SHIELD' && recipient !== null)) {
       throw new Error('Invalid STRK20 authorization');
     }
     const accountAddress = address(binding.accountAddress);
     const poolAddress = address(binding.poolAddress);
-    if (accountAddress === poolAddress || recipient === accountAddress) throw new Error('Invalid STRK20 authorization');
+    if (accountAddress === poolAddress || recipient === accountAddress || recipient === poolAddress) throw new Error('Invalid STRK20 authorization');
     return {
       digest: tx, operation_id: binding.operationId, account_id: binding.accountId, owner_uid: binding.uid,
       stage: binding.stage, chain_id: strk20Felt(binding.chainId), pool_address: poolAddress,
@@ -252,10 +260,11 @@ export class Strk20Operations {
       const inserted = await client.query(
         `insert into starknet.strk20_authorizations (digest, operation_id, account_id, owner_uid, stage, chain_id,
            pool_address, account_address, asset, direction, amount_units, recipient_address, max_gas_fee, max_pool_fee)
-         select $1, $2, $3, a.owner_uid, $4, $5, $6, $7, $8, o.direction, o.amount_units, $9, o.max_gas_fee, o.max_pool_fee
+         select $1, $2, $3, a.owner_uid, $4, $5, $6, $7, $8, o.direction, o.amount_units, $9::text, o.max_gas_fee, o.max_pool_fee
          from starknet.strk20_operations o join starknet.accounts a on a.id = o.account_id
          where o.id = $2 and o.account_id = $3 and a.owner_uid = $10 and o.direction = $11
            and o.amount_units = $12 and o.max_gas_fee = $13 and o.max_pool_fee = $14
+           and (o.direction <> 'WITHDRAW' or o.destination_address is not distinct from $9::text)
          on conflict (digest) do nothing`,
         [row.digest, row.operation_id, row.account_id, row.stage, row.chain_id, row.pool_address, row.account_address,
           row.asset, row.recipient_address, row.owner_uid, row.direction, row.amount_units, row.max_gas_fee, row.max_pool_fee],
@@ -560,6 +569,7 @@ export class Strk20Operations {
     if (!matched) return operation.state;
     const evidence = await chain.verifySettlement({
       direction: operation.direction, transactionHash: tx, account: operation.source, amountUnits: amount,
+      ...(operation.destination_address ? { destination: operation.destination_address } : {}),
       outputNotes: [...change, ...credits].map((note) => note.id), consumedNullifiers: inputs.map((note) => note.nullifier),
       maxGasFee: BigInt(operation.max_gas_fee), maxPoolFee: BigInt(operation.max_pool_fee),
     });
@@ -583,7 +593,7 @@ export class Strk20Operations {
         [operation.account_id, 'GAS_FRI', -evidence.gasFee], [operation.account_id, 'POOL_FRI', -evidence.poolFee],
       ];
       if (operation.direction === 'TRANSFER') entries.push([operation.recipient_id!, 'SAVINGS_USDC', amount]);
-      else entries.push([operation.account_id, 'PUBLIC_USDC', operation.direction === 'SHIELD' ? -amount : amount]);
+      else if (!operation.destination_address) entries.push([operation.account_id, 'PUBLIC_USDC', operation.direction === 'SHIELD' ? -amount : amount]);
       for (const [accountId, kind, units] of entries) {
         if (units === 0n) continue;
         await client.query(

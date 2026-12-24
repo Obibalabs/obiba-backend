@@ -3,6 +3,7 @@ import type { Logger } from 'pino';
 import type { Pool } from 'pg';
 import { withTx } from '@obiba/db';
 import { publishUserEvents, type EventPublisher } from '@obiba/domain';
+import type { SettlementEvidence, SettlementVerifiers } from '@obiba/intents';
 
 export interface HolderState {
   exists: boolean;
@@ -133,7 +134,11 @@ interface DueRow {
   memo: string | null;
   route: WithdrawalRoute;
   memo_id: string | null;
-  target: { decimals?: number; network?: string } | null;
+  order_id?: string | null;
+  target: {
+    decimals?: number; network?: string; recipient?: string; token?: string | null; issuer?: string | null; symbol?: string;
+    native?: boolean; minAmountOut?: string; confirmations?: number; deadline?: string;
+  } | null;
   updated_at: Date;
   amount: string;
   network: string;
@@ -154,6 +159,7 @@ export interface StellarWithdrawalOptions {
   routeAsset?: string | null;
   intents?: { status(depositAddress: string, depositMemo?: string | null): Promise<IntentsStatus> } | null;
   routeStallSeconds?: number;
+  verifiers?: SettlementVerifiers | null;
 }
 
 export interface IntentsStatus {
@@ -257,12 +263,33 @@ export class StellarWithdrawals {
     return nonInfra?.hash ?? hashes[0]?.hash ?? null;
   }
 
+  private async verifyDelivery(row: DueRow, hashes: string[]): Promise<SettlementEvidence> {
+    const t = row.target;
+    if (!this.opts.verifiers || !t?.recipient || !/^[1-9]\d*$/.test(t.minAmountOut ?? '')) return { state: 'mismatch', reason: 'unsupported_network' };
+    return this.opts.verifiers.verify({
+      hashes, network: row.network, token: t.token ?? null, issuer: t.issuer ?? null, symbol: t.symbol ?? '', native: t.native === true,
+      recipient: t.recipient, minAmount: BigInt(t.minAmountOut!), confirmations: t.confirmations ?? 1,
+    });
+  }
+
   private async followRoute(row: DueRow): Promise<boolean> {
     const st = await this.opts.intents!.status(row.destination, row.memo_id);
     const status = st.status.toUpperCase();
       if (status === 'SUCCESS') {
         const targetNet = row.target?.network ?? row.network;
-        const tx = this.pickDestinationTx(st.swapDetails?.destinationChainTxHashes, targetNet);
+        let tx = this.pickDestinationTx(st.swapDetails?.destinationChainTxHashes, targetNet);
+        if (row.order_id) {
+          const evidence = await this.verifyDelivery(row, (st.swapDetails?.destinationChainTxHashes ?? []).map((h) => h.hash));
+          if (evidence.state === 'pending' && Date.now() - row.updated_at.getTime() <= (this.opts.routeStallSeconds ?? 21_600) * 1000) return false;
+          if (evidence.state !== 'verified') {
+            await this.pool.query("select ops.review_stellar_withdrawal($1, 'delivery_unverified')", [row.withdrawal_id]);
+            await this.recordNote(row, 'WITHDRAWAL_REVIEW', 'Withdrawal under review', 'Our team is reviewing your withdrawal. Your funds remain protected.');
+            await this.notify(row, 'REVIEW_REQUIRED');
+            this.log.error({ withdrawalId: row.withdrawal_id, reason: evidence.state === 'mismatch' ? evidence.reason : 'stalled' }, 'routed withdrawal delivery not verified');
+            return true;
+          }
+          tx = evidence.txHash;
+        }
         const settled = await this.pool.query<{ s: string }>("select ops.settle_route_withdrawal($1, 'SUCCESS', $2, $3, null) as s", [
           row.withdrawal_id,
           tx,
@@ -313,6 +340,7 @@ export class StellarWithdrawals {
     if (!this.chain.routes.includes(row.route)) return this.fail(row, 'route_unavailable');
     if (!StrKey.isValidEd25519PublicKey(row.destination) || row.destination === this.chain.funder) return this.fail(row, 'invalid_destination');
     if (row.route === 'intents' && (!row.memo_id || !this.opts.intents)) return this.fail(row, 'route_unavailable');
+    if (row.order_id && row.route === 'intents' && !(Date.parse(row.target?.deadline ?? '') > Date.now() + 600_000)) return this.fail(row, 'quote_expired');
     const dest = await this.chain.holder(row.destination, row.route);
     if (!dest.exists) return this.fail(row, 'destination_missing');
     if (!dest.trustline || !dest.authorized) return this.fail(row, 'no_trustline');

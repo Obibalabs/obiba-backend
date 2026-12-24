@@ -64,6 +64,7 @@ const Schema = z
     APP_ORIGIN: z.string().url().default('https://app.obiba.example'),
     EVM_RPC_URLS: rpcMap('EVM_RPC_URLS'),
     EVM_VERIFY_RPC_URLS: rpcMap('EVM_VERIFY_RPC_URLS'),
+    SOLANA_RPC_URL: z.string().url().optional(),
     STELLAR_HORIZON_URL: z.string().url().optional(),
     STELLAR_DEPOSIT_ROUTES: z.enum(['off', 'testnet', 'mainnet']).default('off'),
     STELLAR_DEPOSIT_ROUTES_INTERVAL_MS: z.coerce.number().int().min(3_000).max(300_000).default(10_000),
@@ -143,6 +144,7 @@ const Schema = z
     if (c.NODE_ENV === 'production' && c.TX_INDEX_URL && !c.TX_INDEX_URL.startsWith('https://')) fail('TX_INDEX_URL must be https');
     if (c.NODE_ENV === 'production' && [...Object.values(c.EVM_RPC_URLS), ...Object.values(c.EVM_VERIFY_RPC_URLS)].some((u) => !u.startsWith('https://'))) fail('EVM RPC URLs must be https in production');
     const set = c.DEPOSIT_NETWORKS ?? defaultNetworkSet(c.NEAR_NETWORK);
+    if (c.SOLANA_RPC_URL && c.NODE_ENV === 'production' && !c.SOLANA_RPC_URL.startsWith('https://')) fail('SOLANA_RPC_URL must be https');
     const problem = depositNetworkProblem(set, { production: c.NODE_ENV === 'production', nearNetwork: c.NEAR_NETWORK, oneclickUrl: c.ONECLICK_BASE_URL });
     if (problem) fail(problem);
     for (const o of walletOrigins(originsFor(set))) if (!c.EVM_RPC_URLS[o.network]) fail(`EVM_RPC_URLS needs a ${o.network} RPC to watch deposits`);

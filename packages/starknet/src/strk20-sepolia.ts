@@ -329,10 +329,11 @@ export class Strk20SepoliaPool {
 
   async verifySettlement(input: {
     direction: 'SHIELD' | 'TRANSFER' | 'WITHDRAW'; transactionHash: string; account: string; amountUnits: bigint;
-    outputNotes: string[]; consumedNullifiers: string[]; maxPoolFee: bigint; maxGasFee: bigint;
+    outputNotes: string[]; consumedNullifiers: string[]; maxPoolFee: bigint; maxGasFee: bigint; destination?: string;
   }) {
     const tx = normalizeHex(input.transactionHash);
     const account = normalizeHex(input.account);
+    if (input.destination !== undefined && input.direction !== 'WITHDRAW') return null;
     if (!validFelt(tx) || tx === '0x0' || !validFelt(account, ADDRESS_LIMIT) || account === '0x0' ||
         input.outputNotes.some((value) => !validFelt(value) || BigInt(value) === 0n) ||
         input.consumedNullifiers.some((value) => !validFelt(value) || BigInt(value) === 0n) ||
@@ -375,7 +376,7 @@ export class Strk20SepoliaPool {
           (hexEquals(event.keys[0], DEPOSIT) || hexEquals(event.keys[0], WITHDRAWAL)))) return null;
     } else {
       if (publicMovements.length !== 1) return null;
-      const movement = await this.verifyUsdcMovement(tx, account, input.amountUnits, input.direction);
+      const movement = await this.verifyUsdcMovement(tx, input.destination ?? account, input.amountUnits, input.direction);
       if (movement?.finalityStatus !== 'ACCEPTED_ON_L1' || movement.blockHash !== blockHash) return null;
     }
     const nullifierStatus = await Promise.all(input.consumedNullifiers.map((value) => this.readFelt('nullifier_exists', [value], blockHash)));

@@ -406,6 +406,7 @@ export class Strk20SavingsProvider implements ConfidentialSavingsProvider {
       maxGasFee: STRK20_FEE_CEILING.maxGasFee,
       maxPoolFee: STRK20_FEE_CEILING.maxPoolFee,
       recipientId: request.recipientAccountRef ?? undefined,
+      destinationAddress: request.destinationAddress ?? undefined,
     });
     return {
       providerId: this.id,

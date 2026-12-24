@@ -382,6 +382,12 @@ type CommerceView {
   requests: [CheckoutView!]!
 }
 
+input ConfirmWithdrawalInput {
+  approvalJson: String
+  planId: ID!
+  signature: [String!]
+}
+
 type CountryConfigView {
   callingCode: String!
   countryCode: String!
@@ -782,6 +788,7 @@ type Mutation {
   beginTreasuryFundApproval(businessId: ID!, clientId: String!, sourceAccountId: ID, units: String!): PaymentApproval!
   beginTreasuryTransferApproval(businessId: ID!, clientId: String!, kind: TreasuryTransferKind!, recipientTag: String, units: String!): PaymentApproval!
   beginViewOnlySession: Boolean!
+  beginWithdrawal(planId: ID!): WithdrawalAuthorizationView!
   buildDelegate(input: BuildDelegateInput!): UnsignedDelegateView!
   cancelBusinessPrivacyTransition(businessId: ID!, transitionId: ID!): BusinessPrivacyTransitionView!
   cancelMoneyRequest(requestId: String!): String!
@@ -794,12 +801,14 @@ type Mutation {
   cancelRecoveryWithDevice(accountId: String!, signedDelegate: String!): Boolean!
   cancelSavingsAdd(providerId: String!): Boolean!
   cancelSupportRecovery: SupportCaseView!
+  cancelWithdrawal(id: ID!): Boolean!
   changeHandle(handle: String!): Me!
   claimPendingPrivatePayment(paymentId: String, token: String): PendingPrivateClaim!
   completePersonalAccountDeletion(accountId: ID!): PersonalAccount!
   confirmPhone: Boolean!
   confirmSecurityCode(code: String!): Boolean!
   confirmSupportRecovery(newPublicKey: String!, token: String!): SupportRequestReceipt!
+  confirmWithdrawal(input: ConfirmWithdrawalInput!): WithdrawalOrderResult!
   createAccount(input: CreateAccountInput!): Boolean!
   createBusiness(input: CreateBusinessInput!): BusinessMembershipView!
   createInvoice(input: CreateInvoiceInput!): CreatedInvoice!
@@ -834,6 +843,7 @@ type Mutation {
   payCheckout(approvalJson: String, checkoutId: String!, sourceAccountId: String): CheckoutPayResult!
   payCheckoutWithWallet(checkoutId: String!, wallet: String!): CheckoutPayResult!
   payoutCommerceBalance(approvalJson: String, businessId: String!, clientId: String!, units: String!): CommercePayoutResult!
+  planWithdrawal(input: PlanWithdrawalInput!): WithdrawalPlanView!
   prepareInternalTestPayment(input: SandboxRequestInput!): InternalTestPayment!
   prepareInvoicePayment(invoiceId: String!): PreparedOp!
   prepareNetworkDraw(input: PrepareNetworkDrawInput!): NetworkDrawChallengeView!
@@ -841,6 +851,7 @@ type Mutation {
   prepareRemoveDevice(approvalJson: String, publicKey: String!): AccountCall!
   prepareSavingsOperation(input: SavingsOperationInput!): SavingsOperationView!
   prepareSavingsReturn(input: PrepareSavingsReturnInput!): SavingsReturnChallengeView!
+  prepareSavingsWithdrawal(id: ID!): SavingsOperationView!
   prepareStarknetSavings(input: StarknetSavingsProofInput!): StarknetSavingsChallengeView!
   prepareStellarRoute(id: String!): StellarTrustlineDraft
   prepareStellarShield(id: String!): StellarShieldDraft
@@ -912,6 +923,7 @@ type Mutation {
   startRecovery(kitSignature: String, newPublicKey: String!): RecoveryView!
   submitAccountCall(callId: String!, signedDelegate: String!): AccountCall!
   submitSavingsViewingKey(input: SavingsViewingKeyInput!): Boolean!
+  submitSavingsWithdrawal(id: ID!, invocation: InvocationInput!): WithdrawalOrderResult!
   submitSignedOp(idempotencyKey: String!, opId: String!, signedDelegate: String!): SubmitResult!
   submitStellarRoute(envelope: String!, id: String!): StellarDeposit!
   submitStellarShield(id: String!, invocation: InvocationInput!): StellarDeposit!
@@ -1614,6 +1626,16 @@ type PhoneCode {
   sentTo: String!
 }
 
+input PlanWithdrawalInput {
+  amount: String!
+  assetKey: String!
+  memo: String
+  providerId: String
+  recipient: String!
+  sourceAccountId: ID
+  sourceKind: String!
+}
+
 input PrepareNetworkDrawInput {
   amountUnits: String
   businessId: ID
@@ -1858,7 +1880,10 @@ type Query {
   transaction(id: String!): TransactionView
   unreadNotificationCount: Int!
   withdrawal(id: String!): WithdrawalView
+  withdrawalCatalog: WithdrawalCatalogView!
   withdrawalOptions: [WithdrawalOption!]!
+  withdrawalOrder(id: ID!): WithdrawalOrderView
+  withdrawalOrders(first: Int! = 10): [WithdrawalOrderView!]!
   withdrawals(first: Int! = 20): [WithdrawalView!]!
 }
 
@@ -2769,6 +2794,31 @@ enum WithdrawReason {
   REVOKED
 }
 
+type WithdrawalAssetView {
+  decimals: Int!
+  key: String!
+  native: Boolean!
+  symbol: String!
+}
+
+type WithdrawalAuthorizationView {
+  optionsJson: String
+  status: String!
+  transfer: WithdrawalTransferChallenge
+}
+
+type WithdrawalCatalogView {
+  networks: [WithdrawalNetworkView!]!
+  sources: [WithdrawalSourceView!]!
+}
+
+type WithdrawalNetworkView {
+  assets: [WithdrawalAssetView!]!
+  chain: String!
+  key: String!
+  name: String!
+}
+
 type WithdrawalOption {
   chain: String!
   decimals: Int!
@@ -2781,6 +2831,85 @@ type WithdrawalOption {
   priceUsd: String
   symbol: String!
   tokenAddress: String
+}
+
+type WithdrawalOrderResult {
+  status: String!
+  withdrawal: WithdrawalOrderView
+}
+
+type WithdrawalOrderView {
+  amount: String!
+  assetKey: String!
+  completedAt: String
+  createdAt: String!
+  decimals: Int!
+  destinationTx: String
+  execution: String!
+  expectedOut: String!
+  failure: String
+  id: ID!
+  memo: String
+  minOut: String!
+  network: String!
+  networkName: String!
+  payTo: String
+  providerId: String
+  received: String
+  recipient: String!
+  sourceAccountId: ID!
+  sourceConfirmedAt: String
+  sourceKind: String!
+  sourceNetwork: String!
+  sourceTx: String
+  state: String!
+  symbol: String!
+}
+
+type WithdrawalPlanView {
+  decimals: Int
+  etaSeconds: Int
+  execution: String
+  expectedOut: String
+  expiresAt: String
+  maxUnits: String
+  minOut: String
+  minUnits: String
+  networkFee: String!
+  planId: ID
+  providerFeeUsd: String
+  rate: String
+  recipient: String
+  sameAsset: Boolean!
+  status: String!
+}
+
+type WithdrawalReachView {
+  assetKey: String!
+  maxUnits: String
+  minUnits: String!
+  sameAsset: Boolean!
+}
+
+type WithdrawalSourceView {
+  assets: [WithdrawalReachView!]!
+  id: ID!
+  kind: String!
+  network: String!
+  providerId: String
+}
+
+type WithdrawalTransferChallenge {
+  accountAddress: String!
+  accountId: ID!
+  chainId: String!
+  credentialId: String!
+  digest: String!
+  expires: Int!
+  gatewayAddress: String!
+  nonce: String!
+  operationId: String!
+  token: String!
 }
 
 type WithdrawalView {

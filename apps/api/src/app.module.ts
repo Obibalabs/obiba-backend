@@ -29,6 +29,8 @@ import { SupportResolver } from './modules/support.resolver';
 import { HumanCheck } from './security/human-check';
 import { SigningResolver } from './modules/signing.resolver';
 import { WithdrawalsResolver } from './modules/withdrawals.resolver';
+import { WithdrawalOrdersResolver } from './modules/withdrawal-orders.resolver';
+import { WithdrawalOrders } from './modules/withdrawal-orders.service';
 import { InvoicesResolver } from './modules/invoices.resolver';
 import { CommerceResolver } from './modules/commerce.resolver';
 import { PersonalMoneyResolver } from './modules/personal-money.resolver';
@@ -167,6 +169,8 @@ export class AppModule {
       NetworkDrawsResolver,
       SavingsProviders,
       SavingsResolver,
+      WithdrawalOrders,
+      WithdrawalOrdersResolver,
     ];
     return {
       module: AppModule,

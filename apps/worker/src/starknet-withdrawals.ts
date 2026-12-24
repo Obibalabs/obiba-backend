@@ -5,6 +5,7 @@ import { publishUserEvents, type EventPublisher } from '@obiba/domain';
 import { normalizeStarknetAddress } from '@obiba/intents';
 import {
   CIRCLE_SEPOLIA_USDC,
+  RelayerOutOfGas,
   RpcStarknetClient,
   type RelayerSubmitter,
 } from '@obiba/starknet-service';
@@ -119,6 +120,13 @@ export interface StarknetWithdrawalOptions {
   stallSeconds?: number;
 }
 
+export function submissionRefused(err: unknown): boolean {
+  if (err instanceof RelayerOutOfGas) return true;
+  const message = err instanceof Error ? err.message : '';
+  return /not configured|not deployed|does not match|invalid transaction nonce|insufficient|exceeds? balance|validation failure|estimate|contract error|execution error|reverted/i.test(message)
+    && !/timeout|timed out|fetch failed|socket|econn|network|abort|already|duplicate/i.test(message);
+}
+
 export class StarknetWithdrawalWorker {
   constructor(
     private readonly pool: Pool,
@@ -151,6 +159,12 @@ export class StarknetWithdrawalWorker {
     let floatUsdc = refreshed;
 
     if (await this.opts.paused()) return out;
+
+    const stale = await this.pool.query<{ id: string }>('select x as id from ops.stale_starknet_claims() as x');
+    for (const row of stale.rows) {
+      await this.pool.query("select ops.review_stellar_withdrawal($1, 'outcome_unknown')", [row.id]);
+      this.log.error({ withdrawalId: row.id }, 'starknet withdrawal outcome unknown; needs review');
+    }
 
     const due = (await this.pool.query<DueStarknetRow>('select * from ops.starknet_withdrawals_due(20)')).rows;
     const stallMs = (this.opts.stallSeconds ?? 1800) * 1000;
@@ -203,22 +217,32 @@ export class StarknetWithdrawalWorker {
           this.log.warn({ withdrawalId: row.withdrawal_id }, 'starknet float insufficient for queued payout');
           continue;
         }
+        const claimed = await this.pool.query<{ s: string }>('select ops.claim_starknet_withdrawal($1) as s', [row.withdrawal_id]);
+        if (claimed.rows[0]?.s !== 'OK') continue;
+        let sent: { txHash: string };
         try {
-          const sent = await this.chain.sendUsdc(dest, units, row.withdrawal_id);
-          const marked = await this.pool.query<{ s: string }>('select ops.mark_starknet_withdrawal_submitted($1, $2) as s', [
-            row.withdrawal_id,
-            sent.txHash,
-          ]);
-          if (marked.rows[0]?.s === 'OK') {
-            floatUsdc -= units;
-            out.submitted += 1;
-          }
+          sent = await this.chain.sendUsdc(dest, units, row.withdrawal_id);
         } catch (err) {
-          this.log.warn({ withdrawalId: row.withdrawal_id, err: (err as Error).message.slice(0, 120) }, 'starknet withdrawal submit failed');
+          const refused = submissionRefused(err);
+          if (refused) await this.pool.query('select ops.release_starknet_withdrawal_claim($1)', [row.withdrawal_id]);
+          else await this.review(row);
+          this.log.warn({ withdrawalId: row.withdrawal_id, refused, err: (err as Error).message.slice(0, 120) }, 'starknet withdrawal submit failed');
+          continue;
         }
+        floatUsdc -= units;
+        const marked = await this.pool
+          .query<{ s: string }>('select ops.mark_starknet_withdrawal_submitted($1, $2) as s', [row.withdrawal_id, sent.txHash])
+          .catch(() => null);
+        if (marked?.rows[0]?.s === 'OK') out.submitted += 1;
+        else this.log.error({ withdrawalId: row.withdrawal_id, txHash: sent.txHash }, 'starknet withdrawal sent but not recorded');
       }
     }
     return out;
+  }
+
+  private async review(row: DueStarknetRow): Promise<void> {
+    await this.pool.query("select ops.review_stellar_withdrawal($1, 'outcome_unknown')", [row.withdrawal_id]);
+    await this.notify(row, 'REVIEW_REQUIRED');
   }
 
   private async fail(row: DueStarknetRow, reason: string): Promise<void> {

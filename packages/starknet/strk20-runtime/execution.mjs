@@ -31,7 +31,8 @@ export async function loadStrk20Execution(sdkDirectory) {
     try {
       const { intent, operation, account, recipient } = await operations.openExecution(operationId, userId, accountClassHash);
       const sendingAccount = strk20Felt(account.address);
-      const recipientAddress = recipient ? strk20Felt(recipient.address) : null;
+      const destinationAddress = intent.direction === 'WITHDRAW' && intent.destinationAddress ? strk20Felt(intent.destinationAddress) : null;
+      const recipientAddress = recipient ? strk20Felt(recipient.address) : destinationAddress;
       const amount = intent.amountUnits;
       const notes = operation.notes.map((note) => strk20Felt(note));
       if (operation.state !== 'PREPARED' || operation.expiresAt.getTime() <= Date.now() ||
@@ -39,6 +40,8 @@ export async function loadStrk20Execution(sdkDirectory) {
           sendingAccount === '0x0' || sendingAccount === pool || typeof amount !== 'bigint' || amount <= 0n ||
           (intent.direction === 'TRANSFER' && (!recipientAddress || recipientAddress === sendingAccount ||
             recipientAddress === pool || recipientAddress === '0x0' || recipient.id !== intent.recipientId || recipient.accountClass !== 'PERSONAL')) ||
+          (destinationAddress && (destinationAddress === sendingAccount || destinationAddress === pool || destinationAddress === '0x0')) ||
+          (intent.destinationAddress && !destinationAddress) ||
           !(viewingKeyBytes instanceof Uint8Array) || viewingKeyBytes.length !== 32) throw new Error('Invalid STRK20 operation');
       const key = BigInt('0x' + Buffer.from(viewingKeyBytes.buffer, viewingKeyBytes.byteOffset, viewingKeyBytes.byteLength).toString('hex'));
       if (key <= 0n || key >= STRK20_VIEWING_KEY_LIMIT) throw new Error('Invalid STRK20 viewing key');
@@ -51,7 +54,7 @@ export async function loadStrk20Execution(sdkDirectory) {
       const currentViewingKey = await chain.getRegisteredViewingPublicKey(sendingAccount);
       if (currentViewingKey !== null && BigInt(currentViewingKey) !== derivePublicKey(key)) throw new Error('STRK20 viewing key mismatch');
       if (currentViewingKey === null && intent.direction !== 'SHIELD') throw new Error('STRK20 account registration unavailable');
-      if (recipientAddress && !(await chain.getRegisteredViewingPublicKey(recipientAddress))) throw new Error('Recipient Savings unavailable');
+      if (intent.direction === 'TRANSFER' && !(await chain.getRegisteredViewingPublicKey(recipientAddress))) throw new Error('Recipient Savings unavailable');
       const shielding = intent.direction === 'SHIELD';
       const gasNeeded = strk20GasRequirement((await submission.bounds(sendingAccount)).bounds, intent.maxGasFee);
       const poolFee = BigInt(current.poolFeeFri);
@@ -107,7 +110,7 @@ export async function loadStrk20Execution(sdkDirectory) {
         }
         builder.inputs(...reserved).surplusTo(sendingAccount);
         if (intent.direction === 'TRANSFER') builder.transfer({ recipient: recipientAddress, amount });
-        else if (intent.direction === 'WITHDRAW') builder.withdraw({ recipient: sendingAccount, amount });
+        else if (intent.direction === 'WITHDRAW') builder.withdraw({ recipient: destinationAddress ?? sendingAccount, amount });
         else throw new Error('Invalid STRK20 direction');
       }
       const compiled = await builder.createProofInvocation({ autoRegister: currentViewingKey === null,
@@ -125,7 +128,7 @@ export async function loadStrk20Execution(sdkDirectory) {
           registration: currentViewingKey === null ? { auditorPublicKey: await chain.getAuditorPublicKey() } : null });
         if (decision.amountUnits !== amount) throw new Error('STRK20 shield rejected');
       } else if (intent.direction === 'WITHDRAW') {
-        assertStrk20Withdraw(call.calldata.map(felt), { account: sendingAccount, token: asset, amountUnits: amount });
+        assertStrk20Withdraw(call.calldata.map(felt), { account: destinationAddress ?? sendingAccount, token: asset, amountUnits: amount });
       } else {
         assertStrk20Transfer(call.calldata.map(felt));
       }
