@@ -102,7 +102,7 @@ export interface SavingsBalance {
 export interface SavingsHistoryEntry {
   id: string;
   providerId: string;
-  verb: SavingsVerb | 'RECEIVE';
+  verb: SavingsVerb | 'RECEIVE' | 'PAYOUT';
   amountUnits: string;
   decimals: number;
   state: SavingsOperationState;

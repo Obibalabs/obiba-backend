@@ -39,6 +39,12 @@ function agentReason(error: unknown): string {
   return (parts.join(' <- ') || 'failed').slice(0, 200);
 }
 
+const REPEATED_STEP = /STRK20 (operation already running|operation unavailable|approval unavailable)/;
+
+export function agentStepError(reason: string) {
+  return REPEATED_STEP.test(reason) ? appError('CONFLICT', 'savings') : appError('SERVICE_PAUSED', 'savings');
+}
+
 @ObjectType()
 export class StarknetConfigView {
   @Field() enabled!: boolean;
@@ -920,7 +926,9 @@ export class StarknetResolver {
     const { uid } = identityOf(req);
     if (!/^0x[0-9a-fA-F]{1,64}$/.test(input.digest)) throw appError('BAD_INPUT', 'digest');
     const signature = savingsOperationSignature(input.signature);
-    const { accepted } = await this.strk20Agent().approve(uid, input.digest, signature);
+    const { accepted } = await this.strk20Agent().approve(uid, input.digest, signature).catch((error: unknown) => {
+      throw agentStepError(agentReason(error));
+    });
     return accepted === true;
   }
 
@@ -968,7 +976,7 @@ export class StarknetResolver {
       this.audit.record({ actor: uid, action, target: operationId, outcome, ...(details ? { details } : {}) });
     if (failed) {
       await record('DENIED', { reason });
-      throw appError('SERVICE_PAUSED', 'savings');
+      throw agentStepError(reason);
     }
     void running.then(() => { if (failed) void record('DENIED', { reason, late: true }).catch(() => undefined); });
     await record('ALLOWED');

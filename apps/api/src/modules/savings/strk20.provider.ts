@@ -238,12 +238,16 @@ export class Strk20SavingsProvider implements ConfidentialSavingsProvider {
         tx_hash: string | null;
         updated_at: Date;
       }>('select * from starknet.strk20_savings_history($1)', [account.accountRef]);
-      return rows;
+      const { rows: payouts } = await client.query<{ id: string }>(
+        'select savings_operation_id as id from ops.withdrawal_orders where savings_operation_id = any($1::uuid[])', [rows.map((row) => row.id)],
+      );
+      const outside = new Set(payouts.map((row) => row.id));
+      return rows.map((row) => ({ ...row, outside: outside.has(row.id) }));
     }).catch(() => []);
     return rows.slice(0, Math.max(1, limit)).map((row) => ({
       id: row.id,
       providerId: this.id,
-      verb: VERBS[row.direction] ?? 'ADD',
+      verb: row.outside ? 'PAYOUT' : VERBS[row.direction] ?? 'ADD',
       amountUnits: row.amount_units,
       decimals: account.asset.decimals,
       state: STATES[row.state] ?? 'PREPARED',
