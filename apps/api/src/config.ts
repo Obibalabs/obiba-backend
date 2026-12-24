@@ -101,6 +101,7 @@ const Schema = z
     STARKNET_PRIVACY_POOL_CONTRACT: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
     STARKNET_COMPLIANCE_REGISTRY_CONTRACT: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
     STARKNET_PERSONAL_CLASS_HASH: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
+    STARKNET_PERSONAL_SESSION_CLASS_HASH: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
     STARKNET_BUSINESS_CLASS_HASH: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
     STARKNET_REQUIRE_LOCKED_LEDGER: bool.optional(),
     STARKNET_ROUTING_USDC_ASSET: z.string().min(4).max(200).optional(),

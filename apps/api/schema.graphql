@@ -2449,6 +2449,7 @@ type StarknetSavingsSetupView {
   credentialId: String!
   gatewayAddress: String!
   keyNonce: String!
+  oneTap: Boolean!
   prfSalt: String!
   wrapIv: String
   wrappedKey: String

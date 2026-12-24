@@ -149,6 +149,7 @@ export class StarknetSavingsSetupView {
   @Field() keyNonce!: string;
   @Field(() => String, { nullable: true }) wrappedKey!: string | null;
   @Field(() => String, { nullable: true }) wrapIv!: string | null;
+  @Field() oneTap!: boolean;
 }
 
 @InputType()
@@ -545,7 +546,7 @@ export class StarknetResolver {
     return {
       credentialId: passkey.credential_id, prfSalt: passkey.prf_salt, wrappedKey: passkey.wrapped_key,
       wrapIv: passkey.wrap_iv, accountAddress: account.smartAccountAddress, gatewayAddress: s.config.gatewayAddress,
-      chainId: s.config.chainId, keyNonce: String(gatewayStatus.keyNonce),
+      chainId: s.config.chainId, keyNonce: String(gatewayStatus.keyNonce), oneTap: this.oneTapAccounts(),
     };
   }
 
@@ -688,6 +689,12 @@ export class StarknetResolver {
       return s.deposits.record(account.id, txHash, sender, mode, amount, true, client, input.businessId ?? null);
     });
     return depositView(row, row.inserted);
+  }
+
+  private oneTapAccounts(): boolean {
+    const session = this.config.STARKNET_PERSONAL_SESSION_CLASS_HASH;
+    const personal = this.config.STARKNET_PERSONAL_CLASS_HASH;
+    return Boolean(session && personal && hexEquals(session, personal));
   }
 
   private strk20Agent(): Strk20AgentClient {
