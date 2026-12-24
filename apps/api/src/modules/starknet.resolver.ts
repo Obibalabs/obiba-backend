@@ -4,7 +4,7 @@ import { Args, Context, Field, ID, InputType, Int, Mutation, ObjectType, Query, 
 import type { Pool } from 'pg';
 import { withUserTx } from '@obiba/db';
 import {
-  hexEquals, savingsKeyAuthorization, savingsOperationSignature, savingsWebAuthnSignature,
+  hexEquals, RpcStarknetClient, savingsKeyAuthorization, savingsOperationSignature, savingsWebAuthnSignature,
   STARKNET_SEPOLIA_CHAIN_ID, Strk20AgentClient,
   validateAssetAmount, type TrackedDeposit,
 } from '@obiba/starknet-service';
@@ -546,7 +546,8 @@ export class StarknetResolver {
     return {
       credentialId: passkey.credential_id, prfSalt: passkey.prf_salt, wrappedKey: passkey.wrapped_key,
       wrapIv: passkey.wrap_iv, accountAddress: account.smartAccountAddress, gatewayAddress: s.config.gatewayAddress,
-      chainId: s.config.chainId, keyNonce: String(gatewayStatus.keyNonce), oneTap: this.oneTapAccounts(),
+      chainId: s.config.chainId, keyNonce: String(gatewayStatus.keyNonce),
+      oneTap: await this.enforcesSessionScope(s, account.smartAccountAddress),
     };
   }
 
@@ -691,10 +692,13 @@ export class StarknetResolver {
     return depositView(row, row.inserted);
   }
 
-  private oneTapAccounts(): boolean {
+  private async enforcesSessionScope(
+    s: { chain: RpcStarknetClient }, accountAddress: string,
+  ): Promise<boolean> {
     const session = this.config.STARKNET_PERSONAL_SESSION_CLASS_HASH;
-    const personal = this.config.STARKNET_PERSONAL_CLASS_HASH;
-    return Boolean(session && personal && hexEquals(session, personal));
+    if (!session) return false;
+    const deployed = await s.chain.getClassHashAt(accountAddress).catch(() => null);
+    return deployed !== null && hexEquals(deployed, session);
   }
 
   private strk20Agent(): Strk20AgentClient {
