@@ -81,6 +81,14 @@ export class RpcStarknetClient implements StarknetChainClient {
     return { number: result.block_number, starknetVersion: result.starknet_version ?? '' };
   }
 
+  async getBlockTime(block: number): Promise<number> {
+    const result = await this.rpc<{ block_number: number; timestamp: number }>('starknet_getBlockWithTxHashes', [{ block_number: block }]);
+    if (result.block_number !== block || !Number.isSafeInteger(result.timestamp) || result.timestamp <= 0) {
+      throw new Error('Starknet block time unavailable');
+    }
+    return result.timestamp;
+  }
+
   async getBlockHashAt(block: number): Promise<string | null> {
     try {
       const result = await this.rpc<{ block_hash: string; block_number: number }>(

@@ -1,3 +1,4 @@
+import { hexEquals } from './assets';
 import type { Strk20AuthorizationStage, Strk20Intent } from './strk20-operations';
 import type { Strk20CompatibilityCheck } from './strk20-compat';
 
@@ -21,6 +22,7 @@ export type Strk20ApprovalChallenge = {
   amountUnits: string;
   maxGasFee: string;
   maxPoolFee?: string;
+  sessionExpiresAt?: number | null;
   transaction: Strk20TransactionPreimage;
 };
 export type Strk20AgentHealth = {
@@ -95,6 +97,11 @@ export class Strk20AgentClient {
 
   sealedViewingKeys(): Promise<{ keys: Array<{ accountAddress: string; expiresAt: string }> }> {
     return this.call('GET', 'keys');
+  }
+
+  async holdsKey(accountAddress: string, marginMs = 60_000): Promise<boolean> {
+    const { keys } = await this.call<{ keys: Array<{ accountAddress: string; expiresAt: string }> }>('GET', 'keys');
+    return keys.some((key) => hexEquals(key.accountAddress, accountAddress) && Date.parse(key.expiresAt) > Date.now() + marginMs);
   }
 
   approvalChallenge(userId: string): Promise<{ challenge: Strk20ApprovalChallenge | null }> {

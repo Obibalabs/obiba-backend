@@ -93,6 +93,7 @@ input AuthorizeNetworkDrawInput {
 input AuthorizeSavingsReturnInput {
   accountId: ID!
   amountUnits: String!
+  backup: SavingsKeyBackupInput
   expires: Int!
   nonce: String!
   signature: [String!]!
@@ -2286,6 +2287,12 @@ type SavingsDeliveryView {
   waitingCount: Int!
 }
 
+input SavingsKeyBackupInput {
+  proof: [String!]!
+  wrapIv: String!
+  wrappedKey: String!
+}
+
 input SavingsOperationInput {
   amountUnits: String!
   providerId: String
@@ -2510,6 +2517,7 @@ type StarknetSavingsSetupView {
   credentialId: String!
   gatewayAddress: String!
   keyNonce: String!
+  keyReady: Boolean!
   oneTap: Boolean!
   prfSalt: String!
   wrapIv: String
@@ -2589,6 +2597,7 @@ type Strk20ApprovalView {
   operationId: ID!
   recipient: String
   requestId: String!
+  sessionExpiresAt: Int
   stage: String!
   transaction: Strk20TransactionView!
 }

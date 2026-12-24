@@ -22,6 +22,7 @@ function provider() {
     getChainId: jest.fn(async () => STARKNET_SEPOLIA_CHAIN_ID),
     getBlockNumber: jest.fn(async () => 150),
     getBlockHashAt: jest.fn(async () => blockHash),
+    getBlockTime: jest.fn(async () => 1_000_000),
     getClassHashAt: jest.fn(async () => isolatedClass),
     callContractAt: jest.fn(async () => ['0x0']),
     getTransactionReceipt: jest.fn(async (): Promise<StarknetTxReceipt | null> => null),

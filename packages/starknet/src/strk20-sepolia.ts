@@ -17,7 +17,7 @@ const ADDRESS_LIMIT = (1n << 251n) - 256n;
 const FUNDING_ATTEMPTS = 6;
 const FUNDING_RETRY_MS = 2_000;
 
-type Strk20Chain = Pick<RpcStarknetClient, 'getChainId' | 'getBlockNumber' | 'getBlockHashAt' | 'getClassHashAt' | 'callContractAt' | 'getTransactionReceipt'>;
+type Strk20Chain = Pick<RpcStarknetClient, 'getChainId' | 'getBlockNumber' | 'getBlockHashAt' | 'getBlockTime' | 'getClassHashAt' | 'callContractAt' | 'getTransactionReceipt'>;
 
 function validFelt(value: string, limit = FELT_LIMIT): boolean {
   return typeof value === 'string' && /^0x[0-9a-f]{1,64}$/i.test(value) && BigInt(value) < limit;
@@ -62,6 +62,9 @@ export interface Strk20PoolSettings {
   upgradeDelay: string;
   poolFeeFri: string;
 }
+
+const SESSION_SECONDS = 115;
+const SESSION_MARGIN_SECONDS = 15;
 
 export class Strk20SepoliaPool {
   private settings: { readAt: number; values: Strk20PoolSettings } | null = null;
@@ -156,6 +159,20 @@ export class Strk20SepoliaPool {
       throw new Error('STRK20 proof block unavailable');
     }
     return { number: blockNumber, hash: await this.requireCanonicalBlock(blockNumber, expectedHash) };
+  }
+
+  private async blockTime(blockNumber: number): Promise<number> {
+    const [first, second] = await Promise.all([this.chain, this.verifier].map((rpc) => rpc.getBlockTime(blockNumber)));
+    if (first !== second) throw new Error('STRK20 block unavailable');
+    return first!;
+  }
+
+  async sessionDeadline(proofBlockNumber: number): Promise<number> {
+    return (await this.blockTime(proofBlockNumber)) + SESSION_SECONDS;
+  }
+
+  async sessionOpen(deadline: number, headBlockNumber: number): Promise<boolean> {
+    return (await this.blockTime(headBlockNumber)) + SESSION_MARGIN_SECONDS < deadline;
   }
 
   async waitForBlock(blockNumber: number, waitMs = 60_000) {

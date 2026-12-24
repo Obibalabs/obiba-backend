@@ -159,6 +159,7 @@ export class StarknetSavingsSetupView {
   @Field(() => String, { nullable: true }) wrappedKey!: string | null;
   @Field(() => String, { nullable: true }) wrapIv!: string | null;
   @Field() oneTap!: boolean;
+  @Field() keyReady!: boolean;
 }
 
 @InputType()
@@ -225,6 +226,13 @@ export class SavingsReturnChallengeView {
 }
 
 @InputType()
+export class SavingsKeyBackupInput {
+  @Field(() => [String]) proof!: string[];
+  @Field() wrappedKey!: string;
+  @Field() wrapIv!: string;
+}
+
+@InputType()
 export class AuthorizeSavingsReturnInput {
   @Field(() => ID) accountId!: string;
   @Field() amountUnits!: string;
@@ -232,6 +240,7 @@ export class AuthorizeSavingsReturnInput {
   @Field() nonce!: string;
   @Field(() => Int) expires!: number;
   @Field(() => [String]) signature!: string[];
+  @Field(() => SavingsKeyBackupInput, { nullable: true }) backup?: SavingsKeyBackupInput | null;
 }
 
 function depositView(row: TrackedDeposit, inserted = false): StarknetDepositResult {
@@ -319,6 +328,7 @@ export class Strk20ApprovalView {
   @Field() amountUnits!: string;
   @Field() maxGasFee!: string;
   @Field(() => String, { nullable: true }) maxPoolFee!: string | null;
+  @Field(() => Int, { nullable: true }) sessionExpiresAt!: number | null;
   @Field(() => Strk20TransactionView) transaction!: Strk20TransactionView;
 }
 
@@ -466,8 +476,7 @@ export class StarknetResolver {
       smartAccountAddress: r.smartAccountAddress,
       publicBalanceUnits: r.publicBalanceUnits.toString(),
       gatewayAdmitted: r.gatewayAdmitted,
-      depositSetupPending: r.starkPublicKey === '0x0' &&
-        (!r.gatewayAdmitted || !r.canReceive || !r.tongoPubX || !r.tongoPubY),
+      depositSetupPending: r.starkPublicKey === '0x0' && (!r.gatewayAdmitted || !r.canReceive),
       canReceive: r.canReceive,
       frozen: r.frozen,
       status: r.status,
@@ -588,6 +597,7 @@ export class StarknetResolver {
       wrapIv: passkey.wrap_iv, accountAddress: account.smartAccountAddress, gatewayAddress: s.config.gatewayAddress,
       chainId: s.config.chainId, keyNonce: String(gatewayStatus.keyNonce),
       oneTap: await this.enforcesSessionScope(s, account.smartAccountAddress),
+      keyReady: await this.savingsKeyReady(account.smartAccountAddress),
     };
   }
 
@@ -695,9 +705,16 @@ export class StarknetResolver {
     const now = Math.floor(Date.now() / 1000);
     if (input.expires <= now || input.expires > now + SAVINGS_RETURN_WINDOW_SECONDS) throw appError('BAD_INPUT', 'expires');
     const terms = this.savingsReturnTerms(s, account.smartAccountAddress, input);
+    const { backup } = input;
+    if (backup && (!/^[A-Za-z0-9+/]{64}$/.test(backup.wrappedKey) || !/^[A-Za-z0-9+/]{16}$/.test(backup.wrapIv))) throw appError('BAD_INPUT', 'backup');
     let signed: ReturnType<typeof savingsReturnAuthorization>;
     let signature: string[];
+    let owner: string[] = [];
     try {
+      if (backup) {
+        owner = savingsKeyAuthorization({ account: account.smartAccountAddress, gateway: s.config.gatewayAddress, proof: backup.proof,
+          nonce: input.nonce, expires: input.expires }).calldata.slice(-5);
+      }
       signed = savingsReturnAuthorization(terms);
       signature = savingsWebAuthnSignature(input.signature);
     } catch {
@@ -706,10 +723,17 @@ export class StarknetResolver {
     const valid = await s.chain.callContract(account.smartAccountAddress, 'is_valid_signature',
       [signed.digest, '0x' + signature.length.toString(16), ...signature]).catch(() => { throw appError('SERVICE_PAUSED'); });
     if (!valid[0] || BigInt(valid[0]) !== BigInt('0x56414c4944')) throw appError('BAD_INPUT', 'signature');
-    await withUserTx(this.pool, uid, (client) => saveSavingsReturn(client, {
-      accountId: account.id, uid, walletAddress: input.walletAddress, units: terms.units, nonce: signed.nonce, expires: input.expires,
-      payload: savingsReturnPayload(account.smartAccountAddress, signed.calldata, signature),
-    }));
+    await withUserTx(this.pool, uid, async (client) => {
+      if (backup) {
+        const { rows: [row] } = await client.query<{ saved: boolean }>('select starknet.save_savings_key_backup($1, $2, $3, $4, $5) as saved',
+          [account.id, owner[0], owner[1], backup.wrappedKey, backup.wrapIv]);
+        if (row?.saved !== true) throw appError('BAD_INPUT', 'backup');
+      }
+      await saveSavingsReturn(client, {
+        accountId: account.id, uid, walletAddress: input.walletAddress, units: terms.units, nonce: signed.nonce, expires: input.expires,
+        payload: savingsReturnPayload(account.smartAccountAddress, signed.calldata, signature),
+      });
+    });
     return true;
   }
 
@@ -797,6 +821,14 @@ export class StarknetResolver {
     if (!session) return false;
     const deployed = await s.chain.getClassHashAt(accountAddress).catch(() => null);
     return deployed !== null && hexEquals(deployed, session);
+  }
+
+  private async savingsKeyReady(accountAddress: string): Promise<boolean> {
+    try {
+      return await this.strk20Agent().holdsKey(accountAddress);
+    } catch {
+      return false;
+    }
   }
 
   private strk20Agent(): Strk20AgentClient {
@@ -903,6 +935,7 @@ export class StarknetResolver {
       amountUnits: challenge.amountUnits,
       maxGasFee: challenge.maxGasFee,
       maxPoolFee: challenge.maxPoolFee ?? null,
+      sessionExpiresAt: challenge.sessionExpiresAt ?? null,
       transaction: {
         senderAddress: challenge.transaction.senderAddress,
         calldata: challenge.transaction.calldata,

@@ -28,6 +28,7 @@ function provider(receiptOverrides: Partial<StarknetTxReceipt>) {
     getChainId: jest.fn(async () => STARKNET_SEPOLIA_CHAIN_ID),
     getBlockNumber: jest.fn(async () => 150),
     getBlockHashAt: jest.fn(async () => blockHash),
+    getBlockTime: jest.fn(async (block: number) => 1_000_000 + block * 2),
     getClassHashAt: jest.fn(async () => expectedClass),
     callContractAt: jest.fn(async () => ['0x0']),
     getTransactionReceipt: jest.fn(async (): Promise<StarknetTxReceipt | null> => ({
@@ -297,7 +298,7 @@ test('refuses a cache window that is not a sane duration', () => {
 });
 
 const ACCOUNT_CLASS = '0x111';
-const SESSION_CLASS = '0xfaf3915d10f08087565ce81a1b0decd77822b17ec697286b86599da9378dc';
+const SESSION_CLASS = '0x75150a2c3de08b7bb926b36799228ce227cbeec9ff7c0d1bfcf3a100169176d';
 const webauthn = ['0x2', ...Array.from({ length: 10 }, (_, i) => '0x' + (i + 1).toString(16))];
 const sessionSig = [
   '0x3', configured.address, '0x77', '0x534849454c44', usdc, '0x0', '0x186a0', '0x4000', '0x9001', '0x5',
@@ -309,6 +310,7 @@ function accountProvider(deployedClass: string, valid = true) {
     getChainId: jest.fn(async () => STARKNET_SEPOLIA_CHAIN_ID),
     getBlockNumber: jest.fn(async () => 150),
     getBlockHashAt: jest.fn(async () => blockHash),
+    getBlockTime: jest.fn(async (block: number) => 1_000_000 + block * 2),
     getClassHashAt: jest.fn(async () => deployedClass),
     callContractAt: jest.fn(async () => [valid ? '0x' + Buffer.from('VALID').toString('hex') : '0x0']),
     getTransactionReceipt: jest.fn(async () => null),
@@ -354,4 +356,21 @@ test('a session signature that is too short never reaches the chain', async () =
   await expect(session.pool.verifyPasskey(account, ACCOUNT_CLASS, blockHash, '0x1234', ['0x3', '0x1', '0x2']))
     .resolves.toBe(false);
   expect(session.chain.callContractAt).not.toHaveBeenCalled();
+});
+
+test('one approval ends inside the window the account accepts, counted from the proof block', async () => {
+  const { chain, independent, pool } = setup();
+  const deadline = await pool.sessionDeadline(100);
+  expect(deadline - (1_000_000 + 200)).toBe(115);
+  expect(chain.getBlockTime).toHaveBeenCalledWith(100);
+  expect(independent.getBlockTime).toHaveBeenCalledWith(100);
+
+  await expect(pool.sessionOpen(deadline, 149)).resolves.toBe(true);
+  await expect(pool.sessionOpen(deadline, 150)).resolves.toBe(false);
+});
+
+test('no approval window is offered when the two providers disagree on the block time', async () => {
+  const { independent, pool } = setup();
+  independent.getBlockTime.mockResolvedValueOnce(5);
+  await expect(pool.sessionDeadline(100)).rejects.toThrow('STRK20 block unavailable');
 });

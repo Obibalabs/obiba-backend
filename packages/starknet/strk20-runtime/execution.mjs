@@ -51,6 +51,7 @@ export async function loadStrk20Execution(sdkDirectory) {
         maxGasFee: intent.maxGasFee, maxPoolFee: intent.maxPoolFee });
       const current = await chain.inspectDeployment();
       const block = await chain.verifyProofBlock(proofBlock.number, proofBlock.hash, intent.maxPoolFee, current);
+      const sessionEnds = await chain.sessionDeadline(block.number);
       const currentViewingKey = await chain.getRegisteredViewingPublicKey(sendingAccount);
       if (currentViewingKey !== null && BigInt(currentViewingKey) !== derivePublicKey(key)) throw new Error('STRK20 viewing key mismatch');
       if (currentViewingKey === null && intent.direction !== 'SHIELD') throw new Error('STRK20 account registration unavailable');
@@ -78,7 +79,8 @@ export async function loadStrk20Execution(sdkDirectory) {
           await operations.recordAuthorization(digest, binding('PROOF'));
           const signature = await authorize({ operationId: operation.id, stage: 'PROOF', digest,
             account: sendingAccount, recipient: recipientAddress, asset, direction: intent.direction, amountUnits: amount.toString(),
-            maxGasFee: intent.maxGasFee.toString(), maxPoolFee: intent.maxPoolFee.toString(), transaction: preimage(tx) });
+            maxGasFee: intent.maxGasFee.toString(), maxPoolFee: intent.maxPoolFee.toString(), sessionExpiresAt: sessionEnds,
+            transaction: preimage(tx) });
           return (await authorizeStrk20Invoke(tx, digest, signature,
             (message, words) => chain.verifyPasskey(sendingAccount, account.classHash, block.hash, message, words))).signature;
         },
@@ -140,7 +142,8 @@ export async function loadStrk20Execution(sdkDirectory) {
         ...(intent.direction === 'SHIELD' ? { allowance: { asset: 'USDC', allowance: amount, maximumAllowance: amount } } : {}) });
       const digest = strk20InvokeDigest(tx);
       await operations.recordAuthorization(digest, binding('SUBMIT'));
-      const signature = await authorize({ operationId: operation.id, stage: 'SUBMIT', digest,
+      const sessionExpiresAt = (await chain.sessionOpen(sessionEnds, live.blockNumber)) ? sessionEnds : null;
+      const signature = await authorize({ operationId: operation.id, stage: 'SUBMIT', digest, sessionExpiresAt,
         account: sendingAccount, recipient: recipientAddress, asset, direction: intent.direction, amountUnits: amount.toString(),
         maxGasFee: intent.maxGasFee.toString(), maxPoolFee: intent.maxPoolFee.toString(), transaction: preimage(tx) });
       const signed = await authorizeStrk20Invoke(tx, digest, signature,
