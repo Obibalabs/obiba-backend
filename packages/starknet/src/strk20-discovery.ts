@@ -133,16 +133,33 @@ export async function readStrk20BalanceSnapshot(db: Pool, accountId: string): Pr
          left join starknet.strk20_note_reservations r on r.note_id = n.note_id
          left join starknet.strk20_operations o on o.transaction_hash = n.created_tx_hash
              and o.state in ('SUBMISSION_UNKNOWN', 'SUBMITTED') and o.l2_confirmed_at is null
+     ),
+     leaving as (
+       select coalesce(sum(least(h.units, case when h.change then h.units else h.amount_units end)), 0) as pending,
+              coalesce(sum(h.units), 0) as confirmed
+         from (
+           select o.id, o.amount_units, sum(n.amount_units) as units,
+                  exists (select 1 from starknet.strk20_notes c
+                           where c.account_id = o.account_id and c.created_tx_hash = o.transaction_hash and c.spent_block is null
+                             and c.verified_block = s.block_number and c.verified_block_hash = s.block_hash) as change
+             from snap s
+             join starknet.strk20_operations o on o.account_id = s.account_id and o.direction <> 'SHIELD'
+               and o.state in ('SUBMITTED', 'SUBMISSION_UNKNOWN') and o.l2_confirmed_at is not null
+             join starknet.strk20_note_reservations r on r.operation_id = o.id
+             join starknet.strk20_notes n on n.note_id = r.note_id and n.account_id = o.account_id and n.spent_block is null
+               and n.verified_block = s.block_number and n.verified_block_hash = s.block_hash
+            group by o.id, s.block_number, s.block_hash
+         ) h
      )
      select a.owner_uid,
             c.available::text as available_units,
-            (c.pending + f.units)::text as pending_units,
+            (greatest(c.pending - l.pending, 0) + f.units)::text as pending_units,
             p.waiting_units::text as unshielded_units,
-            c.confirmed::text as confirmed_units,
+            greatest(c.confirmed - l.confirmed, 0)::text as confirmed_units,
             s.block_number::text as block_number,
             s.block_hash,
             s.checked_at
-       from acct a join snap s on true cross join inflight f cross join lateral starknet.public_position(a.id) p cross join scanned c`,
+       from acct a join snap s on true cross join inflight f cross join leaving l cross join lateral starknet.public_position(a.id) p cross join scanned c`,
     [accountId],
   );
   const row = rows[0];

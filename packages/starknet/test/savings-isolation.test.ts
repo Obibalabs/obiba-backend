@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
 import {
-  CIRCLE_SEPOLIA_USDC, PgStarknetStore, StarknetPaymentOrchestrator, StarknetSavingsReturns, Strk20Operations,
+  CIRCLE_SEPOLIA_USDC, PgStarknetStore, StarknetPaymentOrchestrator, StarknetSavingsReturns, Strk20Operations, readStrk20BalanceSnapshot,
   type SettledSavingsAdd, type StarknetDeploymentConfig,
 } from '../src';
 
@@ -93,6 +93,71 @@ describePg('Public and Savings deposits stay apart', () => {
        values ($1, $2, 'PERSONAL', $3, $4, 'ACTIVE', true, true, true, 0, 100, '0x1', '0x1001', '0x1002')`,
       [account, uid, '0x' + hex, CIRCLE_SEPOLIA_USDC.address]);
   }
+
+  const note = async (units: bigint, block: number, tx: string | null = null) => {
+    const id = '0x' + randomUUID().replace(/-/g, '');
+    await admin.query(
+      `insert into starknet.strk20_notes(note_id, account_id, nullifier, amount_units, created_block, created_tx_hash, verified_block, verified_block_hash)
+       values ($1, $2, $3, $4, $5, $6, 1000, '0xaa')`, [id, account, id + '1', String(units), block, tx ?? id + '2']);
+    return id;
+  };
+  const scan = async () => admin.query(
+    `insert into starknet.strk20_note_snapshots(account_id, block_number, block_hash, checked_at) values ($1, 1000, '0xaa', now())
+     on conflict (account_id) do nothing`, [account]);
+  const leave = async (units: bigint, notes: string[], confirmed: boolean) => {
+    const id = randomUUID();
+    const tx = '0x' + id.replace(/-/g, '').replace(/^0+/, '');
+    await admin.query(
+      `insert into starknet.strk20_operations(id, account_id, request_key, direction, amount_units, max_gas_fee, max_pool_fee, reservation_expires_at)
+       values ($1, $2, $3, 'WITHDRAW', $4, 1, 1, now() + interval '5 minutes')`, [id, account, randomUUID(), String(units)]);
+    for (const n of notes) {
+      await admin.query('insert into starknet.strk20_note_reservations(note_id, account_id, operation_id) values ($1, $2, $3)', [n, account, id]);
+    }
+    await admin.query(
+      `update starknet.strk20_operations set state = 'SUBMITTED', transaction_hash = $2::text,
+         l2_confirmed_at = case when $3 then now() end, l2_confirmed_block = case when $3 then 1001 end where id = $1`, [id, tx, confirmed]);
+    return { id, tx };
+  };
+  const savings = async () => {
+    const snapshot = (await readStrk20BalanceSnapshot(admin, account))!;
+    const client = await admin.connect();
+    try {
+      await client.query('begin');
+      await client.query(`select set_config('obiba.uid', $1, true)`, [uid]);
+      const { rows } = await client.query('select * from starknet.strk20_savings_balance_split($1)', [account]);
+      const live = Object.values(rows[0]!).slice(0, 3);
+      const stored = [snapshot.availableUnits, snapshot.pendingUnits, snapshot.confirmedUnits].map(String);
+      expect(live).toEqual(stored);
+      return stored;
+    } finally {
+      await client.query('rollback');
+      client.release();
+    }
+  };
+
+  test('money that has left Savings is not counted there as well', async () => {
+    await scan();
+    const held = await note(100_000n, 900);
+    expect(await savings()).toEqual(['100000', '0', '100000']);
+    const { id } = await leave(100_000n, [held], false);
+    expect(await savings()).toEqual(['0', '100000', '100000']);
+    await admin.query('update starknet.strk20_operations set l2_confirmed_at = now(), l2_confirmed_block = 1001 where id = $1', [id]);
+    expect(await savings()).toEqual(['0', '0', '0']);
+    expect(await ledger('starknet')).toBe('100000');
+    expect((await position()).public_units).toBe('100000');
+    await admin.query('update starknet.accounts set public_balance_units = 100000, last_synced_block = 1001 where id = $1', [account]);
+    expect((await position()).public_units).toBe('100000');
+  });
+
+  test('a partial withdrawal keeps only the change, before and after it is seen', async () => {
+    await scan();
+    await note(50_000n, 900);
+    const { tx } = await leave(30_000n, [await note(100_000n, 900)], true);
+    expect(await savings()).toEqual(['50000', '70000', '50000']);
+    await note(70_000n, 998, tx);
+    expect(await savings()).toEqual(['50000', '70000', '50000']);
+    expect(await ledger('starknet')).toBe('30000');
+  });
 
   test('a Public deposit never counts as Savings', async () => {
     await arrive(100_000n, 'PUBLIC');

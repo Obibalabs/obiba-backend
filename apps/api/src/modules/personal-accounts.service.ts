@@ -1678,7 +1678,7 @@ export class PersonalAccountsService {
       availableBalance: null,
       sufficientBalance: true,
       requiresDisclosure: true,
-      disclosureText: 'The amount becomes visible on Stellar when it reaches your public account.',
+      disclosureText: 'The amount becomes visible when it reaches your public account.',
       withdrawDestination: supported ? custody : null,
     };
   }
