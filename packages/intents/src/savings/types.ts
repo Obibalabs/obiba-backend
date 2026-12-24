@@ -253,6 +253,8 @@ export interface ConfidentialSavingsProvider {
   describeViewingKeyCustody?(ctx: SavingsContext): Promise<SavingsViewingKeyCustody>;
   submitViewingKey?(ctx: SavingsContext, envelope: SavingsViewingKeyEnvelope): Promise<boolean>;
   endSession?(ctx: SavingsContext): Promise<boolean>;
+  addReady?(ctx: SavingsContext): Promise<boolean>;
+  cancelAdd?(ctx: SavingsContext): Promise<boolean>;
   readBackgroundSync?(ctx: SavingsContext): Promise<SavingsBackgroundSync>;
   setBackgroundSync?(ctx: SavingsContext, enabled: boolean): Promise<boolean>;
   reconcile?(ctx: SavingsContext, operationId: string): Promise<SavingsReconciliation>;

@@ -4,12 +4,19 @@ import { strk20Felt, strk20ViewingKey } from './strk20-invoke';
 
 const addressLimit = (1n << 251n) - 256n;
 const u128 = 1n << 128n;
-const notesStorageBase = BigInt(hash.starknetKeccak('notes'));
+const fieldPrime = 2n ** 251n + 17n * 2n ** 192n + 1n;
 
 const CHANNEL_KEY_TAG = 'CHANNEL_KEY_TAG:V1';
 const NOTE_ID_TAG = 'NOTE_ID_TAG:V1';
 const NULLIFIER_TAG = 'NULLIFIER_TAG:V1';
 const SUBCHANNEL_MARKER_TAG = 'SUBCHANNEL_MARKER_TAG:V1';
+const SUBCHANNEL_ID_TAG = 'SUBCHANNEL_ID_TAG:V1';
+const CHANNEL_MARKER_TAG = 'CHANNEL_MARKER_TAG:V1';
+const OUTGOING_CHANNEL_ID_TAG = 'OUTGOING_CHANNEL_ID_TAG:V1';
+const ENC_TOKEN_TAG = 'ENC_TOKEN_TAG:V1';
+const ENC_RECIPIENT_ADDR_TAG = 'ENC_RECIPIENT_ADDR_TAG:V1';
+const ENC_CHANNEL_KEY_TAG = 'ENC_CHANNEL_KEY_TAG:V1';
+const ENC_SENDER_ADDR_TAG = 'ENC_SENDER_ADDR_TAG:V1';
 
 function tagFelt(tag: string): bigint {
   if (tag.length > 31) throw new Error('Invalid STRK20 domain tag');
@@ -51,9 +58,14 @@ export function strk20SubchannelMarker(channelKey: string, recipient: string, re
     BigInt(strk20Felt(recipientPublicKey)), BigInt(strk20Felt(token, addressLimit)));
 }
 
-export function strk20NoteStorageAddress(noteId: string): string {
-  const slot = BigInt(hash.computePedersenHash('0x' + notesStorageBase.toString(16), strk20Felt(noteId))) % addressLimit;
+export function strk20StorageAddress(variable: string, key: string): string {
+  const base = '0x' + BigInt(hash.starknetKeccak(variable)).toString(16);
+  const slot = BigInt(hash.computePedersenHash(base, strk20Felt(key))) % addressLimit;
   return normalizeHex('0x' + slot.toString(16));
+}
+
+export function strk20NoteStorageAddress(noteId: string): string {
+  return strk20StorageAddress('notes', noteId);
 }
 
 export const STRK20_ACTIONS = ['WriteOnce', 'Append', 'TransferFrom', 'TransferTo', 'EmitViewingKeySet', 'EmitWithdrawal',
@@ -107,12 +119,66 @@ export type Strk20ShieldPolicy = {
   maxUnits: bigint;
   noteIndexFrom: number;
   noteIndexLookahead?: number;
+  registration?: { auditorPublicKey: string } | null;
 };
 
 export type Strk20ShieldDecision = { amountUnits: bigint; noteId: string; noteIndex: number };
 
 const forbidden = new Set<Strk20ActionName>(['TransferTo', 'EmitWithdrawal', 'EmitNoteUsed', 'Invoke', 'InvokeWithComputation',
   'EmitOpenNoteCreated', 'EmitViewingKeySet', 'Append']);
+
+const registrationActions: Strk20ActionName[] = ['WriteOnce', 'WriteOnce', 'EmitViewingKeySet', 'Append',
+  'WriteOnce', 'WriteOnce', 'WriteOnce', 'WriteOnce'];
+
+function unmask(value: string, mask: string): string {
+  return normalizeHex('0x' + ((BigInt(value) - BigInt(mask) + fieldPrime) % fieldPrime).toString(16));
+}
+
+function sharedSecret(viewingKey: string, ephemeralPublicKey: string): bigint {
+  const scalar = BigInt(strk20ViewingKey(viewingKey)).toString(16).padStart(64, '0');
+  const point = '02' + BigInt(ephemeralPublicKey).toString(16).padStart(64, '0');
+  try {
+    return BigInt('0x' + Buffer.from(ec.starkCurve.getSharedSecret(scalar, point).slice(1, 33)).toString('hex'));
+  } catch {
+    throw new Error('STRK20 shield rejected');
+  }
+}
+
+function assertRegistration(actions: Strk20Action[], account: string, token: string, viewingKey: string, auditorPublicKey: string) {
+  const auditor = strk20Felt(auditorPublicKey);
+  const publicKey = strk20PublicKey(viewingKey);
+  const channelKey = strk20SelfChannelKey(account, viewingKey);
+  const owner = BigInt(account);
+  const secret = BigInt(strk20ViewingKey(viewingKey));
+  const channel = BigInt(channelKey);
+  if (auditor === '0x0' || actions.length !== registrationActions.length ||
+      actions.some((action, index) => action.name !== registrationActions[index])) throw new Error('STRK20 shield rejected');
+  const [key, sealed, announced, opened, channelMarker, outgoing, subchannel, subchannelMarker] = actions.map((action) => action.fields);
+  const matches = (fields: string[], expected: string[]) =>
+    fields.length === expected.length && fields.every((value, index) => value === expected[index]);
+  const width = (fields: string[], variable: string, id: string) =>
+    fields.length === 3 && fields[0] === strk20StorageAddress(variable, id);
+
+  const outgoingId = strk20Poseidon(OUTGOING_CHANNEL_ID_TAG, owner, secret, 0n, 0n);
+  const markerId = strk20Poseidon(CHANNEL_MARKER_TAG, channel, owner, owner, BigInt(publicKey));
+  const subchannelId = strk20Poseidon(SUBCHANNEL_ID_TAG, channel, 0n, 0n);
+  if (!matches(key!, [strk20StorageAddress('public_key', account), publicKey]) ||
+      sealed!.length !== 4 || sealed![0] !== strk20StorageAddress('enc_private_key', account) || sealed![1] !== auditor ||
+      !matches(announced!, [account, publicKey, ...sealed!.slice(1)]) ||
+      !matches(channelMarker!, [strk20StorageAddress('channel_exists', markerId), '0x1']) ||
+      !matches(subchannelMarker!, [strk20StorageAddress('subchannel_exists',
+        strk20SubchannelMarker(channelKey, account, publicKey, token)), '0x1']) ||
+      !width(outgoing!, 'outgoing_channels', outgoingId) || !width(subchannel!, 'subchannel_tokens', subchannelId) ||
+      opened![0] !== account) throw new Error('STRK20 shield rejected');
+
+  const shared = sharedSecret(viewingKey, opened![1]!);
+  if (unmask(opened![2]!, strk20Poseidon(ENC_CHANNEL_KEY_TAG, shared)) !== channelKey ||
+      unmask(opened![3]!, strk20Poseidon(ENC_SENDER_ADDR_TAG, shared)) !== account ||
+      unmask(outgoing![2]!, strk20Poseidon(ENC_RECIPIENT_ADDR_TAG, owner, secret, 0n, 0n, BigInt(outgoing![1]!))) !== account ||
+      unmask(subchannel![2]!, strk20Poseidon(ENC_TOKEN_TAG, channel, 0n, 0n, BigInt(subchannel![1]!))) !== token) {
+    throw new Error('STRK20 shield rejected');
+  }
+}
 
 export function assertStrk20Shield(calldata: string[], policy: Strk20ShieldPolicy): Strk20ShieldDecision {
   const account = strk20Felt(policy.account, addressLimit);
@@ -123,7 +189,14 @@ export function assertStrk20Shield(calldata: string[], policy: Strk20ShieldPolic
   const lookahead = policy.noteIndexLookahead ?? 0;
   if (!Number.isSafeInteger(lookahead) || lookahead < 0 || lookahead > 16) throw new Error('Invalid STRK20 shield policy');
 
-  const { actions } = decodeStrk20Apply(calldata);
+  const decoded = decodeStrk20Apply(calldata).actions;
+  const registration = policy.registration ?? null;
+  const setup = registration === null ? [] : decoded.slice(0, registrationActions.length);
+  const actions = decoded.slice(setup.length);
+  if (registration !== null) {
+    if (policy.noteIndexFrom !== 0) throw new Error('STRK20 shield rejected');
+    assertRegistration(setup, account, token, policy.viewingKey, registration.auditorPublicKey);
+  }
   if (actions.length !== 4) throw new Error('STRK20 shield rejected');
   for (const action of actions) if (forbidden.has(action.name)) throw new Error('STRK20 shield rejected');
 

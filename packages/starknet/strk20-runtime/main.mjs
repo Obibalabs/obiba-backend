@@ -4,6 +4,7 @@ import { startStrk20Agent } from './agent.mjs';
 
 const { createStrk20ScreeningBackend, readStrk20AgentConfig, strk20AgentPinMismatches, RpcStarknetClient,
   Strk20CompatibilityMonitor, Strk20Screener, strk20LocalScreeningSigner, strk20Pool,
+  AccountRelayerSubmitter, loadStarknetRelayerKey, SEPOLIA_STRK, Strk20GasFunder,
   STARKNET_SEPOLIA_CHAIN_ID } = service;
 
 const logger = {
@@ -65,6 +66,20 @@ function makeGasBounds(config) {
   };
 }
 
+function makeGasFunder(config, db) {
+  if (config.gasSponsor === null || config.role !== 'full') return {};
+  const { address, keyFile, limits } = config.gasSponsor;
+  const { privateKey } = loadStarknetRelayerKey({ keyFile });
+  const submitter = new AccountRelayerSubmitter({ rpcUrl: config.rpcUrls[0], chainId: STARKNET_SEPOLIA_CHAIN_ID,
+    relayerAddress: address, privateKey });
+  const funder = new Strk20GasFunder(db, new RpcStarknetClient(config.rpcUrls[0]), submitter, address, SEPOLIA_STRK.address, limits);
+  return { canFundGas: (accountId, address, required) => funder.canFund(accountId, address, required), fundGas: async (request) => {
+    const block = await funder.ensure(request);
+    if (block !== null) logger.info({ event: 'gas.funded', operationId: request.operationId }, 'strk20-agent');
+    return block;
+  } };
+}
+
 async function main() {
   const config = readStrk20AgentConfig(process.env);
   const mismatches = strk20AgentPinMismatches(config);
@@ -123,6 +138,7 @@ async function main() {
     proofBlockWaitMs: config.proofBlockWaitMs,
     proofBlockPollMs: config.proofBlockPollMs,
     screener,
+    ...makeGasFunder(config, db),
   });
   logger.info({ event: 'started', port: agent.port, pool: pool.address, poolStartBlock: config.poolStartBlock }, 'strk20-agent');
   let closing = false;

@@ -5,6 +5,7 @@ import type { Pool } from 'pg';
 import { withUserTx } from '@obiba/db';
 import {
   hexEquals, RpcStarknetClient, savingsKeyAuthorization, savingsOperationSignature, savingsWebAuthnSignature,
+  newSavingsReturnNonce, saveSavingsReturn, savingsReturnAuthorization, savingsReturnPayload, SAVINGS_RETURN_WINDOW_SECONDS,
   STARKNET_SEPOLIA_CHAIN_ID, Strk20AgentClient,
   validateAssetAmount, type TrackedDeposit,
 } from '@obiba/starknet-service';
@@ -21,6 +22,7 @@ import { RateLimit } from '../security/decorators';
 import { classifyRecipient } from './recipients';
 import { identityOf, type ObibaRequest } from '../security/request';
 import { StarknetBackendService } from './starknet.service';
+import { STRK20_FEE_CEILING } from './savings/strk20.provider';
 
 const EXECUTE_GRACE_MS = 4_000;
 const ALLOWANCE_WAIT_MS = 90_000;
@@ -118,6 +120,7 @@ export class RecordStarknetDepositInput {
   @Field() amountUnits!: string;
   @Field(() => Int, { defaultValue: 0 }) eventIndex!: number;
   @Field(() => String, { defaultValue: 'DIRECT_GATEWAY' }) shieldingMode!: string;
+  @Field(() => String, { nullable: true }) destination?: string | null;
   @Field(() => ID, { nullable: true }) businessId!: string | null;
 }
 
@@ -194,11 +197,42 @@ export class StarknetDepositResult {
   @Field(() => String, { nullable: true }) executionStatus!: string | null;
   @Field(() => [Int], { nullable: true }) verifiedEventIndices!: number[] | null;
   @Field(() => String, { nullable: true }) failureCode!: string | null;
+  @Field(() => String, { nullable: true }) destination!: string | null;
+  @Field(() => String, { nullable: true }) returnTxHash!: string | null;
+}
+
+@InputType()
+export class PrepareSavingsReturnInput {
+  @Field(() => ID) accountId!: string;
+  @Field() amountUnits!: string;
+  @Field() walletAddress!: string;
+}
+
+@ObjectType()
+export class SavingsReturnChallengeView {
+  @Field() digest!: string;
+  @Field() operationId!: string;
+  @Field() nonce!: string;
+  @Field(() => Int) expires!: number;
+  @Field() amountUnits!: string;
+  @Field() walletAddress!: string;
+}
+
+@InputType()
+export class AuthorizeSavingsReturnInput {
+  @Field(() => ID) accountId!: string;
+  @Field() amountUnits!: string;
+  @Field() walletAddress!: string;
+  @Field() nonce!: string;
+  @Field(() => Int) expires!: number;
+  @Field(() => [String]) signature!: string[];
 }
 
 function depositView(row: TrackedDeposit, inserted = false): StarknetDepositResult {
   return {
-    depositId: row.id, status: row.status, amountUnits: row.amount_units, txHash: row.tx_hash,
+    depositId: row.id,
+    status: row.return_state === 'RETURNED' ? 'RETURNED' : row.return_state === 'QUEUED' ? 'RETURNING' : row.status,
+    destination: row.destination, returnTxHash: row.return_tx_hash ?? null, amountUnits: row.amount_units, txHash: row.tx_hash,
     inserted, shieldingMode: row.mode, detectedAt: row.detected_at.toISOString(),
     submittedAt: row.submitted_at?.toISOString() ?? null,
     acceptedAt: row.accepted_at?.toISOString() ?? null,
@@ -537,7 +571,7 @@ export class StarknetResolver {
   }
 
   @Query(() => StarknetSavingsSetupView)
-  @RateLimit('money')
+  @RateLimit('savings_step')
   async starknetSavingsSetup(
     @Context('req') req: ObibaRequest,
     @Args('accountId', { type: () => ID }) accountId: string,
@@ -618,6 +652,61 @@ export class StarknetResolver {
     });
   }
 
+  private savingsReturnTerms(s: ReturnType<StarknetBackendService['requireEnabled']>, accountAddress: string,
+    input: { amountUnits: string; walletAddress: string; nonce: string; expires: number }) {
+    if (!/^[1-9]\d{0,38}$/.test(input.amountUnits)) throw appError('BAD_INPUT', 'amountUnits');
+    return { chainId: s.config.chainId, asset: s.config.asset, gatewayAddress: s.config.gatewayAddress, accountAddress,
+      walletAddress: input.walletAddress, units: BigInt(input.amountUnits), nonce: input.nonce, expires: input.expires };
+  }
+
+  @Mutation(() => SavingsReturnChallengeView)
+  @RateLimit('savings_step')
+  async prepareSavingsReturn(
+    @Context('req') req: ObibaRequest,
+    @Args('input') input: PrepareSavingsReturnInput,
+  ): Promise<SavingsReturnChallengeView> {
+    const { uid } = identityOf(req);
+    const { s, account } = await this.savingsSetup(uid, input.accountId, true);
+    const nonce = newSavingsReturnNonce();
+    const expires = Math.floor(Date.now() / 1000) + SAVINGS_RETURN_WINDOW_SECONDS;
+    const terms = this.savingsReturnTerms(s, account.smartAccountAddress, { amountUnits: input.amountUnits, walletAddress: input.walletAddress, nonce, expires });
+    try {
+      const { digest, opId } = savingsReturnAuthorization(terms);
+      return { digest, operationId: opId, nonce, expires, amountUnits: input.amountUnits, walletAddress: input.walletAddress };
+    } catch {
+      throw appError('BAD_INPUT', 'walletAddress');
+    }
+  }
+
+  @Mutation(() => Boolean)
+  @RateLimit('savings_step')
+  async authorizeSavingsReturn(
+    @Context('req') req: ObibaRequest,
+    @Args('input') input: AuthorizeSavingsReturnInput,
+  ): Promise<boolean> {
+    const { uid } = identityOf(req);
+    const { s, account } = await this.savingsSetup(uid, input.accountId, true);
+    const now = Math.floor(Date.now() / 1000);
+    if (input.expires <= now || input.expires > now + SAVINGS_RETURN_WINDOW_SECONDS) throw appError('BAD_INPUT', 'expires');
+    const terms = this.savingsReturnTerms(s, account.smartAccountAddress, input);
+    let signed: ReturnType<typeof savingsReturnAuthorization>;
+    let signature: string[];
+    try {
+      signed = savingsReturnAuthorization(terms);
+      signature = savingsWebAuthnSignature(input.signature);
+    } catch {
+      throw appError('BAD_INPUT', 'signature');
+    }
+    const valid = await s.chain.callContract(account.smartAccountAddress, 'is_valid_signature',
+      [signed.digest, '0x' + signature.length.toString(16), ...signature]).catch(() => { throw appError('SERVICE_PAUSED'); });
+    if (!valid[0] || BigInt(valid[0]) !== BigInt('0x56414c4944')) throw appError('BAD_INPUT', 'signature');
+    await withUserTx(this.pool, uid, (client) => saveSavingsReturn(client, {
+      accountId: account.id, uid, walletAddress: input.walletAddress, units: terms.units, nonce: signed.nonce, expires: input.expires,
+      payload: savingsReturnPayload(account.smartAccountAddress, signed.calldata, signature),
+    }));
+    return true;
+  }
+
   @Query(() => Strk20SavingsStateView)
   @RateLimit('savings_read')
   async strk20SavingsState(
@@ -675,6 +764,9 @@ export class StarknetResolver {
     if (mode !== 'PUBLIC_ONLY' && mode !== 'DIRECT_GATEWAY') throw appError('BAD_INPUT', 'shieldingMode');
     if (input.businessId != null && !/^[0-9a-f]{24}$/.test(input.businessId)) throw appError('BAD_INPUT', 'businessId');
     if (input.businessId != null && mode !== 'PUBLIC_ONLY') throw appError('BAD_INPUT', 'shieldingMode');
+    const destination = input.destination ?? null;
+    if (destination !== null && destination !== 'PUBLIC' && destination !== 'SAVINGS') throw appError('BAD_INPUT', 'destination');
+    if (destination === 'SAVINGS' && (mode !== 'PUBLIC_ONLY' || input.businessId != null)) throw appError('BAD_INPUT', 'destination');
     const amount = BigInt(input.amountUnits);
     if (mode === 'DIRECT_GATEWAY') {
       try {
@@ -687,7 +779,7 @@ export class StarknetResolver {
       const account = await s.store.getAccountById(input.accountId, client);
       if (!account || account.ownerUid !== uid) throw appError('NOT_FOUND', 'accountId');
       if (!hexEquals(account.assetContract, s.config.asset.address)) throw appError('BAD_INPUT', 'accountId');
-      return s.deposits.record(account.id, txHash, sender, mode, amount, true, client, input.businessId ?? null);
+      return s.deposits.record(account.id, txHash, sender, mode, amount, true, client, input.businessId ?? null, destination);
     });
     return depositView(row, row.inserted);
   }
@@ -709,21 +801,8 @@ export class StarknetResolver {
     return this.strk20Client;
   }
 
-  private async strk20OperationAccount(uid: string, operationId: string): Promise<string | null> {
-    const rows = await withUserTx(this.pool, uid, (client) => client.query<{ account_id: string }>(
-      'select account_id from starknet.strk20_operations where id = $1', [operationId],
-    )).catch(() => null);
-    return rows?.rows[0]?.account_id ?? null;
-  }
-
   private async recordStrk20Notes(uid: string, accountId: string): Promise<void> {
-    const rows = await withUserTx(this.pool, uid, (client) => client.query<{ max_pool_fee: string }>(
-      `select max_pool_fee from starknet.strk20_operations where account_id = $1
-       order by created_at desc limit 1`, [accountId],
-    )).catch(() => null);
-    const maxPoolFee = rows?.rows[0]?.max_pool_fee;
-    if (!maxPoolFee) return;
-    await this.strk20Agent().refresh(accountId, uid, BigInt(maxPoolFee));
+    await this.strk20Agent().refresh(accountId, uid, STRK20_FEE_CEILING.maxPoolFee);
   }
 
   private async strk20Account(uid: string, accountId: string) {
@@ -746,7 +825,7 @@ export class StarknetResolver {
   }
 
   @Mutation(() => Boolean)
-  @RateLimit('money')
+  @RateLimit('savings_step')
   async submitStrk20ViewingKey(
     @Context('req') req: ObibaRequest,
     @Args('input') input: Strk20ViewingKeyInput,
@@ -833,7 +912,7 @@ export class StarknetResolver {
   }
 
   @Mutation(() => Boolean)
-  @RateLimit('money')
+  @RateLimit('savings_step')
   async approveStrk20Operation(
     @Context('req') req: ObibaRequest,
     @Args('input') input: Strk20ApprovalInput,
@@ -846,7 +925,7 @@ export class StarknetResolver {
   }
 
   @Mutation(() => Boolean)
-  @RateLimit('money')
+  @RateLimit('savings_read')
   async declineStrk20Operation(@Context('req') req: ObibaRequest): Promise<boolean> {
     const { uid } = identityOf(req);
     const { denied } = await this.strk20Agent().deny(uid);
@@ -863,11 +942,7 @@ export class StarknetResolver {
     if (!uuidPattern.test(operationId)) throw appError('BAD_INPUT', 'operationId');
     const agent = this.strk20Agent();
     return this.startAgentStep(uid, operationId, 'starknet.strk20.execute',
-      agent.execute(operationId, uid).then(async (result) => {
-        const accountId = await this.strk20OperationAccount(uid, operationId);
-        if (accountId) await this.recordStrk20Notes(uid, accountId).catch(() => undefined);
-        return result;
-      }));
+      agent.execute(operationId, uid));
   }
 
   @Mutation(() => Boolean)

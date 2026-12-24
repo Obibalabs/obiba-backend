@@ -34,7 +34,7 @@ import {
   starknetNetworkForChainId,
 } from '@obiba/starknet-service';
 import { StarknetWorkerLoop, type SettledDraw } from './starknet-loop';
-import type { SettledDeposit } from '@obiba/starknet-service';
+import type { SettledDeposit, SettledSavingsAdd } from '@obiba/starknet-service';
 import { Strk20WorkerLoop } from './strk20-loop';
 import { DEFAULT_SEPOLIA_USDC, RpcStarknetWithdrawalChain, StarknetWithdrawalWorker } from './starknet-withdrawals';
 import { PayrollIntentsQuoter } from './payroll-intents';
@@ -386,6 +386,7 @@ export class WorkerRuntime {
             provisioningSigner,
             (settled) => this.announceStarknetDeposit(settled),
             (settled) => this.announceNetworkDraw(settled),
+            (settled) => this.announceSavingsAdd(settled), (queued) => this.announceSavingsReturn(queued),
           )
         : null;
     if (cfg.STARKNET_PROVISIONING_CLASS_HASH && !this.starknetLoop?.provisioning) {
@@ -461,6 +462,13 @@ export class WorkerRuntime {
   private async announceStarknetDeposit(settled: SettledDeposit): Promise<void> {
     const scope = settled.businessId ? 'business' : 'personal';
     try {
+      if (settled.status === 'COMPLETED' && settled.destination === 'SAVINGS') {
+        await publishUserEvents(this.redis, [
+          { uid: settled.ownerUid, kind: 'deposit', id: settled.depositId, status: settled.status },
+          { uid: settled.ownerUid, kind: 'balance', id: settled.accountId, status: settled.status },
+        ]);
+        return;
+      }
       if (settled.status === 'COMPLETED') {
         await this.pool.query(
           "select ops.record_notification($1, 'DEPOSIT_CONFIRMED', $2, 'Deposit completed', 'Your funds have been added to your account.', '/activity', 'deposit', $3)",
@@ -496,6 +504,32 @@ export class WorkerRuntime {
     } catch {
       this.log.warn({ deposit: settled.depositId }, 'Starknet deposit notice failed');
     }
+  }
+
+  private async announceSavingsAdd(settled: SettledSavingsAdd): Promise<void> {
+    if (settled.outcome === 'ADDED') {
+      await this.announceStarknetDeposit({ ...settled, businessId: null, mode: 'PUBLIC_ONLY', destination: null,
+        status: 'COMPLETED', failureCode: null });
+      return;
+    }
+    try {
+      await this.pool.query(
+        "select ops.record_notification($1, 'DEPOSIT_FAILED', $2, 'Deposit returned', 'Your money is back in your wallet.', '/activity', 'deposit', 'personal')",
+        [settled.ownerUid, settled.depositId],
+      );
+      await publishUserEvents(this.redis, [
+        { uid: settled.ownerUid, kind: 'deposit', id: settled.depositId, status: 'RETURNED' },
+        { uid: settled.ownerUid, kind: 'balance', id: settled.accountId, status: 'RETURNED' },
+        { uid: settled.ownerUid, kind: 'notification', id: settled.depositId, status: 'DEPOSIT_FAILED' },
+      ]);
+    } catch {
+      this.log.warn({ deposit: settled.depositId }, 'Savings return notice failed');
+    }
+  }
+
+  private async announceSavingsReturn(queued: { ownerUid: string; accountId: string }): Promise<void> {
+    await publishUserEvents(this.redis, [{ uid: queued.ownerUid, kind: 'balance', id: queued.accountId, status: 'RETURNING' }])
+      .catch(() => this.log.warn('Savings return update failed'));
   }
 
   private async announceNetworkDraw(settled: SettledDraw): Promise<void> {

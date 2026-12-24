@@ -26,6 +26,8 @@ export * from './strk20-operations';
 export * from './strk20-agent-client';
 export * from './strk20-autoshield';
 export * from './strk20-sponsor';
+export * from './strk20-gas-funder';
+export * from './savings-returns';
 export * from './strk20-submission-recovery';
 export * from './strk20-indexer';
 export * from './strk20-viewing-keys';

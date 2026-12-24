@@ -8,7 +8,10 @@ import {
   StarknetAccountProvisioning,
   StarknetAccountService,
   StarknetDepositTracking,
+  StarknetPaymentOrchestrator,
   StarknetReconciler,
+  StarknetSavingsReturns,
+  type SettledSavingsAdd,
   StarknetRelayerService,
   type RelayerSubmitter,
   type SettledDeposit,
@@ -48,6 +51,7 @@ export class StarknetWorkerLoop {
   readonly deposits: StarknetDepositTracking;
   readonly provisioning: StarknetAccountProvisioning | null;
   readonly reconciler: StarknetReconciler;
+  readonly returns: StarknetSavingsReturns;
   private tickCount = 0;
 
   constructor(
@@ -58,6 +62,8 @@ export class StarknetWorkerLoop {
     provisioningSubmitter?: RelayerSubmitter,
     onDepositSettled?: (settled: SettledDeposit) => Promise<void>,
     private readonly onDrawSettled?: (settled: SettledDraw) => Promise<void>,
+    onSavingsSettled?: (settled: SettledSavingsAdd) => Promise<void>,
+    onSavingsQueued?: (queued: { ownerUid: string; accountId: string }) => Promise<void>,
   ) {
     const rate = cfg.tongoRate ?? CIRCLE_SEPOLIA_USDC.tongoRate;
     const deployment: StarknetDeploymentConfig = {
@@ -90,6 +96,7 @@ export class StarknetWorkerLoop {
       : null;
     this.relayer = new StarknetRelayerService(this.store, this.chain, deployment, cfg.workerId);
     this.deposits = new StarknetDepositTracking(pool, this.store, this.chain, deployment, cfg.depositScanFromBlock, undefined, onDepositSettled);
+    this.returns = new StarknetSavingsReturns(pool, new StarknetPaymentOrchestrator(this.store, deployment), onSavingsSettled, onSavingsQueued);
     this.reconciler = new StarknetReconciler(this.store, this.chain, this.accounts, deployment);
   }
 
@@ -112,6 +119,11 @@ export class StarknetWorkerLoop {
 
   async run(): Promise<void> {
     this.tickCount += 1;
+    const returns = await this.returns.run().catch((err: unknown) => {
+      this.log.error({ err }, 'savings returns unavailable');
+      return { sent: 0, returned: 0 };
+    });
+    if (returns.sent > 0 || returns.returned > 0) this.log.info(returns, 'savings returns');
     const relayerRes = await this.relayer.processBatch(20);
     const confirmRes = await this.reconciler.reconcileSubmittedOperations(30);
     const draws = await this.settleDraws();

@@ -1,5 +1,5 @@
 import { hash } from 'starknet';
-import { CIRCLE_SEPOLIA_USDC, SEPOLIA_STRK, STARKNET_SEPOLIA_CHAIN_ID, hexEquals, normalizeHex, splitU256 } from './assets';
+import { CIRCLE_SEPOLIA_USDC, SEPOLIA_STRK, STARKNET_SEPOLIA_CHAIN_ID, hexEquals, normalizeHex, splitU256, unpackU256 } from './assets';
 import type { RpcStarknetClient } from './rpc';
 import type { Strk20Pool } from './strk20-pool';
 import { EVENT_KEYS } from './selectors';
@@ -158,7 +158,16 @@ export class Strk20SepoliaPool {
     return { number: blockNumber, hash: await this.requireCanonicalBlock(blockNumber, expectedHash) };
   }
 
-  async requireFunding(account: string, usdc: bigint, fee: bigint, gas: bigint) {
+  async waitForBlock(blockNumber: number, waitMs = 60_000) {
+    for (let waited = 0; ; waited += FUNDING_RETRY_MS) {
+      const head = await this.sharedHead().catch(() => null);
+      if (head !== null && head.blockNumber >= blockNumber) return;
+      if (waited >= waitMs) throw new Error('STRK20 funding block unavailable');
+      await this.wait(FUNDING_RETRY_MS);
+    }
+  }
+
+  async requireFunding(account: string, usdc: bigint, fee: bigint, gas: bigint, approvedInCall = false) {
     const address = normalizeHex(account);
     if (address === '0x0' || !validFelt(address, ADDRESS_LIMIT) || usdc < 0n || fee < 0n || gas < 0n) {
       throw new Error('Invalid STRK20 funding');
@@ -187,7 +196,7 @@ export class Strk20SepoliaPool {
       }
     };
     const { blockHash: head } = await this.sharedHead();
-    await verify(USDC, usdc, usdc, head);
+    await verify(USDC, approvedInCall ? 0n : usdc, usdc, head);
     await verify(SEPOLIA_STRK.address, fee, fee + gas, head);
   }
 
@@ -220,6 +229,18 @@ export class Strk20SepoliaPool {
       return result.length === 1 && hexEquals(result[0]!, expected);
     }));
     return checks.every(Boolean);
+  }
+
+  async holdsGas(account: string, requiredFri: bigint): Promise<boolean> {
+    const { blockHash } = await this.sharedHead();
+    const words = await this.chain.callContractAt(SEPOLIA_STRK.address, 'balance_of', [normalizeHex(account)], { block_hash: blockHash });
+    return words.length === 2 && unpackU256(words, 0) >= requiredFri;
+  }
+
+  async getAuditorPublicKey(): Promise<string> {
+    await this.requireSepolia();
+    const { blockHash } = await this.sharedHead();
+    return this.readFelt('get_auditor_public_key', [], blockHash);
   }
 
   async getRegisteredViewingPublicKey(account: string): Promise<string | null> {

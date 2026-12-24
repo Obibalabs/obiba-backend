@@ -580,6 +580,25 @@ export class SavingsResolver {
     return true;
   }
 
+  @Query(() => Boolean)
+  @RateLimit('savings_read')
+  async savingsAddReady(@Context('req') req: ObibaRequest, @Args('providerId') providerId: string): Promise<boolean> {
+    const ctx = this.context(req);
+    const provider = this.providers.registry.list().find((entry) => entry.id === providerId);
+    return provider?.addReady?.(ctx) ?? false;
+  }
+
+  @Mutation(() => Boolean)
+  @RateLimit('savings_read')
+  async cancelSavingsAdd(@Context('req') req: ObibaRequest, @Args('providerId') providerId: string): Promise<boolean> {
+    const ctx = this.context(req);
+    const provider = this.providers.registry.list().find((entry) => entry.id === providerId);
+    if (!provider?.cancelAdd) throw appError('BAD_INPUT', 'providerId');
+    const returned = await provider.cancelAdd(ctx);
+    await this.audit.record({ actor: ctx.uid, action: 'savings.add.cancel', target: providerId, outcome: 'ALLOWED', details: { returned } });
+    return returned;
+  }
+
   @Mutation(() => SavingsOperationView)
   @RateLimit('money')
   async prepareSavingsOperation(

@@ -8,6 +8,10 @@ import type {
   StarknetTxReceipt,
 } from './types';
 
+export class Strk20SubmissionRejected extends Error {}
+
+const definiteRejections = new Set([53, 54, 55]);
+
 class StarknetRpcError extends Error {
   constructor(message: string, readonly code?: number) {
     super(message);
@@ -151,6 +155,9 @@ export class RpcStarknetClient implements StarknetChainClient {
       const result = await this.rpc<{ transaction_hash: string }>('starknet_addInvokeTransaction', [transaction]);
       return normalizeHex(result.transaction_hash);
     } catch (error) {
+      if (error instanceof StarknetRpcError && error.code !== undefined && definiteRejections.has(error.code)) {
+        throw new Strk20SubmissionRejected('STRK20 submission refused', { cause: error });
+      }
       throw new Error('STRK20 submission delivery unknown', { cause: error });
     }
   }

@@ -32,6 +32,12 @@ export class Strk20FeeSponsor {
     return { account: BigInt(row?.account_fri ?? '0'), total: BigInt(row?.total_fri ?? '0') };
   }
 
+  async covers(accountId: string, shortfall: bigint, sponsorBalanceFri: bigint): Promise<boolean> {
+    if (shortfall > this.limits.perOperationFri || sponsorBalanceFri < shortfall + this.limits.reserveFri) return false;
+    const spent = await this.spent(accountId);
+    return spent.account + shortfall <= this.limits.perAccountDailyFri && spent.total + shortfall <= this.limits.totalDailyFri;
+  }
+
   async plan(input: {
     accountId: string;
     operationId: string;
@@ -45,11 +51,7 @@ export class Strk20FeeSponsor {
     }
     const shortfall = requiredFri - accountBalanceFri;
     if (shortfall <= 0n) return null;
-    if (shortfall > this.limits.perOperationFri) return null;
-    const spent = await this.spent(accountId);
-    if (spent.account + shortfall > this.limits.perAccountDailyFri) return null;
-    if (spent.total + shortfall > this.limits.totalDailyFri) return null;
-    if (sponsorBalanceFri < shortfall + this.limits.reserveFri) return null;
+    if (!(await this.covers(accountId, shortfall, sponsorBalanceFri))) return null;
     const [row] = (await this.db.query<{ id: string }>(
       `insert into starknet.strk20_fee_sponsorships(account_id, operation_id, units_fri)
        select $1, $2, $3

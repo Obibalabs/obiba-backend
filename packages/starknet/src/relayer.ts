@@ -1,4 +1,5 @@
 import { hexEquals, normalizeHex } from './assets';
+import { RelayerOutOfGas } from './signer';
 import type { StarknetStore } from './store';
 import type {
   OperationRecord,
@@ -221,7 +222,19 @@ export class StarknetRelayerService {
         updatedAt: ts,
       });
       return 'SUBMITTED';
-    } catch {
+    } catch (error) {
+      if (error instanceof RelayerOutOfGas) {
+        await this.store.updateOperation({
+          ...op,
+          status: 'FAILED_RETRYABLE',
+          errorCode: 'RELAYER_OUT_OF_GAS',
+          nextRetryAt: new Date(ts.getTime() + 30_000),
+          claimedBy: null,
+          claimedAt: null,
+          updatedAt: ts,
+        });
+        return 'DEFERRED';
+      }
       const attempts = op.attemptCount + 1;
       const exhausted = attempts >= op.maxAttempts;
       const backoffMs = Math.min(300_000, 5_000 * 2 ** (attempts - 1));

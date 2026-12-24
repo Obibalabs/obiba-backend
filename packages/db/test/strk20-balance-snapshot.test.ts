@@ -48,6 +48,10 @@ async function scanned(block: number): Promise<void> {
   );
 }
 
+async function publicUnits(): Promise<string> {
+  return (await db.admin.query<{ units: string }>('select public_units::text as units from starknet.public_position($1)', [account])).rows[0]!.units;
+}
+
 test('reads nothing until the account has been scanned', async () => {
   expect(await readStrk20BalanceSnapshot(db.as.worker, account)).toBeNull();
 });
@@ -68,10 +72,24 @@ test('separates deep notes from notes that are not deep enough yet', async () =>
   });
 });
 
-test('keeps money parked in the public account apart from money on the way', async () => {
+test('never counts Public money as waiting to be added', async () => {
   await scanned(200);
   await note('0xaa', 1_000_000n, 150);
   await db.admin.query('update starknet.accounts set public_balance_units = 400000 where id = $1', [account]);
+  const snapshot = await readStrk20BalanceSnapshot(db.as.worker, account);
+  expect(snapshot!.unshieldedUnits).toBe(0n);
+  expect(await publicUnits()).toBe('400000');
+});
+
+test('keeps a Savings deposit that has not been added yet apart from money on the way', async () => {
+  await scanned(200);
+  await note('0xaa', 1_000_000n, 150);
+  await db.admin.query('update starknet.accounts set public_balance_units = 400000 where id = $1', [account]);
+  const deposit = randomUUID();
+  await db.admin.query(
+    `insert into starknet.deposit_tracking(id, account_id, tx_hash, sender, mode, amount_units, status, destination)
+     values ($1, $2, '0xd1', '0x99', 'PUBLIC_ONLY', 400000, 'SUBMITTED', 'SAVINGS')`, [deposit, account]);
+  await db.admin.query(`update starknet.deposit_tracking set status = 'COMPLETED', block_hash = '0xb1', completed_at = now() where id = $1`, [deposit]);
   const snapshot = await readStrk20BalanceSnapshot(db.as.worker, account);
   expect(snapshot!.availableUnits).toBe(1_000_000n);
   expect(snapshot!.pendingUnits).toBe(0n);
@@ -96,11 +114,13 @@ test('counts a settled withdrawal the chain sync has not caught up with yet', as
   );
 
   const waiting = await readStrk20BalanceSnapshot(db.as.worker, account);
-  expect(waiting!.unshieldedUnits).toBe(700_000n);
+  expect(waiting!.unshieldedUnits).toBe(0n);
+  expect(await publicUnits()).toBe('700000');
 
   await db.admin.query('update starknet.accounts set public_balance_units = 700000, last_synced_block = 200 where id = $1', [account]);
   const synced = await readStrk20BalanceSnapshot(db.as.worker, account);
-  expect(synced!.unshieldedUnits).toBe(700_000n);
+  expect(synced!.unshieldedUnits).toBe(0n);
+  expect(await publicUnits()).toBe('700000');
 });
 
 test('does not keep counting public money a shield has already spent', async () => {
@@ -146,7 +166,7 @@ test('the balance the API reads agrees with the snapshot, settled withdrawal inc
     await client.query("select set_config('obiba.uid','uid-1',true)");
     const { rows } = await client.query(
       'select available_units, pending_units, unshielded_units from starknet.strk20_savings_balance_split($1)', [account]);
-    expect(rows).toEqual([{ available_units: '1000000', pending_units: '0', unshielded_units: '700000' }]);
+    expect(rows).toEqual([{ available_units: '1000000', pending_units: '0', unshielded_units: '0' }]);
   } finally {
     await client.query('rollback');
     client.release();

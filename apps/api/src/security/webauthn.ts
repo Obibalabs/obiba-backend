@@ -18,7 +18,7 @@ import { REDIS } from '../infra/tokens';
 
 const CHALLENGE_TTL_SECONDS = 300;
 const CEREMONY_TIMEOUT_MS = 120_000;
-const ALGORITHMS = [-8, -7, -257];
+const ALGORITHMS = [-7, -8, -257];
 const TRANSPORTS = new Set<AuthenticatorTransportFuture>(['ble', 'cable', 'hybrid', 'internal', 'nfc', 'smart-card', 'usb']);
 
 export type Ceremony = 'register' | 'signin' | 'approve';

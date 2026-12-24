@@ -5,12 +5,12 @@ import { makeStrk20PrivateCompiler } from './compiler.mjs';
 import { makeStrk20DiscoveryRpc, makeStrk20Submission } from './rpc.mjs';
 
 const { RpcStarknetClient, Strk20Operations, Strk20SepoliaPool, Strk20SepoliaProver, Strk20SubmissionRecovery,
-  resolveStrk20Pool, strk20Felt, strk20Pool } = service;
+  resolveStrk20Pool, strk20Felt, strk20GasRequirement, strk20Pool } = service;
 const officialPoolStartBlock = 8_271_125;
 
 export async function createStrk20SavingsRuntime(config) {
   const { rpcUrls, workerPool, sdkDirectory, accountClassHash, sessionClassHash = null, resourceBounds, proverEndpoint, proverAuthorize,
-    compilerEndpoint, compilerAuthorize, compilerTrustedHosts = [], viewingKey, passkeyApproval, screener = null,
+    compilerEndpoint, compilerAuthorize, compilerTrustedHosts = [], viewingKey, passkeyApproval, screener = null, fundGas = null, canFundGas = null,
     role = 'full' } = config;
   if (role !== 'full' && role !== 'discovery') throw new Error('STRK20 Sepolia access unavailable');
   const proofBlockWaitMs = config.proofBlockWaitMs ?? 180_000;
@@ -78,14 +78,14 @@ export async function createStrk20SavingsRuntime(config) {
     }
     if (includedAt === null) return false;
     while (Date.now() < deadline) {
-      const head = await peers[0].getBlockNumber().catch(() => null);
-      if (typeof head === 'number' && head - 10 >= includedAt + 10) break;
+      const block = await proofBlock(accountId, maximumFee).catch(() => null);
+      if (block !== null && block.number >= includedAt + 10) {
+        const refreshed = await operations.refreshNotes(accountId, uid, block, discover).then(() => true, () => false);
+        if (refreshed) return true;
+      }
       await wait(settlePollMs * 2);
     }
-    const block = await proofBlock(accountId, maximumFee).catch(() => null);
-    if (block === null) return false;
-    await operations.refreshNotes(accountId, uid, block, discover).catch(() => undefined);
-    return true;
+    return false;
   }
 
   if (role === 'discovery') {
@@ -102,6 +102,21 @@ export async function createStrk20SavingsRuntime(config) {
     };
   }
 
+  const executing = new Set();
+  async function runOperation(operationId, userId) {
+    const { intent, account } = await operations.openExecution(operationId, userId, accountClassHash);
+    const block = await proofBlock(intent.accountId, intent.maxPoolFee);
+    const result = await withViewingKey(account.address, (viewingKeyBytes) => execute({ operationId, userId, accountClassHash,
+      viewingKeyBytes, proofBlock: block, discovery, poolStartBlock, chain, prover, operations, privateCompiler, submission, pool,
+      screener, fundGas, authorize: (challenge) => passkeyApproval(userId, challenge),
+    }));
+    if (result?.transactionHash) {
+      void settleSubmission({ operationId, accountId: intent.accountId, uid: intent.uid,
+        maximumFee: intent.maxPoolFee, transactionHash: result.transactionHash }).catch(() => undefined);
+    }
+    return result;
+  }
+
   return {
     role,
     async prepare(intent) {
@@ -113,18 +128,23 @@ export async function createStrk20SavingsRuntime(config) {
       operationId, userId, accountClassHash, asset, operations, chain, submission, pool,
       authorize: (challenge) => passkeyApproval(userId, challenge),
     }),
+    async addReady(accountId, address) {
+      const settings = await chain.inspectDeployment();
+      if (settings.paused || !settings.screeningKeyConfigured || !settings.auditorKeyConfigured) return false;
+      const required = strk20GasRequirement((await submission.bounds(address)).bounds, 12n * 10n ** 18n) + BigInt(settings.poolFeeFri);
+      return canFundGas ? canFundGas(accountId, address, required) : chain.holdsGas(address, required);
+    },
     async execute(operationId, userId) {
-      const { intent, account } = await operations.openExecution(operationId, userId, accountClassHash);
-      const block = await proofBlock(intent.accountId, intent.maxPoolFee);
-      const result = await withViewingKey(account.address, (viewingKeyBytes) => execute({ operationId, userId, accountClassHash,
-        viewingKeyBytes, proofBlock: block, discovery, poolStartBlock, chain, prover, operations, privateCompiler, submission, pool,
-        screener, authorize: (challenge) => passkeyApproval(userId, challenge),
-      }));
-      if (result?.transactionHash) {
-        void settleSubmission({ operationId, accountId: intent.accountId, uid: intent.uid,
-          maximumFee: intent.maxPoolFee, transactionHash: result.transactionHash }).catch(() => undefined);
+      if (executing.has(operationId)) throw new Error('STRK20 operation already running');
+      executing.add(operationId);
+      try {
+        return await runOperation(operationId, userId);
+      } catch (error) {
+        await operations.releaseUnsubmitted(operationId).catch(() => undefined);
+        throw error;
+      } finally {
+        executing.delete(operationId);
       }
-      return result;
     },
     async refresh(accountId, uid, maximumFee) {
       const block = await proofBlock(accountId, maximumFee);

@@ -28,9 +28,10 @@ export type PersonalTransferStatus =
 interface NetworkFunds {
   drawable: bigint;
   pending: bigint;
+  arrived: bigint;
 }
 
-const NO_NETWORK_FUNDS: NetworkFunds = { drawable: 0n, pending: 0n };
+const NO_NETWORK_FUNDS: NetworkFunds = { drawable: 0n, pending: 0n, arrived: 0n };
 
 export interface PersonalAccountRow {
   id: string;
@@ -102,6 +103,7 @@ export interface PersonalAccountBalanceData {
   posted: string;
   held: string;
   available: string;
+  networkUnits: string;
   currency: string;
   decimals: number;
   source: 'PUBLIC_LEDGER' | 'CLIENT_ZK';
@@ -625,13 +627,14 @@ export class PersonalAccountsService {
   }
 
   private async networkFunds(c: PoolClient, decimals: number): Promise<NetworkFunds> {
-    const res = await c.query<{ drawable_units: string; pending_units: string }>(
-      'select drawable_units, pending_units from ops.network_funds()',
+    const res = await c.query<{ drawable_units: string; pending_units: string; blocked_units: string }>(
+      'select drawable_units, pending_units, blocked_units from ops.network_funds()',
     );
     const row = res.rows[0];
     return {
       drawable: this.scaleNetworkUnits(BigInt(row?.drawable_units ?? '0'), decimals),
       pending: this.scaleNetworkUnits(BigInt(row?.pending_units ?? '0'), decimals),
+      arrived: this.scaleNetworkUnits(BigInt(row?.blocked_units ?? '0'), decimals),
     };
   }
 
@@ -647,6 +650,7 @@ export class PersonalAccountsService {
       posted: posted.toString(),
       held: held.toString(),
       available: available.toString(),
+      networkUnits: funds.arrived.toString(),
       currency: row.asset,
       decimals: row.asset_decimals,
       source: 'PUBLIC_LEDGER',

@@ -81,6 +81,12 @@ export async function startStrk20Agent(options) {
   };
 
   const writeRoutes = {
+    'GET /add/ready': async (_body, url) => {
+      const report = compatibility ? await compatibility.report().catch(() => null) : null;
+      const ready = report?.compatible === true && await runtime.addReady(url.searchParams.get('accountId') ?? '', url.searchParams.get('address') ?? '')
+        .catch(() => false);
+      return { ready };
+    },
     'GET /approval': async (_body, url) => ({ challenge: await approvals.list(url.searchParams.get('userId') ?? '') }),
     'POST /approval': async (body) => {
       if (typeof body.userId !== 'string' || typeof body.digest !== 'string' || !Array.isArray(body.signature)) {

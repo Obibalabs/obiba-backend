@@ -81,6 +81,10 @@ export class Strk20AgentClient {
     return this.call('GET', 'health');
   }
 
+  addReady(accountId: string, address: string): Promise<{ ready: boolean }> {
+    return this.call('GET', 'add/ready', undefined, { accountId, address });
+  }
+
   sealViewingKey(accountAddress: string, envelope: Strk20SealedViewingKey): Promise<{ accepted: boolean }> {
     return this.call('POST', 'key', { accountAddress, envelope });
   }

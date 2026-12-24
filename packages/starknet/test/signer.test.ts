@@ -1,3 +1,4 @@
+import { isOutOfGas, relayerFailureText } from '../src/signer';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -80,5 +81,21 @@ describe('Starknet relayer signer loader and validation', () => {
           privateKey: SAMPLE_KEY,
         }),
     ).toThrow('Unsupported Starknet chain ID');
+  });
+});
+
+describe('relayer failure text', () => {
+  test('recognises a relayer that cannot cover the gas bounds', () => {
+    const request = 'RPC: starknet_addInvokeTransaction with params {\n  "nonce": "0x9"\n}\n\n      ';
+    expect(isOutOfGas(new Error(request + '55: Account validation failed: "Resources bounds ({ l1_gas: { max_amount: 0, max_price_per_unit: 41200059165483 }, l2_gas: { max_amount: 822288960, max_price_per_unit: 23054316867 }, l1_data_gas: { max_amount: 1200, max_price_per_unit: 898540024 } }) exceed balance (1652673373661449792)."'))).toBe(true);
+    expect(isOutOfGas(new Error(request + '54: Account balance is smaller than the transaction\'s maximal fee'))).toBe(true);
+    expect(isOutOfGas(new Error(request + '52: Invalid transaction nonce'))).toBe(false);
+    expect(isOutOfGas(new Error(request + '41: Transaction execution error: "ERC20: transfer amount exceeds balance"'))).toBe(false);
+  });
+
+  test('keeps the reason instead of the request that failed', () => {
+    const raw = 'RPC: starknet_addInvokeTransaction with params {\n  "nonce": "0x9"\n}\n\n 54: Account balance is smaller than the transaction\'s maximal fee: undefined';
+    expect(relayerFailureText(raw)).toBe("54: Account balance is smaller than the transaction's maximal fee: undefined");
+    expect(relayerFailureText('Starknet relayer account contract is not deployed')).toBe('Starknet relayer account contract is not deployed');
   });
 });

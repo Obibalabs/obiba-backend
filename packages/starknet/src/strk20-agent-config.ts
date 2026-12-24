@@ -1,3 +1,4 @@
+import type { Strk20SponsorLimits } from './strk20-sponsor';
 import type { Pool } from 'pg';
 import { normalizeHex } from './assets';
 import { STRK20_PINS } from './strk20-compat';
@@ -44,6 +45,7 @@ export type Strk20AgentConfig = {
   gasPriceRefreshMs: number;
   proofBlockWaitMs: number;
   proofBlockPollMs: number;
+  gasSponsor: { address: string; keyFile: string; limits: Strk20SponsorLimits } | null;
 };
 
 function invalid(name: string): never {
@@ -103,6 +105,28 @@ function credentialsPath(env: Strk20AgentEnvironment, name: string): string | nu
   return path;
 }
 
+function strk(env: Strk20AgentEnvironment, name: string, fallback: number): bigint {
+  return BigInt(integer(env, name, 0, 1_000_000, fallback)) * 10n ** 18n;
+}
+
+function gasSponsor(env: Strk20AgentEnvironment): Strk20AgentConfig['gasSponsor'] {
+  const keyFile = credentialsPath(env, 'STRK20_GAS_SPONSOR_KEY_FILE');
+  if (keyFile === null) {
+    if (env.STRK20_GAS_SPONSOR_ADDRESS?.trim()) invalid('STRK20_GAS_SPONSOR_KEY_FILE');
+    return null;
+  }
+  return {
+    address: felt(env, 'STRK20_GAS_SPONSOR_ADDRESS', ADDRESS_LIMIT),
+    keyFile,
+    limits: {
+      perOperationFri: strk(env, 'STRK20_GAS_SPONSOR_PER_OPERATION_STRK', 14),
+      perAccountDailyFri: strk(env, 'STRK20_GAS_SPONSOR_PER_ACCOUNT_DAILY_STRK', 28),
+      totalDailyFri: strk(env, 'STRK20_GAS_SPONSOR_DAILY_STRK', 280),
+      reserveFri: strk(env, 'STRK20_GAS_SPONSOR_RESERVE_STRK', 20),
+    },
+  };
+}
+
 function endpoint(env: Strk20AgentEnvironment, name: string, value = text(env, name)): string {
   let url: URL;
   try {
@@ -148,7 +172,7 @@ export function readStrk20AgentConfig(env: Strk20AgentEnvironment = process.env)
   const bounds: Strk20GasBounds = {
     l1_gas: gasBound(env, 'L1_GAS', '0x800'),
     l1_data_gas: gasBound(env, 'L1_DATA_GAS', '0x2000'),
-    l2_gas: gasBound(env, 'L2_GAS', '0x5f5e100'),
+    l2_gas: gasBound(env, 'L2_GAS', '0x9896800'),
   };
   if (BigInt(bounds.l2_gas.max_amount) < 100_000_000n) invalid('STRK20_L2_GAS_MAX_AMOUNT');
   const viewingKeyKmsKey = kmsKey(env, 'STRK20_VIEWING_KEY_KMS_KEY');
@@ -184,10 +208,11 @@ export function readStrk20AgentConfig(env: Strk20AgentEnvironment = process.env)
     screeningMaxAgeSeconds: integer(env, 'STRK20_SCREENING_MAX_AGE_SECONDS', 60, 3_600, 300),
     prover: { release: proverRelease, gitSha: proverGitSha, circuitRevision: proverCircuitRevision },
     bounds,
-    gasPriceFactor: integer(env, 'STRK20_GAS_PRICE_FACTOR', 1, 20, 4),
+    gasPriceFactor: integer(env, 'STRK20_GAS_PRICE_FACTOR', 1, 20, 3),
     gasPriceRefreshMs: integer(env, 'STRK20_GAS_PRICE_REFRESH_MS', 15_000, 600_000, 60_000),
     proofBlockWaitMs: integer(env, 'STRK20_PROOF_BLOCK_WAIT_MS', 30_000, 900_000, 180_000),
     proofBlockPollMs: integer(env, 'STRK20_PROOF_BLOCK_POLL_MS', 5_000, 60_000, 15_000),
+    gasSponsor: gasSponsor(env),
   };
 }
 

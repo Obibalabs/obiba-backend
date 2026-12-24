@@ -138,7 +138,10 @@ export class Strk20Operations {
       if (active.rowCount) throw new Error('STRK20 operation already in progress');
       const ids: string[] = [];
       if (direction === 'SHIELD') {
-        if (BigInt(account.public_balance_units) < amountUnits) throw new Error('Insufficient public USDC');
+        const { rows: [outgoing] } = await client.query<{ units: string }>(
+          `select coalesce(sum(units), 0)::text as units from starknet.savings_returns where account_id = $1 and state = 'QUEUED'`, [accountId],
+        );
+        if (BigInt(account.public_balance_units) - BigInt(outgoing!.units) < amountUnits) throw new Error('Insufficient public USDC');
       } else {
         const [coverage] = (await client.query<{ note_ids: string[] | null; amount_units: string }>(
           `with candidates as (
@@ -290,6 +293,29 @@ export class Strk20Operations {
        )`, [operationId, accountId, tx, nonce, proofBlock.number, blockHash],
     );
     if (!rowCount) throw new Error('STRK20 submission unavailable');
+  }
+
+  async releaseUnsubmitted(operationId: string) {
+    return this.transaction(async (client) => {
+      const { rowCount } = await client.query(
+        `update starknet.strk20_operations set state = 'EXPIRED', updated_at = now()
+         where id = $1 and state = 'PREPARED' and transaction_hash is null`, [operationId],
+      );
+      if (rowCount) await client.query('delete from starknet.strk20_note_reservations where operation_id = $1', [operationId]);
+      return rowCount === 1;
+    });
+  }
+
+  async releaseRefused(operationId: string, transactionHash: string) {
+    return this.transaction(async (client) => {
+      const { rowCount } = await client.query(
+        `update starknet.strk20_operations set state = 'EXPIRED', transaction_hash = null, submission_nonce = null,
+           proof_block_number = null, proof_block_hash = null, updated_at = now()
+         where id = $1 and state = 'SUBMISSION_UNKNOWN' and transaction_hash = $2`, [operationId, strk20Felt(transactionHash)],
+      );
+      if (rowCount) await client.query('delete from starknet.strk20_note_reservations where operation_id = $1', [operationId]);
+      return rowCount === 1;
+    });
   }
 
   async confirmSubmission(operationId: string, transactionHash: string) {
@@ -474,9 +500,9 @@ export class Strk20Operations {
         const accepted = await chain.acceptedOperation(tx).catch(() => null);
         if (accepted) {
           await this.db.query(
-            `update starknet.strk20_operations set l2_confirmed_at = now()
+            `update starknet.strk20_operations set l2_confirmed_at = now(), l2_confirmed_block = $3
              where id = $1 and transaction_hash = $2 and state = 'SUBMITTED' and l2_confirmed_at is null`,
-            [operationId, tx],
+            [operationId, tx, accepted.block.number],
           );
         }
       }

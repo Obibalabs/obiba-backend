@@ -148,6 +148,7 @@ describePg('Starknet public deposit lifecycle on PostgreSQL', () => {
     receipts.set(shield, receipt(shield, businessAddress, businessAmount, { executionStatus: 'REVERTED', events: [] }));
     balances.set(personalAddress, personalAmount);
     await tick(deposits);
+    settled.sort((a, b) => a.txHash.localeCompare(b.txHash));
     expect(settled).toMatchObject([
       { accountId: personalId, ownerUid: 'personal-owner', businessId: null, status: 'COMPLETED', mode: 'PUBLIC_ONLY', amountUnits: personalAmount.toString(), txHash: tx },
       { accountId: businessId, ownerUid: 'business-owner', status: 'FAILED', failureCode: 'TRANSACTION_REVERTED', txHash: shield },

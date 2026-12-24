@@ -104,7 +104,7 @@ export async function readStrk20BalanceSnapshot(db: Pool, accountId: string): Pr
     checked_at: Date;
   }>(
     `with acct as (
-       select a.id, a.owner_uid, a.public_balance_units, a.last_synced_block
+       select a.id, a.owner_uid
          from starknet.accounts a
         where a.id = $1 and a.account_class = 'PERSONAL' and a.status = 'ACTIVE' and not a.frozen
      ),
@@ -120,11 +120,6 @@ export async function readStrk20BalanceSnapshot(db: Pool, accountId: string): Pr
           and not exists (
             select 1 from starknet.strk20_notes n
              where n.account_id = o.account_id and n.created_tx_hash = o.transaction_hash)
-     ),
-     unsynced as (
-       select coalesce(sum(e.units), 0) as units
-         from starknet.strk20_ledger_entries e join acct on acct.id = e.account_id
-        where e.entry_kind = 'PUBLIC_USDC' and e.settled_block > acct.last_synced_block
      ),
      scanned as (
        select coalesce(sum(n.amount_units) filter (where n.created_block <= s.block_number - 10
@@ -142,12 +137,12 @@ export async function readStrk20BalanceSnapshot(db: Pool, accountId: string): Pr
      select a.owner_uid,
             c.available::text as available_units,
             (c.pending + f.units)::text as pending_units,
-            greatest(a.public_balance_units + u.units, 0)::text as unshielded_units,
+            p.waiting_units::text as unshielded_units,
             c.confirmed::text as confirmed_units,
             s.block_number::text as block_number,
             s.block_hash,
             s.checked_at
-       from acct a join snap s on true cross join inflight f cross join unsynced u cross join scanned c`,
+       from acct a join snap s on true cross join inflight f cross join lateral starknet.public_position(a.id) p cross join scanned c`,
     [accountId],
   );
   const row = rows[0];

@@ -1,3 +1,4 @@
+import { RelayerOutOfGas } from '../src/signer';
 import {
   CIRCLE_SEPOLIA_USDC,
   EVENT_KEYS,
@@ -62,6 +63,7 @@ class MockStarknetChain implements StarknetChainClient {
   receipts = new Map<string, StarknetTxReceipt>();
   emittedEvents: StarknetEmittedEvent[] = [];
   submitFailureRemaining = 0;
+  outOfGas = false;
   submittedCount = 0;
 
   constructor(private readonly cfg: StarknetDeploymentConfig) {
@@ -194,6 +196,7 @@ class MockStarknetChain implements StarknetChainClient {
   }): Promise<{ txHash: string }> {
     if (this.submitFailureRemaining > 0) {
       this.submitFailureRemaining -= 1;
+      if (this.outOfGas) throw new RelayerOutOfGas();
       throw new Error('transient rpc error');
     }
     this.submittedCount += 1;
@@ -518,6 +521,14 @@ describe('Starknet backend integration', () => {
     expect((await store.getOperationById(op2.id))!.errorCode).toBe('GATEWAY_PAUSED');
 
     chain.pauseMask = 0;
+    chain.outOfGas = true;
+    chain.submitFailureRemaining = 8;
+    for (let i = 0; i < 8; i++) {
+      clock = new Date(clock.getTime() + 35_000);
+      expect((await relayerA.processBatch(10)).deferred).toBe(1);
+    }
+    expect(await store.getOperationById(op2.id)).toMatchObject({ status: 'FAILED_RETRYABLE', errorCode: 'RELAYER_OUT_OF_GAS', attemptCount: 0 });
+    chain.outOfGas = false;
     chain.submitFailureRemaining = 1;
     clock = new Date(clock.getTime() + 35_000);
     const retry1 = await relayerA.processBatch(10);

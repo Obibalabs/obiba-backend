@@ -41,9 +41,9 @@ test('a complete environment yields the pinned agent configuration', () => {
   expect(config.rpcUrls).toHaveLength(2);
   expect(config.pool.address).toBe(ISOLATED_POOL);
   expect(config.compilerEndpoint).toBe('http://127.0.0.1:9545/');
-  expect(config.bounds.l2_gas.max_amount).toBe('0x5f5e100');
+  expect(config.bounds.l2_gas.max_amount).toBe('0x9896800');
   expect(config.keyTtlMs).toBe(300_000);
-  expect(config.gasPriceFactor).toBe(4);
+  expect(config.gasPriceFactor).toBe(3);
   expect(strk20AgentPinMismatches(config)).toEqual([]);
 });
 

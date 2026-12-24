@@ -141,3 +141,10 @@ export async function authorizeStrk20Invoke(
   if (!(await verifyPasskey(expectedDigest, [...validated]))) throw new Error('STRK20 authorization rejected');
   return { ...snapshot, signature: validated };
 }
+
+export function strk20GasRequirement(bounds: Strk20GasBounds, maxGasFee: bigint): bigint {
+  const ceiling = gasNames.reduce((total, name) =>
+    total + BigInt(bounds[name].max_amount) * BigInt(bounds[name].max_price_per_unit), 0n);
+  const padded = (ceiling * 5n + 3n) / 4n;
+  return padded < maxGasFee ? padded : maxGasFee;
+}

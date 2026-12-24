@@ -14,12 +14,13 @@ describePg('STRK20 automatic shielding on Savings funding', () => {
   let account: string;
   let passkey: string;
 
-  const deposit = async (amount: bigint, status = 'COMPLETED', mode = 'PUBLIC_ONLY') => {
+  const deposit = async (amount: bigint, status = 'COMPLETED', mode = 'PUBLIC_ONLY',
+    destination: 'PUBLIC' | 'SAVINGS' | null = 'SAVINGS') => {
     const id = randomUUID();
     await admin.query(
-      `insert into starknet.deposit_tracking(id, account_id, tx_hash, sender, mode, amount_units, status, completed_at)
-       values ($1,$2,$3,'0x99',$4,$5,$6, case when $6 = 'COMPLETED' then now() end)`,
-      [id, account, '0x' + id.replace(/-/g, ''), mode, String(amount), status],
+      `insert into starknet.deposit_tracking(id, account_id, tx_hash, sender, mode, amount_units, status, completed_at, destination)
+       values ($1,$2,$3,'0x99',$4,$5,$6, case when $6 = 'COMPLETED' then now() end, $7)`,
+      [id, account, '0x' + id.replace(/-/g, ''), mode, String(amount), status, destination],
     );
     return id;
   };
@@ -205,6 +206,13 @@ describePg('STRK20 automatic shielding on Savings funding', () => {
     await admin.query('update starknet.strk20_savings_settings set daily_units_cap = 50000000');
     expect(await autoShield.claim()).toHaveLength(1);
   });
+  test('never moves a Public deposit, or one with no recorded choice, into Savings', async () => {
+    await settings(true);
+    await deposit(5_000_000n, 'COMPLETED', 'PUBLIC_ONLY', 'PUBLIC');
+    await deposit(5_000_000n, 'COMPLETED', 'PUBLIC_ONLY', null);
+    expect(await autoShield.enqueue()).toBe(0);
+  });
+
   test('never queues the same deposit twice', async () => {
     await settings(true);
     const id = await deposit(5_000_000n);

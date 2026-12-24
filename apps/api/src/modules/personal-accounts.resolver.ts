@@ -8,6 +8,7 @@ import { PersonalAccountsService, type PersonalAccountType } from './personal-ac
 
 @ObjectType()
 export class PersonalAccountBalance {
+  @Field(() => String) networkUnits!: string;
   @Field() posted!: string;
   @Field() held!: string;
   @Field() available!: string;

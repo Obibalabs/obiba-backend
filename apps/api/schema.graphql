@@ -90,6 +90,15 @@ input AuthorizeNetworkDrawInput {
   units: String!
 }
 
+input AuthorizeSavingsReturnInput {
+  accountId: ID!
+  amountUnits: String!
+  expires: Int!
+  nonce: String!
+  signature: [String!]!
+  walletAddress: String!
+}
+
 type Balance {
   available: String!
   currency: String!
@@ -756,6 +765,7 @@ type Mutation {
   approveStrk20Allowance(operationId: ID!): Boolean!
   approveStrk20Operation(input: Strk20ApprovalInput!): Boolean!
   authorizeNetworkDraw(input: AuthorizeNetworkDrawInput!): NetworkDrawView!
+  authorizeSavingsReturn(input: AuthorizeSavingsReturnInput!): Boolean!
   beginCheckoutApproval(checkoutId: String!, sourceAccountId: String!): PaymentApproval!
   beginCommercePayoutApproval(businessId: String!, units: String!): PaymentApproval!
   beginPasskeyApproval(publicKey: String, purpose: String!): PasskeySignInOptions!
@@ -782,6 +792,7 @@ type Mutation {
   cancelRecovery(signedDelegate: String!): RecoveryView!
   cancelRecoveryDelegate(accountId: String!, publicKey: String!): UnsignedDelegateView!
   cancelRecoveryWithDevice(accountId: String!, signedDelegate: String!): Boolean!
+  cancelSavingsAdd(providerId: String!): Boolean!
   cancelSupportRecovery: SupportCaseView!
   changeHandle(handle: String!): Me!
   claimPendingPrivatePayment(paymentId: String, token: String): PendingPrivateClaim!
@@ -829,6 +840,7 @@ type Mutation {
   preparePayroll(approveDays: Int, approverUids: [ID!], businessId: ID!, draft: PayrollDraftRevision, externalApproved: Boolean! = false, lines: [PayrollLineInput!], period: String!, prepareDays: Int, privacy: PrivacyMode, requiredApprovals: Int): PreparedPayroll!
   prepareRemoveDevice(approvalJson: String, publicKey: String!): AccountCall!
   prepareSavingsOperation(input: SavingsOperationInput!): SavingsOperationView!
+  prepareSavingsReturn(input: PrepareSavingsReturnInput!): SavingsReturnChallengeView!
   prepareStarknetSavings(input: StarknetSavingsProofInput!): StarknetSavingsChallengeView!
   prepareStellarRoute(id: String!): StellarTrustlineDraft
   prepareStellarShield(id: String!): StellarShieldDraft
@@ -1326,6 +1338,7 @@ type PersonalAccountBalance {
   currency: String!
   decimals: Int!
   held: String!
+  networkUnits: String!
   posted: String!
   source: String!
 }
@@ -1604,6 +1617,12 @@ input PrepareNetworkDrawInput {
   businessId: ID
 }
 
+input PrepareSavingsReturnInput {
+  accountId: ID!
+  amountUnits: String!
+  walletAddress: String!
+}
+
 input PrepareTransferInput {
   amount: String!
   requestId: String
@@ -1805,6 +1824,7 @@ type Query {
   sandboxOps(first: Int! = 20): [SandboxReceiptView!]!
   sandboxQuote(input: SandboxRequestInput!): SandboxQuoteView!
   savingsAccount(businessId: ID): SavingsAccountView!
+  savingsAddReady(providerId: String!): Boolean!
   savingsBackgroundSync: [SavingsBackgroundSyncView!]!
   savingsBalance: SavingsBalanceView!
   savingsDelivery(businessId: ID!, limit: Int! = 25): SavingsDeliveryView!
@@ -1953,6 +1973,7 @@ input RecordStarknetDepositInput {
   accountId: ID!
   amountUnits: String!
   businessId: ID
+  destination: String
   eventIndex: Int! = 0
   senderAddress: String!
   shieldingMode: String! = "DIRECT_GATEWAY"
@@ -2295,6 +2316,15 @@ type SavingsRecipientView {
   ready: Boolean!
 }
 
+type SavingsReturnChallengeView {
+  amountUnits: String!
+  digest: String!
+  expires: Int!
+  nonce: String!
+  operationId: String!
+  walletAddress: String!
+}
+
 type SavingsRouteView {
   accountRef: ID
   providerId: String!
@@ -2407,12 +2437,14 @@ type StarknetDepositResult {
   balanceSyncedAt: String
   completedAt: String
   depositId: ID!
+  destination: String
   detectedAt: String!
   executionStatus: String
   failureCode: String
   finalityStatus: String
   inserted: Boolean!
   processingAt: String
+  returnTxHash: String
   shieldingMode: String!
   status: String!
   submittedAt: String

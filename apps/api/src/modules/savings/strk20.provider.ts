@@ -33,7 +33,7 @@ export const STRK20_CONFIDENTIAL_PAYOUT_RAIL = 'strk20_shield';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-export const STRK20_FEE_CEILING = { maxGasFee: 4000000000000000000n, maxPoolFee: 2000000000000000000n } as const;
+export const STRK20_FEE_CEILING = { maxGasFee: 12000000000000000000n, maxPoolFee: 2000000000000000000n } as const;
 
 const CAPABILITIES: SavingsProviderCapabilities = {
   supportsDeposits: true,
@@ -331,6 +331,20 @@ export class Strk20SavingsProvider implements ConfidentialSavingsProvider {
     if (!this.live()) return false;
     const released = await this.starknet.releaseSavingsKeys(ctx.uid).catch(() => 0);
     return released > 0;
+  }
+
+  async addReady(ctx: SavingsContext): Promise<boolean> {
+    if (ctx.scope === 'BUSINESS') return false;
+    const account = await this.describeAccount(ctx);
+    if (account.status !== 'ACTIVE' || !account.accountRef || !account.accountAddress) return false;
+    return this.agent().addReady(account.accountRef, account.accountAddress).then(({ ready }) => ready, () => false);
+  }
+
+  async cancelAdd(ctx: SavingsContext): Promise<boolean> {
+    if (ctx.scope === 'BUSINESS') return false;
+    const { rows } = await withUserTx(this.pool, ctx.uid, (client) =>
+      client.query<{ returned: boolean }>('select starknet.cancel_savings_add() as returned'));
+    return rows[0]?.returned === true;
   }
 
   async readBackgroundSync(ctx: SavingsContext): Promise<SavingsBackgroundSync> {

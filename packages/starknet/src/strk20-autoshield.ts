@@ -32,7 +32,7 @@ export class Strk20AutoShield {
        join starknet.strk20_savings_settings s on s.account_id = a.id and s.auto_shield
          and s.authorized_at is not null and s.authorized_until > now()
        join identity.passkeys k on k.id = s.authorized_passkey_id and k.uid = a.owner_uid and k.status = 'active'
-       where d.mode = 'PUBLIC_ONLY' and d.status = 'COMPLETED' and d.completed_at is not null
+       where d.mode = 'PUBLIC_ONLY' and d.destination = 'SAVINGS' and d.status = 'COMPLETED' and d.completed_at is not null
          and d.amount_units >= s.min_units and d.amount_units <= s.max_units
        on conflict (deposit_id) do nothing`,
       ['0x' + BigInt(CIRCLE_SEPOLIA_USDC.address).toString(16)],

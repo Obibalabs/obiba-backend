@@ -5,8 +5,8 @@ import service from '../dist/index.js';
 
 const { assertStrk20Shield, assertStrk20Transfer, assertStrk20Withdraw, authorizeStrk20Invoke, CIRCLE_SEPOLIA_USDC,
   prepareStrk20Allowance, prepareStrk20ProofInvoke,
-  prepareStrk20Submission, STRK20_SEPOLIA, STARKNET_SEPOLIA_CHAIN_ID, strk20Felt, strk20InvokeDigest,
-  strk20NextNoteIndex, strk20SelfChannelKey, STRK20_VIEWING_KEY_LIMIT } = service;
+  prepareStrk20Submission, strk20GasRequirement, STRK20_SEPOLIA, STARKNET_SEPOLIA_CHAIN_ID, strk20Felt, strk20InvokeDigest,
+  strk20NextNoteIndex, strk20SelfChannelKey, STRK20_VIEWING_KEY_LIMIT, Strk20SubmissionRejected } = service;
 const asset = strk20Felt(CIRCLE_SEPOLIA_USDC.address);
 const felt = (value) => strk20Felt('0x' + BigInt(value).toString(16));
 const preimage = (tx) => ({ senderAddress: tx.sender_address, calldata: tx.calldata, nonce: tx.nonce,
@@ -25,7 +25,7 @@ export async function loadStrk20Execution(sdkDirectory) {
   ]);
 
   return async function execute({ operationId, userId, accountClassHash, viewingKeyBytes, proofBlock, discovery, poolStartBlock,
-    chain, prover, operations, privateCompiler, authorize, submission, pool: poolConfig = STRK20_SEPOLIA, screener = null }) {
+    chain, prover, operations, privateCompiler, authorize, submission, pool: poolConfig = STRK20_SEPOLIA, screener = null, fundGas = null }) {
     const pool = strk20Felt(poolConfig.address);
     if (screener && strk20Felt(screener.poolAddress) !== pool) throw new Error('STRK20 screening unavailable');
     try {
@@ -52,8 +52,13 @@ export async function loadStrk20Execution(sdkDirectory) {
       if (currentViewingKey !== null && BigInt(currentViewingKey) !== derivePublicKey(key)) throw new Error('STRK20 viewing key mismatch');
       if (currentViewingKey === null && intent.direction !== 'SHIELD') throw new Error('STRK20 account registration unavailable');
       if (recipientAddress && !(await chain.getRegisteredViewingPublicKey(recipientAddress))) throw new Error('Recipient Savings unavailable');
-      await chain.requireFunding(sendingAccount,
-        intent.direction === 'SHIELD' ? amount : 0n, BigInt(current.poolFeeFri), intent.maxGasFee);
+      const shielding = intent.direction === 'SHIELD';
+      const gasNeeded = strk20GasRequirement((await submission.bounds(sendingAccount)).bounds, intent.maxGasFee);
+      const poolFee = BigInt(current.poolFeeFri);
+      const fundedBlock = fundGas === null ? null
+        : await fundGas({ accountId: account.id, operationId: operation.id, address: sendingAccount, requiredFri: poolFee + gasNeeded });
+      if (fundedBlock !== null) await chain.waitForBlock(fundedBlock);
+      await chain.requireFunding(sendingAccount, shielding ? amount : 0n, poolFee, gasNeeded, shielding);
       const poolNonce = BigInt(await submission.poolNonce(block));
       const defaults = { ...getDefaultProofDetails(STARKNET_SEPOLIA_CHAIN_ID), nonce: poolNonce };
       const signer = {
@@ -80,7 +85,6 @@ export async function loadStrk20Execution(sdkDirectory) {
         viewingKeyProvider: { getViewingKey: async () => key }, discoveryProvider, poolContractAddress: pool,
         provingProvider: { getDefaultDetails: async () => defaults,
           prove: async (invocation) => {
-            const shielding = intent.direction === 'SHIELD';
             const actions = await privateCompiler.compile(invocation.calldata.slice(4), block);
             const result = await prover.prove(invocation, block, shielding && !screener, actions);
             const screening = result.screening ?? (shielding && screener
@@ -117,7 +121,8 @@ export async function loadStrk20Execution(sdkDirectory) {
         const noteIndexFrom = await strk20NextNoteIndex(
           async (noteId) => (await discoveryReader.get_note(noteId)).token, channelKey, asset);
         const decision = assertStrk20Shield(call.calldata.map(felt), { account: sendingAccount, token: asset,
-          viewingKey, maxUnits: amount, noteIndexFrom, noteIndexLookahead: 8 });
+          viewingKey, maxUnits: amount, noteIndexFrom, noteIndexLookahead: 8,
+          registration: currentViewingKey === null ? { auditorPublicKey: await chain.getAuditorPublicKey() } : null });
         if (decision.amountUnits !== amount) throw new Error('STRK20 shield rejected');
       } else if (intent.direction === 'WITHDRAW') {
         assertStrk20Withdraw(call.calldata.map(felt), { account: sendingAccount, token: asset, amountUnits: amount });
@@ -140,7 +145,10 @@ export async function loadStrk20Execution(sdkDirectory) {
       await chain.verifyProofBlock(block.number, block.hash, intent.maxPoolFee);
       await operations.recordSubmission(operation.id, account.id, digest, felt(funding.nonce), block);
       await operations.requireAuthorization(digest, binding('SUBMIT'));
-      const txHash = strk20Felt(await submission.broadcast(signed));
+      const txHash = strk20Felt(await submission.broadcast(signed).catch(async (error) => {
+        if (error instanceof Strk20SubmissionRejected) await operations.releaseRefused(operation.id, digest);
+        throw error;
+      }));
       if (txHash !== digest) throw new Error('STRK20 transaction hash mismatch');
       await operations.confirmSubmission(operation.id, txHash);
       return { transactionHash: txHash, status: 'SUBMITTED' };

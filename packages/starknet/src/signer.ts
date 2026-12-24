@@ -89,6 +89,24 @@ export interface StarknetRelayerBinding {
   publicKey: string;
 }
 
+export class RelayerOutOfGas extends Error {
+  constructor() {
+    super('Starknet relayer needs more gas');
+    this.name = 'RelayerOutOfGas';
+  }
+}
+
+const OUT_OF_GAS = /^\s*(53|54|55): .*(insufficient account balance|exceed(s|ed)? (the )?(account )?balance|balance is smaller)/is;
+
+export function relayerFailureText(raw: string): string {
+  const at = raw.search(/\n\s*-?\d+: /);
+  return raw.startsWith('RPC:') && at > 0 ? raw.slice(at).trim() : raw;
+}
+
+export function isOutOfGas(err: unknown): boolean {
+  return OUT_OF_GAS.test(relayerFailureText(err instanceof Error ? err.message : String(err)));
+}
+
 export class AccountRelayerSubmitter implements RelayerSubmitter {
   private readonly provider: RpcProvider;
   private readonly account: Account;
@@ -129,7 +147,7 @@ export class AccountRelayerSubmitter implements RelayerSubmitter {
 
   private sanitize(err: unknown): string {
     const raw = err instanceof Error ? err.message : String(err);
-    const cleaned = raw
+    const cleaned = relayerFailureText(raw)
       .replaceAll(this.secretKey, '[REDACTED]')
       .replaceAll(this.secretKey.slice(2), '[REDACTED]');
     return cleaned.slice(0, 180);
@@ -224,6 +242,7 @@ export class AccountRelayerSubmitter implements RelayerSubmitter {
         return { txHash: normalizeHex(res.transaction_hash) };
       } catch (err) {
         const msg = this.sanitize(err);
+        if (isOutOfGas(err)) throw new RelayerOutOfGas();
         if (/invalid transaction nonce|nonce/i.test(msg)) {
           this.lastSubmittedNonce = null;
           try {
@@ -232,7 +251,7 @@ export class AccountRelayerSubmitter implements RelayerSubmitter {
             this.lastSubmittedNonce = freshNonce;
             return { txHash: normalizeHex(retryRes.transaction_hash) };
           } catch (retryErr) {
-            throw new Error(this.sanitize(retryErr));
+            throw isOutOfGas(retryErr) ? new RelayerOutOfGas() : new Error(this.sanitize(retryErr));
           }
         }
         throw new Error(msg);

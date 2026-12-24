@@ -6,6 +6,7 @@ import type { StarknetAccountRecord, StarknetDeploymentConfig, StarknetTxReceipt
 import type { StarknetStore } from './store';
 
 export type DepositMode = 'PUBLIC_ONLY' | 'DIRECT_GATEWAY';
+export type DepositDestination = 'PUBLIC' | 'SAVINGS';
 
 export interface SettledDeposit {
   depositId: string;
@@ -15,6 +16,7 @@ export interface SettledDeposit {
   mode: DepositMode;
   amountUnits: string;
   txHash: string;
+  destination: DepositDestination | null;
   status: 'COMPLETED' | 'FAILED';
   failureCode: string | null;
 }
@@ -27,6 +29,9 @@ export interface TrackedDeposit {
   tx_hash: string;
   sender: string;
   mode: DepositMode;
+  destination: DepositDestination | null;
+  return_state?: 'QUEUED' | 'RETURNED' | null;
+  return_tx_hash?: string | null;
   amount_units: string;
   status: string;
   submitted_at: Date | null;
@@ -128,21 +133,24 @@ export class StarknetDepositTracking {
   ) {}
 
   async record(accountId: string, txHash: string, sender: string, mode: DepositMode, amount: bigint, submitted: boolean,
-    db: Pool | PoolClient = this.pool, businessId: string | null = null) {
+    db: Pool | PoolClient = this.pool, businessId: string | null = null, destination: DepositDestination | null = null) {
     const result = await db.query<TrackedDeposit>(
-      `insert into starknet.deposit_tracking (account_id, tx_hash, sender, mode, amount_units, submitted_at, business_id)
-       values ($1, $2, $3, $4, $5, case when $6 then $7::timestamptz end, $8)
+      `insert into starknet.deposit_tracking (account_id, tx_hash, sender, mode, amount_units, submitted_at, business_id, destination)
+       values ($1, $2, $3, $4, $5, case when $6 then $7::timestamptz end, $8, $9)
        on conflict (account_id, tx_hash, sender, mode, amount_units)
-       do update set submitted_at = coalesce(deposit_tracking.submitted_at, excluded.submitted_at)
+       do update set submitted_at = coalesce(deposit_tracking.submitted_at, excluded.submitted_at),
+         destination = coalesce(deposit_tracking.destination, excluded.destination)
        returning *, (xmax = 0) as inserted`,
-      [accountId, normalizeHex(txHash), normalizeHex(sender), mode, amount.toString(), submitted, this.now(), businessId],
+      [accountId, normalizeHex(txHash), normalizeHex(sender), mode, amount.toString(), submitted, this.now(), businessId, destination],
     );
     return result.rows[0]!;
   }
 
   async list(accountId: string, limit: number, db: Pool | PoolClient = this.pool) {
     const result = await db.query<TrackedDeposit>(
-      'select * from starknet.deposit_tracking where account_id = $1 order by detected_at desc, id desc limit $2',
+      `select d.*, r.state as return_state, r.tx_hash as return_tx_hash from starknet.deposit_tracking d
+       left join starknet.savings_returns r on r.deposit_id = d.id and r.state in ('QUEUED', 'RETURNED')
+       where d.account_id = $1 order by d.detected_at desc, d.id desc limit $2`,
       [accountId, limit],
     );
     return result.rows;
@@ -302,6 +310,7 @@ export class StarknetDepositTracking {
       mode: row.mode,
       amountUnits: row.amount_units,
       txHash: row.tx_hash,
+      destination: row.destination,
       status: state,
       failureCode: error,
     });
