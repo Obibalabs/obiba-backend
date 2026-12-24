@@ -9,6 +9,7 @@ import {
   DRAW_WINDOW_SECONDS,
   deriveOnchainOpId,
   networkDrawAuthorization,
+  networkDrawKey,
   networkDrawPayload,
   savingsWebAuthnSignature,
   starknetNetworkForChainId,
@@ -144,7 +145,7 @@ export class NetworkDrawsResolver {
   }
 
   @Query(() => NetworkFundingView)
-  @RateLimit('money')
+  @RateLimit('spending_read')
   async networkFunding(@Context('req') req: ObibaRequest): Promise<NetworkFundingView> {
     const { uid } = identityOf(req);
     const decimals = this.assetDecimals();
@@ -173,7 +174,7 @@ export class NetworkDrawsResolver {
   }
 
   @Query(() => SpendingPlanView)
-  @RateLimit('money')
+  @RateLimit('spending_read')
   async spendingPlan(
     @Context('req') req: ObibaRequest,
     @Args('sourceAccountId', { type: () => ID }) sourceAccountId: string,
@@ -187,7 +188,7 @@ export class NetworkDrawsResolver {
   }
 
   @Query(() => [NetworkDrawView])
-  @RateLimit('money')
+  @RateLimit('spending_read')
   async networkDraws(
     @Context('req') req: ObibaRequest,
     @Args('first', { type: () => Int, defaultValue: 10 }) first: number,
@@ -247,7 +248,7 @@ export class NetworkDrawsResolver {
         gatewayAddress: s.config.gatewayAddress,
         accountAddress: prepared.account.smart_account_address,
         custodyAddress: prepared.custody,
-        opId: deriveOnchainOpId(prepared.account.smart_account_address, 'network-draw:' + nonce),
+        opId: deriveOnchainOpId(prepared.account.smart_account_address, networkDrawKey(nonce)),
         amountUnits: prepared.units,
         nonce,
         executeBefore: expires,
@@ -302,7 +303,7 @@ export class NetworkDrawsResolver {
         gatewayAddress: s.config.gatewayAddress,
         accountAddress: account.address,
         custodyAddress: account.custody,
-        opId: deriveOnchainOpId(account.address, 'network-draw:' + input.nonce),
+        opId: deriveOnchainOpId(account.address, networkDrawKey(input.nonce)),
         amountUnits: units,
         nonce: input.nonce,
         executeBefore: input.expires,
@@ -325,7 +326,7 @@ export class NetworkDrawsResolver {
       const operation = await s.orchestrator.enqueueOperation(
         {
           accountId: input.accountId,
-          idempotencyKey: 'network-draw:' + input.nonce,
+          idempotencyKey: networkDrawKey(input.nonce),
           operationType: 'PUBLIC_TRANSFER',
           publicAmountUnits: units,
           destinationAddress: account.custody,

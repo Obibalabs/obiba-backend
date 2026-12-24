@@ -61,6 +61,7 @@ export const RULES: Record<string, Rule> = {
   personal_overview: { points: 90, duration: 60, key: 'uid', onStoreFailure: 'allow' },
   business_privacy_read: { points: 90, duration: 60, key: 'uid', onStoreFailure: 'allow' },
   savings_read: { points: 90, duration: 60, key: 'uid', onStoreFailure: 'allow' },
+  spending_read: { points: 90, duration: 60, key: 'uid', onStoreFailure: 'deny' },
   savings_step: { points: 40, duration: 60, key: 'uid', onStoreFailure: 'deny' },
   business_privacy_switch: { points: 8, duration: 3_600, key: 'uid', onStoreFailure: 'deny' },
 };

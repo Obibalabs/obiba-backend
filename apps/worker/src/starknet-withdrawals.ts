@@ -127,12 +127,9 @@ export class StarknetWithdrawalWorker {
     private readonly opts: StarknetWithdrawalOptions,
   ) {}
 
-  async run(): Promise<{ submitted: number; confirmed: number; failed: number }> {
-    const out = { submitted: 0, confirmed: 0, failed: 0 };
-    let floatUsdc = 0n;
+  async refreshFloat(): Promise<bigint | null> {
     try {
       const bal = await this.chain.funderBalances();
-      floatUsdc = bal.usdcUnits;
       await this.pool.query('select ops.record_starknet_funder_status($1, $2, $3, $4, $5)', [
         this.chain.funderAddress,
         this.chain.usdcContract,
@@ -140,10 +137,18 @@ export class StarknetWithdrawalWorker {
         bal.usdcUnits.toString(),
         bal.strkUnits.toString(),
       ]);
+      return bal.usdcUnits;
     } catch (err) {
       this.log.warn({ err: (err as Error).message.slice(0, 120) }, 'starknet funder balance check failed');
-      return out;
+      return null;
     }
+  }
+
+  async run(): Promise<{ submitted: number; confirmed: number; failed: number }> {
+    const out = { submitted: 0, confirmed: 0, failed: 0 };
+    const refreshed = await this.refreshFloat();
+    if (refreshed === null) return out;
+    let floatUsdc = refreshed;
 
     if (await this.opts.paused()) return out;
 

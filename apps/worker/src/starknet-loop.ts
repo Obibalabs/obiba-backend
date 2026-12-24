@@ -100,6 +100,8 @@ export class StarknetWorkerLoop {
     this.reconciler = new StarknetReconciler(this.store, this.chain, this.accounts, deployment);
   }
 
+  beforeDrawsSettle: (() => Promise<unknown>) | null = null;
+
   async settleDraws(limit = 25): Promise<SettledDraw[]> {
     const res = await this.pool.query<{
       draw_id: string; uid: string; state: string; credit_units: string; business_id: string | null;
@@ -126,6 +128,7 @@ export class StarknetWorkerLoop {
     if (returns.sent > 0 || returns.returned > 0) this.log.info(returns, 'savings returns');
     const relayerRes = await this.relayer.processBatch(20);
     const confirmRes = await this.reconciler.reconcileSubmittedOperations(30);
+    if (confirmRes.confirmed > 0) await this.beforeDrawsSettle?.();
     const draws = await this.settleDraws();
     if (this.tickCount % 5 === 1) {
       const treasury = await this.reconciler.reconcileTreasuryAndBypass();

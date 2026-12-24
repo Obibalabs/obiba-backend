@@ -20,6 +20,10 @@ export interface NetworkDrawRequest {
   executeBefore: number;
 }
 
+export function networkDrawKey(nonce: string): string {
+  return 'network-draw:' + normalizeHex(nonce);
+}
+
 export function networkDrawCalls(input: {
   asset: SupportedAsset;
   gatewayAddress: string;

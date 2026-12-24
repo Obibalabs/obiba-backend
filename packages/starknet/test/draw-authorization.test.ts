@@ -1,5 +1,5 @@
 import { hash } from 'starknet';
-import { CIRCLE_SEPOLIA_USDC, STARKNET_SEPOLIA_CHAIN_ID, networkDrawAuthorization, normalizeHex, networkDrawPayload, savingsKeyAuthorization, splitU256 } from '../src';
+import { CIRCLE_SEPOLIA_USDC, STARKNET_SEPOLIA_CHAIN_ID, deriveOnchainOpId, networkDrawAuthorization, networkDrawKey, normalizeHex, networkDrawPayload, savingsKeyAuthorization, splitU256 } from '../src';
 
 const ACCOUNT = '0x' + '1'.repeat(47) + '2';
 const GATEWAY = '0x' + '2'.repeat(47) + '3';
@@ -47,6 +47,15 @@ test('builds an approve plus gateway transfer the account can run from outside',
     normalizeHex(CIRCLE_SEPOLIA_USDC.address), hash.getSelectorFromName('approve'), '0x3', GATEWAY, low, high,
     GATEWAY, hash.getSelectorFromName('public_transfer_external_idempotent'), '0x4', OP_ID, CUSTODY, low, high,
   ]);
+});
+
+test('asks for the same signature whether or not the nonce kept its leading zeros', () => {
+  const sign = (nonce: string) => request({ nonce, opId: deriveOnchainOpId(ACCOUNT, networkDrawKey(nonce)) });
+  for (const nonce of ['0x0' + 'a'.repeat(31), '0x00' + 'b'.repeat(30), NONCE]) {
+    const prepared = sign(nonce);
+    expect(sign(prepared.nonce).digest).toBe(prepared.digest);
+  }
+  expect(() => networkDrawKey('not-a-nonce')).toThrow();
 });
 
 test('binds the signature to every part of the transfer', () => {

@@ -443,6 +443,8 @@ export class WorkerRuntime {
             },
           )
         : null;
+    const pool = this.starknetWithdrawals;
+    if (this.starknetLoop && pool) this.starknetLoop.beforeDrawsSettle = () => pool.refreshFloat();
     this.payrollIntentsQuoter = cfg.STELLAR_ROUTING_USDC_ASSET
       ? new PayrollIntentsQuoter(this.pool, oneclick, this.log, {
           originAsset: cfg.STELLAR_ROUTING_USDC_ASSET,

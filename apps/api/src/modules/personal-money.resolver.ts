@@ -100,6 +100,8 @@ export class PersonalWithdrawalOptions {
   @Field() starknetNetwork!: string;
   @Field() starknetNetworkName!: string;
   @Field() starknetRoomUnits!: string;
+  @Field() starknetOwnRoomUnits!: string;
+  @Field(() => ID, { nullable: true }) starknetOwnAccountId!: string | null;
   @Field(() => String, { nullable: true }) starknetUsdcContract!: string | null;
 }
 
@@ -161,6 +163,15 @@ export function toWithdrawal(w: WithdrawalJson): PersonalWithdrawalView {
 
 const PAYMENT_STATUS = new Set(['OK', 'INSUFFICIENT_FUNDS', 'SOURCE_NOT_FOUND', 'SOURCE_UNSUPPORTED', 'SOURCE_INACTIVE', 'ASSET_UNSUPPORTED', 'RECIPIENT_UNAVAILABLE', 'SELF',
   'REQUEST_NOT_FOUND', 'REQUEST_ALREADY_PAID', 'REQUEST_CLOSED', 'REQUEST_IN_PROGRESS', 'REQUEST_MISMATCH', 'CONFLICT', 'INVALID']);
+
+export function withdrawalRoom(input: { dailyLeft: string; liquidity: string; ledger: string; drawable: string }): string {
+  const daily = BigInt(input.dailyLeft);
+  const liquidity = BigInt(input.liquidity);
+  const ledger = BigInt(input.ledger);
+  const own = ledger + BigInt(input.drawable);
+  const reachable = liquidity >= ledger && own > liquidity ? own : liquidity;
+  return (daily < reachable ? daily : reachable).toString();
+}
 
 @Resolver()
 export class PersonalMoneyResolver {
@@ -305,7 +316,17 @@ export class PersonalMoneyResolver {
       const least = (r: Room) => (BigInt(r.daily_left) < BigInt(r.liquidity_left) ? r.daily_left : r.liquidity_left);
       const roomUnits = least(room);
       const routeRoomUnits = least(routed);
+      const own = (await c.query<{ id: string; ledger: string; drawable: string }>(
+        `select p.id, b.available::text as ledger, f.drawable_units as drawable
+           from identity.personal_accounts p
+           join ledger.personal_account_balances_for_user() b on b.personal_account_id = p.id
+          cross join ops.network_funds() f
+          where p.uid = ops.current_uid() and p.account_type = 'PUBLIC' and p.slot = 1 and p.status = 'ACTIVE'`,
+      )).rows[0] ?? null;
       const starknetRoomUnits = snRoom ? least(snRoom) : '0';
+      const starknetOwnRoomUnits = snRoom && own
+        ? withdrawalRoom({ dailyLeft: snRoom.daily_left, liquidity: snRoom.liquidity_left, ledger: own.ledger, drawable: own.drawable })
+        : starknetRoomUnits;
       const snNet = this.starknetNetwork();
       const paused = await this.paused();
       return {
@@ -321,10 +342,12 @@ export class PersonalMoneyResolver {
         feeUnits: '0',
         routeEnabled: routed.enabled && !paused && !!funder?.route_asset && !!this.config.STELLAR_ROUTING_USDC_ASSET && BigInt(routeRoomUnits) >= BigInt(routed.min_units),
         routeRoomUnits,
-        starknetEnabled: Boolean(snRoom?.enabled && !paused && snFunder?.usdc_contract && BigInt(starknetRoomUnits) >= BigInt(snRoom.min_units)),
+        starknetEnabled: Boolean(snRoom?.enabled && !paused && snFunder?.usdc_contract && BigInt(starknetOwnRoomUnits) >= BigInt(snRoom.min_units)),
         starknetNetwork: snNet.key,
         starknetNetworkName: snNet.name,
         starknetRoomUnits,
+        starknetOwnRoomUnits,
+        starknetOwnAccountId: own?.id ?? null,
         starknetUsdcContract: snFunder?.usdc_contract ?? this.config.STARKNET_USDC_CONTRACT ?? null,
       };
     });

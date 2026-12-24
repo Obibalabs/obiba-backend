@@ -150,7 +150,8 @@ export class StarknetDepositTracking {
     const result = await db.query<TrackedDeposit>(
       `select d.*, r.state as return_state, r.tx_hash as return_tx_hash from starknet.deposit_tracking d
        left join starknet.savings_returns r on r.deposit_id = d.id and r.state in ('QUEUED', 'RETURNED')
-       where d.account_id = $1 order by d.detected_at desc, d.id desc limit $2`,
+       where d.account_id = $1 and not (d.mode = 'PUBLIC_ONLY' and starknet.deposit_is_own_savings(d.account_id, d.tx_hash))
+       order by d.detected_at desc, d.id desc limit $2`,
       [accountId, limit],
     );
     return result.rows;
@@ -192,6 +193,11 @@ export class StarknetDepositTracking {
     if (results.some((result) => result.status === 'rejected')) throw new Error('Starknet deposit reconciliation will retry');
   }
 
+  private async fromOwnSavings(accountId: string, txHash: string): Promise<boolean> {
+    const found = await this.pool.query('select starknet.deposit_is_own_savings($1, $2) as own', [accountId, normalizeHex(txHash)]);
+    return found.rows[0]?.own === true;
+  }
+
   private async recoverMode(account: StarknetAccountRecord, latest: number, mode: DepositMode) {
     const privateKeys = mode === 'DIRECT_GATEWAY' ? recipientKeys(account) : [];
     if (mode === 'DIRECT_GATEWAY' && privateKeys.length === 0) return;
@@ -213,6 +219,7 @@ export class StarknetDepositTracking {
     });
     const hashes = [...new Set(events.map((event) => event.transactionHash))];
     await this.batch(hashes, async (txHash) => {
+      if (mode === 'PUBLIC_ONLY' && await this.fromOwnSavings(account.id, txHash)) return;
       const receipt = await this.chain.getTransactionReceipt(txHash);
       if (!receipt || receipt.blockNumber === null || !this.accepted(receipt) || receipt.executionStatus !== 'SUCCEEDED' ||
         !hexEquals(receipt.transactionHash, txHash)) throw new Error('Deposit receipt unavailable');

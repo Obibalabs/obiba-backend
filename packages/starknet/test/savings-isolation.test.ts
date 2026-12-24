@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
 import {
-  CIRCLE_SEPOLIA_USDC, PgStarknetStore, StarknetPaymentOrchestrator, StarknetSavingsReturns, Strk20Operations, readStrk20BalanceSnapshot,
+  CIRCLE_SEPOLIA_USDC, PgStarknetStore, StarknetPaymentOrchestrator, StarknetDepositTracking, StarknetSavingsReturns, Strk20Operations, readStrk20BalanceSnapshot,
   type SettledSavingsAdd, type StarknetDeploymentConfig,
 } from '../src';
 
@@ -95,7 +95,7 @@ describePg('Public and Savings deposits stay apart', () => {
   }
 
   const note = async (units: bigint, block: number, tx: string | null = null) => {
-    const id = '0x' + randomUUID().replace(/-/g, '');
+    const id = '0x1' + randomUUID().replace(/-/g, '').slice(1);
     await admin.query(
       `insert into starknet.strk20_notes(note_id, account_id, nullifier, amount_units, created_block, created_tx_hash, verified_block, verified_block_hash)
        values ($1, $2, $3, $4, $5, $6, 1000, '0xaa')`, [id, account, id + '1', String(units), block, tx ?? id + '2']);
@@ -157,6 +157,23 @@ describePg('Public and Savings deposits stay apart', () => {
     await note(70_000n, 998, tx);
     expect(await savings()).toEqual(['50000', '70000', '50000']);
     expect(await ledger('starknet')).toBe('30000');
+  });
+
+  test('money leaving Savings for Public is never counted as a new deposit', async () => {
+    await scan();
+    const { tx } = await leave(100_000n, [await note(100_000n, 900)], true);
+    const seen = async (hash: string, units: bigint) => admin.query(
+      `insert into starknet.deposit_tracking(id, account_id, tx_hash, sender, mode, amount_units, status, block_hash, completed_at)
+       values ($1, $2, $3, '0x99', 'PUBLIC_ONLY', $4, 'COMPLETED', '0xb1', now())`, [randomUUID(), account, hash, String(units)]);
+    await seen(tx, 100_000n);
+    expect([await ledger('starknet'), await journals('STARKNET_DEPOSIT')]).toEqual(['100000', 0]);
+    await admin.query(`update starknet.deposit_tracking set block_hash = '0xb2' where account_id = $1`, [account]);
+    expect(await ledger('starknet')).toBe('100000');
+    const tracking = new StarknetDepositTracking(admin, new PgStarknetStore(admin), {} as never, config);
+    expect(await tracking.list(account, 10)).toEqual([]);
+    await seen('0x1' + randomUUID().replace(/-/g, '').slice(1), 40_000n);
+    expect(await ledger('starknet')).toBe('140000');
+    expect(await tracking.list(account, 10)).toHaveLength(1);
   });
 
   test('a Public deposit never counts as Savings', async () => {

@@ -200,6 +200,21 @@ describePg('Network draws fund the custodial ledger', () => {
     expect(await walletUnits()).toBe(800_000_000n);
   });
 
+  test('takes drawn money out of the public balance once, whether or not the chain was read first', async () => {
+    const settleAt = async (syncedBlock: number, balance: bigint) => {
+      const operation = await makeOperation();
+      expect((await openDraw(operation, 100_000_000n)).status).toBe('OK');
+      await setOperation(operation, 'CONFIRMED');
+      await admin.query('update starknet.operations set block_number = 500 where id = $1', [operation]);
+      await admin.query('update starknet.accounts set last_synced_block = $2, public_balance_units = $3 where id = $1', [starknetAccountId, syncedBlock, balance.toString()]);
+      expect(await settle()).toHaveLength(1);
+      return networkUnits();
+    };
+    expect(await settleAt(499, 300_000_000n)).toBe(200_000_000n);
+    expect(await settleAt(500, 200_000_000n)).toBe(200_000_000n);
+    expect(await settleAt(510, 200_000_000n)).toBe(200_000_000n);
+  });
+
   test('credits once when two workers settle the same draw at the same time', async () => {
     const operation = await makeOperation();
     const opened = await openDraw(operation, 200_000_000n);
