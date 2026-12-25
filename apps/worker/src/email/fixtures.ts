@@ -79,6 +79,7 @@ export const FIXTURES: Fixture[] = [
   f('private-payment-waiting', 'PRIVATE_PAYMENT_WAITING', { token: 'aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5bC7dE9f', expiresAt: at, reminder: false }),
   f('private-payment-reminder', 'PRIVATE_PAYMENT_WAITING', { token: 'aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5bC7dE9f', expiresAt: at, reminder: true }),
   f('private-payment-ready', 'PRIVATE_PAYMENT_READY', { expiresAt: at }),
+  f('private-payment-received', 'PRIVATE_PAYMENT_RECEIVED', { at }),
   f('private-payment-completed', 'PRIVATE_PAYMENT_CLOSED', { outcome: 'COMPLETED', at }),
   f('private-payment-expired', 'PRIVATE_PAYMENT_CLOSED', { outcome: 'EXPIRED', at }),
 ];

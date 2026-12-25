@@ -46,6 +46,7 @@ const row = async (id: string) => (await dbs.liveAdmin.query('select * from ops.
 const events = async (id: string) => (await dbs.liveAdmin.query('select from_state, to_state, reason from ops.private_pending_payment_events where payment_id = $1 order by id', [id])).rows;
 const outbox = async (dedupe: string) => (await dbs.liveAdmin.query("select payload from infra.outbox where topic = 'notify.email' and payload->>'dedupe' = $1", [dedupe])).rows.map((r) => r.payload);
 const tokenOf = async (id: string, which: 'waiting' | 'reminder' = 'waiting') => (await outbox(`private-pending:${id}:${which}`))[0].data.token as string;
+const notices = async (id: string) => (await dbs.liveAdmin.query('select uid, kind, title, body, href from ops.notifications where ref = $1 order by id', [id])).rows;
 const jobCount = async () => (await dbs.confidential.query('select count(*)::int as n from relay_jobs')).rows[0].n as number;
 const liveJournals = async () => (await dbs.liveAdmin.query('select count(*)::int as n from ledger.journals')).rows[0].n as number;
 let seq = 0;
@@ -183,6 +184,11 @@ describe('confidential payment to someone without a Confidential account', () =>
     expect(await bridged.finish(op, 'FAILED', null, 'transfer_failed', clock)).toBe('COMPLETED');
     expect((await events(id)).filter((e) => e.to_state === 'COMPLETED')).toHaveLength(1);
     expect(await outbox(`private-pending:${id}:closed`)).toEqual([expect.objectContaining({ uid: SEND, data: expect.objectContaining({ outcome: 'COMPLETED' }) })]);
+    const told = await outbox(`private-pending:${id}:received`);
+    expect(told).toEqual([expect.objectContaining({ uid: BOB, kind: 'PRIVATE_PAYMENT_RECEIVED' })]);
+    expect(Object.keys(told[0].data)).toEqual(['at']);
+    expect((await notices(id)).map((n) => [n.uid, n.kind])).toEqual([[BOB, 'PRIVATE_PAYMENT_INCOMING'], [SEND, 'PRIVATE_PAYMENT_READY'], [BOB, 'PRIVATE_PAYMENT_RECEIVED']]);
+    expect(JSON.stringify(await notices(id))).not.toMatch(/Ama|25/);
   });
 
   test('a failed transfer fails the payment, and an unconfirmed one is held for recovery until it settles', async () => {

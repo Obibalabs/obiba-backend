@@ -518,11 +518,11 @@ export const BUILDERS: Builders = {
     ]),
 
   PRIVATE_PAYMENT_WAITING: (d, ctx) =>
-    doc(d.reminder ? 'Reminder: a payment is waiting for you on Obiba' : 'A payment is waiting for you on Obiba', 'Set up a Confidential account to receive it.', 'Update', [
+    doc(d.reminder ? 'Reminder: a payment is waiting for you on Obiba' : 'A payment is waiting for you on Obiba', 'Open Obiba to receive it.', 'Update', [
       { t: 'title', eyebrow: 'Confidential payment', text: 'Someone sent you a confidential payment.' },
       { t: 'greeting', name: ctx.name },
-      { t: 'p', text: 'To receive it, sign in to Obiba with this email address and create or turn on your Confidential account. It cannot be received in a Public account.' },
-      { t: 'rows', rows: [{ label: 'Status', value: 'Awaiting your setup' }, { label: 'Expires', value: formatTime(d.expiresAt) }] },
+      { t: 'p', text: 'Sign in to Obiba with this email address. We set up your Confidential account for you.' },
+      { t: 'rows', rows: [{ label: 'Status', value: 'Waiting for you' }, { label: 'Expires', value: formatTime(d.expiresAt) }] },
       { t: 'cta', label: 'Receive payment', href: open(ctx, `/claim?token=${d.token}`) },
       { t: 'notice', title: 'Not expecting this?', body: 'You can ignore this email. Nothing happens unless you sign in with this address. If it expires, the money stays with the sender.' },
     ]),
@@ -534,6 +534,15 @@ export const BUILDERS: Builders = {
       { t: 'p', text: 'Open Obiba on your device to finish sending. Nothing has left your balance yet.' },
       { t: 'rows', rows: [{ label: 'Status', value: 'Ready to send' }, { label: 'Finish before', value: formatTime(d.expiresAt) }] },
       { t: 'cta', label: 'Open Obiba', href: open(ctx, '/activity') },
+    ]),
+
+  PRIVATE_PAYMENT_RECEIVED: (d, ctx) =>
+    doc('You received a confidential payment', 'It is in your Confidential balance.', 'Update', [
+      { t: 'title', eyebrow: 'Confidential payment', text: 'Your money has arrived.' },
+      { t: 'greeting', name: ctx.name },
+      { t: 'p', text: 'It is in your Confidential balance and ready to use.' },
+      { t: 'rows', rows: [{ label: 'Status', value: 'Received', tone: 'positive' }, { label: 'Date', value: formatTime(d.at) }] },
+      { t: 'cta', label: 'Open Obiba', href: open(ctx, '/home') },
     ]),
 
   PRIVATE_PAYMENT_CLOSED: (d, ctx) =>

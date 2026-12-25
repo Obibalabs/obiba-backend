@@ -92,6 +92,7 @@ export interface EmailPayloads {
   OFFRAMP_SIMULATED: { simulationId: string; usdcUnits: string; localCurrency: string; localAmount: string | null; payoutMethod: string; countryName: string; at: string };
   PRIVATE_PAYMENT_WAITING: { token: string; expiresAt: string; reminder: boolean };
   PRIVATE_PAYMENT_READY: { expiresAt: string };
+  PRIVATE_PAYMENT_RECEIVED: { at: string };
   PRIVATE_PAYMENT_CLOSED: { outcome: 'COMPLETED' | 'FAILED' | 'EXPIRED'; at: string };
 }
 

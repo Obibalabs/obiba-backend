@@ -62,6 +62,7 @@ export const EMAIL_SCHEMAS: { [K in EmailKind]: z.ZodType<EmailPayloads[K]> } = 
   OFFRAMP_SIMULATED: z.object({ simulationId: uuid, usdcUnits: units, localCurrency: label, localAmount: decimal.nullable(), payoutMethod: label, countryName: label, at: iso }).strict(),
   PRIVATE_PAYMENT_WAITING: z.object({ token: z.string().regex(/^[A-Za-z0-9_-]{43}$/), expiresAt: iso, reminder: z.boolean() }).strict(),
   PRIVATE_PAYMENT_READY: z.object({ expiresAt: iso }).strict(),
+  PRIVATE_PAYMENT_RECEIVED: z.object({ at: iso }).strict(),
   PRIVATE_PAYMENT_CLOSED: z.object({ outcome: z.enum(['COMPLETED', 'FAILED', 'EXPIRED']), at: iso }).strict(),
 };
 
