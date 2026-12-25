@@ -29,6 +29,9 @@ export interface DepositRouteSpec {
 export interface DetectedInbound {
   txHash: string;
   logIndex: number;
+  reference?: string | null;
+  referenceType?: string | null;
+  amount?: bigint | null;
 }
 
 export interface InboundScan {

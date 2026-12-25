@@ -1,11 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { Pool, type PoolClient } from 'pg';
 import pino from 'pino';
-import { SettlementError, type SettlementVerifiers } from '@obiba/intents';
-import { EVENT_KEYS } from '@obiba/starknet-service';
+import { CONSOLIDATION_NETWORKS, SettlementError, type SettlementVerifiers } from '@obiba/intents';
+import { EVENT_KEYS, selectorFor } from '@obiba/starknet-service';
 import { StarknetWithdrawalWorker, submissionRefused } from '../src/starknet-withdrawals';
 import { StellarWithdrawals } from '../src/stellar-withdrawals';
 import { WithdrawalOrderWorker } from '../src/withdrawal-orders';
+import { ApprovalMissing } from '../src/consolidation-chain';
+import { WithdrawalConsolidations } from '../src/consolidations';
 
 const PG_URL = process.env.STARKNET_PG_TEST_URL;
 const describePg = PG_URL ? describe : describe.skip;
@@ -17,6 +19,7 @@ const POOL = '0x9001';
 const TOKEN = '0x4001';
 const RECIPIENT = '0x0' + '5'.repeat(63);
 const EVM = '0x1111111111111111111111111111111111111111';
+const REAL_MESSAGE = '0x000000010000001b0000001941edb414d3d139b1b2b8e05b7865ce739bd853e26d954e6cae5b6e4ba2473c4ada6f9ee0786c812344d82817ef19b648b4af120f8bd10bf658e6b99eacff24b804bdde1e09a4b09a2f95d893d94a967b7717eb85a3f6deca8c080ee01fbc33700000000000000000000000000000000000000000000000000000000000000000000003e8000007d0000000015045cd5ec0729a768fd5ad02505852df4f028dce830e5ac52209ba48483b2f0100fc4d75e0b09aa2fed66fd5d5a310eb9a354df752ce27b796d0fe37d39cc384000000000000000000000000000000000000000000000000000000000007a120944bf37c260b450bed4ec583a855de93f8b6d2bcdb833f067cc0ca8563414b40000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000';
 const hex = () => '0x1' + randomUUID().replace(/-/g, '') + randomUUID().replace(/-/g, '').slice(0, 30);
 
 describePg('Withdrawal orders', () => {
@@ -107,6 +110,9 @@ describePg('Withdrawal orders', () => {
   };
   const bind = (orderId: unknown, operation: string) => asUser(async (c) =>
     (await c.query<{ s: string }>('select ops.bind_withdrawal_savings_operation($1, $2) as s', [orderId, operation])).rows[0]!.s);
+  const starknetPublic = async () => BigInt((await admin.query<{ posted: string }>(
+    `select coalesce(sum(b.posted), 0)::text as posted from ledger.accounts a join ledger.balances b on b.account_id = a.id
+      where a.domain = 'REAL' and a.currency = 'USDC' and a.ref = $1`, ['starknet:' + starknet])).rows[0]!.posted);
   const strk20Confirmed = (id: string, tx: string) => admin.query(
     `update starknet.strk20_operations set state = 'RECONCILED', transaction_hash = $2, submission_nonce = '0x1', proof_block_number = 1, proof_block_hash = '0x1',
        l2_confirmed_at = now(), l2_confirmed_block = 900 where id = $1`, [id, tx]);
@@ -124,7 +130,10 @@ describePg('Withdrawal orders', () => {
     receipts.clear();
     await admin.query('update ops.withdrawal_orders set withdrawal_id = null');
     await admin.query('delete from ops.personal_withdrawals');
+    await admin.query('delete from ops.withdrawal_consolidations');
     await admin.query('delete from ops.withdrawal_orders');
+    await admin.query('delete from ops.consolidation_status');
+    await admin.query('update ops.consolidation_policy set enabled = true, daily_units = 5000000000');
     for (const table of ['stellar_withdrawal_policy', 'starknet_withdrawal_policy']) {
       await admin.query(`insert into ops.${table}(id, enabled, min_units, max_units, daily_units, funder_reserve_units, status_max_age_seconds)
         values (1, true, 1000000, 500000000, 5000000000, 0, 600) on conflict (id) do update set enabled = true, min_units = 1000000, max_units = 500000000,
@@ -513,5 +522,254 @@ describePg('Withdrawal orders', () => {
     expect(await asUser(async (c) => (await c.query('select * from ops.my_withdrawal_orders(10, $1)', [order.order_id])).rowCount, stranger)).toBe(0);
     expect(await asUser(async (c) => (await c.query('select ops.cancel_withdrawal_order($1) as s', [order.order_id])).rows[0].s, stranger)).not.toBe('OK');
     expect(await asUser(async (c) => (await c.query('select ops.bind_withdrawal_savings_operation($1, $2) as s', [order.order_id, operation])).rows[0].s, stranger)).not.toBe('OK');
+  });
+
+  describe('moving the difference to another network', () => {
+    const NET = CONSOLIDATION_NETWORKS.testnet;
+    const float = (units: bigint) => admin.query('update ops.starknet_funder_status set usdc_units = $1, checked_at = now()', [units.toString()]);
+    const live = () => work.query('select ops.record_consolidation_status($1, $2, $3)', ['stellar-testnet', 'starknet-sepolia', STELLAR_FUNDER]);
+    const toStarknet = (over: Record<string, unknown> = {}, parts?: Array<Record<string, unknown>>) => combined({ payout_rail: 'starknet_direct', network: 'starknet-sepolia', recipient: RECIPIENT,
+      target: starknetTarget, expected_out: '8510000', min_out: '8510000', ...over }, parts);
+    const collect = async (row: any) => {
+      const [stellar, strk] = partsOf(row);
+      await relay(stellar);
+      const operation = await strk20(strk, 2_000_000n, CUSTODY);
+      await bind(strk, operation);
+      await confirm(stellar, plain());
+      const tx = hex();
+      await strk20Confirmed(operation, tx);
+      return confirm(strk, tx);
+    };
+    const job = async (id: unknown) => (await admin.query('select * from ops.withdrawal_consolidations where order_id = $1', [id])).rows[0];
+    const message = (units: bigint) => REAL_MESSAGE.slice(0, 2 + 184 * 2) + BigInt(CUSTODY).toString(16).padStart(64, '0') + units.toString(16).padStart(64, '0') + REAL_MESSAGE.slice(2 + 248 * 2);
+
+    const rig = (over: Record<string, any> = {}) => {
+      const sent: string[] = [];
+      const confirmed = new Set<string>();
+      const clock = { closeTime: 1_000 };
+      const used = { value: false };
+      const signed = (kind: string) => jest.fn(async () => { const hash = plain(); sent.push(kind); return { hash, envelope: hash, validUntil: clock.closeTime + 90 }; });
+      const source = {
+        account: STELLAR_FUNDER, native: async () => 900_000_000n, pay: signed('swap'), exchange: signed('exchange'), approve: signed('approve'), burn: signed('burn'),
+        send: jest.fn(async (envelope: string) => { confirmed.add(envelope); return 'pending' as const; }),
+        status: jest.fn(async (hash: string) => ({ state: confirmed.has(hash) ? 'success' as const : 'missing' as const, ledger: 1, fee: null, closeTime: clock.closeTime })), ...over.source,
+      };
+      const submit = jest.fn(async () => { const tx = hex(); receipts.set(tx, { blockNumber: 901, finalityStatus: 'ACCEPTED_ON_L2', executionStatus: 'SUCCEEDED',
+        events: [{ fromAddress: TOKEN, keys: [EVENT_KEYS.Transfer, '0x0', CUSTODY], data: ['0x' + over.units.toString(16), '0x0'] }] }); return { txHash: tx }; });
+      const status = jest.fn(async () => over.swapStatus ?? { status: 'SUCCESS', swapDetails: { destinationChainTxHashes: [{ hash: plain() }] } });
+      const attested = over.attested ?? message(over.units);
+      const fetchImpl = (async (url: string) => ({ ok: true, status: 200, json: async () => String(url).includes('/v2/messages/')
+        ? { messages: [{ status: 'complete', message: attested, attestation: '0x' + 'a'.repeat(260) }] } : { _embedded: { records: [{ source_amount: '3.4463347', path: [] }] } } })) as unknown as typeof fetch;
+      const runner = new WithdrawalConsolidations(work, source as never, log, {
+        net: NET, horizonUrl: 'https://h', starknet: { ...reader, callContract: async (_address: string, entrypoint: string) => { selectorFor(entrypoint); return [used.value ? '0x1' : '0x0']; } }, readers: [reader], token: TOKEN, recipient: CUSTODY,
+        quoter: { swaps: over.swaps ?? true, quote: jest.fn(async () => ({ units: '0', etaSeconds: 1, swap: { depositAddress: DEPOSIT, depositMemo: '77', minAmountOut: '531431921' } })) as never },
+        route: { status: status as never }, deliveredNative: over.deliveredNative ?? (async () => ({ state: 'verified', txHash: plain(), amount: 531431921n })),
+        submitter: { submit: over.submit ?? submit }, paused: over.paused ?? (async () => false), fetchImpl, now: over.now, giveUpSeconds: 600,
+      });
+      const until = async (id: unknown, done: (j: any) => boolean, limit = 30) => { for (let i = 0; i < limit; i++) { if (done(await job(id))) return; await runner.run(); } };
+      return { runner, source, sent, submit, clock, used, confirmed, until };
+    };
+
+    test('6.51 on Stellar and 2.00 on Starknet arrive on Starknet as one payment of 8.51', async () => {
+      await float(20_000n);
+      await live();
+      const row = await toStarknet();
+      expect(row.status).toBe('OK');
+      expect(await collect(row)).toBe('COLLECTED');
+      const id = row.order.order_id;
+      expect((await state(id)).state).toBe('PAYING_OUT');
+      expect(await payouts()).toEqual([]);
+      expect((await job(id)).units).toBe('6510000');
+      expect(await wallet()).toEqual({ posted: '8510000', held: '8510000' });
+      const r = rig({ units: 6_510_000n });
+      await r.until(id, (j) => j.state !== 'MOVING');
+      expect(await job(id)).toMatchObject({ state: 'SETTLED', step: 'DONE' });
+      expect(r.sent).toEqual(['swap', 'exchange', 'approve', 'burn']);
+      expect(r.submit).toHaveBeenCalledTimes(1);
+      expect(await payouts()).toEqual([{ order_id: id, amount: '8510000', destination: RECIPIENT }]);
+      expect(await wallet()).toEqual({ posted: '8510000', held: '8510000' });
+      const legs = (await admin.query("select a.ref, e.amount::text as amount from ledger.journals j join ledger.entries e on e.journal_id = j.id join ledger.accounts a on a.id = e.account_id where j.op_ref = $1 order by a.ref", ['withdrawal_consolidation:' + (await job(id)).id])).rows;
+      expect(legs).toEqual([{ ref: 'starknet_settlement', amount: '-6510000' }, { ref: 'stellar_settlement', amount: '6510000' }]);
+      const view = await asUser(async (c) => (await c.query<{ w: any }>('select w from ops.my_withdrawal_orders(10) as w')).rows[0]!.w);
+      expect(view.move).toMatchObject({ units: '6510000', fromNetwork: 'stellar-testnet', toNetwork: 'starknet-sepolia', state: 'SETTLED' });
+      expect((await state(id)).state).toBe('PAYING_OUT');
+    });
+
+    test('Savings money sent to the payout account is never also credited to the public balance', async () => {
+      await float(20_000n);
+      await live();
+      const before = await starknetPublic();
+      const row = await toStarknet();
+      expect(await collect(row)).toBe('COLLECTED');
+      expect(await starknetPublic()).toBe(before);
+    });
+
+    test('Savings money moved to the account itself is credited to the public balance once', async () => {
+      const before = await starknetPublic();
+      const own = await strk20(randomUUID(), 300_000n, accountAddress);
+      await strk20Confirmed(own, '0x' + randomUUID().replace(/-/g, ''));
+      expect(await starknetPublic()).toBe(before + 300_000n);
+    });
+
+    test('only the shortfall moves', async () => {
+      await float(3_155_000n);
+      await live();
+      const row = await toStarknet();
+      await collect(row);
+      expect((await job(row.order.order_id)).units).toBe('5355000');
+    });
+
+    test('a float that already covers the payout moves nothing', async () => {
+      await live();
+      await float(50_000_000n);
+      const second = await toStarknet();
+      await collect(second);
+      expect(await job(second.order.order_id)).toBeUndefined();
+      expect((await payouts()).filter((p) => p.order_id === second.order.order_id)).toHaveLength(1);
+    });
+
+    test('without a live transfer the full amount is refused before any money moves', async () => {
+      await float(3_155_000n);
+      expect((await toStarknet()).status).toBe('UNAVAILABLE');
+      await live();
+      await admin.query("update ops.consolidation_status set checked_at = now() - interval '10 minutes'");
+      expect((await toStarknet()).status).toBe('UNAVAILABLE');
+      await live();
+      await admin.query('update ops.consolidation_policy set enabled = false');
+      expect((await toStarknet()).status).toBe('UNAVAILABLE');
+    });
+
+    test('two workers at once sign once and pay once', async () => {
+      await float(0n);
+      await live();
+      const row = await toStarknet();
+      await collect(row);
+      const id = row.order.order_id;
+      const a = rig({ units: 6_510_000n, swaps: false });
+      for (let i = 0; i < 30 && (await job(id)).state === 'MOVING'; i++) await Promise.all([a.runner.run(), a.runner.run()]);
+      expect((await job(id)).state).toBe('SETTLED');
+      expect(new Set(a.source.send.mock.calls.map(([e]: any) => e)).size).toBe(2);
+      expect(await payouts()).toHaveLength(1);
+    });
+
+    test('an unconfirmed burn is resent as is and only rebuilt once it can no longer land', async () => {
+      await float(0n);
+      await live();
+      const row = await toStarknet();
+      await collect(row);
+      const id = row.order.order_id;
+      const r = rig({ units: 6_510_000n, swaps: false });
+      await r.until(id, (j) => j.step === 'BURN');
+      r.source.send.mockImplementation(async () => 'pending');
+      await r.runner.run();
+      const first = (await job(id)).pending.hash;
+      await r.runner.run();
+      await r.runner.run();
+      expect((await job(id)).pending.hash).toBe(first);
+      expect(r.sent.filter((k) => k === 'burn')).toHaveLength(1);
+      expect((await work.query("select ops.stop_consolidation($1, 'route_unavailable', false) as s", [(await job(id)).id])).rows[0].s).toBe('CONFLICT');
+      r.clock.closeTime += 200;
+      await r.runner.run();
+      expect((await job(id)).pending).toBeNull();
+      await r.runner.run();
+      expect(r.sent.filter((k) => k === 'burn')).toHaveLength(2);
+      expect((await job(id)).pending.hash).not.toBe(first);
+    });
+
+    test('after the burn the withdrawal can never be handed back', async () => {
+      await float(0n);
+      await live();
+      const row = await toStarknet();
+      await collect(row);
+      const id = row.order.order_id;
+      const r = rig({ units: 6_510_000n, swaps: false, submit: jest.fn(async () => { throw new Error('node down'); }), now: () => Date.now() + 86_400_000 });
+      await r.until(id, (j) => j.step === 'MINT');
+      await r.runner.run();
+      expect(await job(id)).toMatchObject({ state: 'MOVING', step: 'MINT' });
+      const { id: jobId } = await job(id);
+      expect((await work.query("select ops.stop_consolidation($1, 'route_unavailable', false) as s", [jobId])).rows[0].s).toBe('CONFLICT');
+      expect((await work.query("select ops.advance_consolidation($1, 'MINT', null, 'BURN', null, null) as ok", [jobId])).rows[0].ok).toBe(false);
+      r.used.value = true;
+      await r.runner.run();
+      expect((await job(id)).state).toBe('SETTLED');
+      expect(await payouts()).toHaveLength(1);
+    });
+
+    test('a transfer message for another amount is never claimed', async () => {
+      await float(0n);
+      await live();
+      const row = await toStarknet();
+      await collect(row);
+      const id = row.order.order_id;
+      const r = rig({ units: 6_510_000n, swaps: false, attested: message(1_000_000n) });
+      await r.until(id, (j) => j.step === 'MINT', 12);
+      expect((await job(id)).step).toBe('ATTEST');
+      expect(r.submit).not.toHaveBeenCalled();
+      expect(await payouts()).toEqual([]);
+    });
+
+    test('a refunded swap gives all the money back once', async () => {
+      await float(0n);
+      await live();
+      const row = await toStarknet();
+      await collect(row);
+      const id = row.order.order_id;
+      const r = rig({ units: 6_510_000n, swapStatus: { status: 'REFUNDED', swapDetails: { refundedAmount: '65100000' } } });
+      await r.until(id, (j) => j.state !== 'MOVING');
+      expect(await state(id)).toMatchObject({ state: 'RETURNED', failure: 'refunded' });
+      expect(await wallet()).toEqual({ posted: '8510000', held: '0' });
+      expect(await payouts()).toEqual([]);
+      await r.runner.run();
+      expect(await wallet()).toEqual({ posted: '8510000', held: '0' });
+    });
+
+    test('a swap whose delivery cannot be proven is reviewed with the money still held', async () => {
+      await float(0n);
+      await live();
+      const row = await toStarknet();
+      await collect(row);
+      const r = rig({ units: 6_510_000n, deliveredNative: async () => ({ state: 'mismatch', reason: 'amount' }) });
+      await r.until(row.order.order_id, (j) => j.state !== 'MOVING');
+      expect((await state(row.order.order_id)).state).toBe('REVIEW');
+      expect(await wallet()).toEqual({ posted: '8510000', held: '8510000' });
+    });
+
+    test('a route that never opens gives the money back, and a missing approval is repeated', async () => {
+      await float(0n);
+      await live();
+      const row = await toStarknet();
+      await collect(row);
+      const id = row.order.order_id;
+      let refusals = 0;
+      const r = rig({ units: 6_510_000n, swaps: false, source: { burn: jest.fn(async () => { refusals += 1; if (refusals === 1) throw new ApprovalMissing('x'); throw new Error('down'); }) }, now: () => Date.now() + 700_000 });
+      await r.until(id, (j) => j.state !== 'MOVING');
+      expect(r.sent).toEqual(['approve', 'approve']);
+      expect(await state(id)).toMatchObject({ state: 'RETURNED', failure: 'route_unavailable' });
+      expect(await wallet()).toEqual({ posted: '8510000', held: '0' });
+    });
+
+    test('money already promised is not offered again', async () => {
+      await float(3_000_000n);
+      await live();
+      const row = await toStarknet();
+      await collect(row);
+      const room = (await admin.query('select * from ops.starknet_withdrawal_room()')).rows[0];
+      expect(room.liquidity_left).toBe('0');
+      const stellar = (await admin.query("select * from ops.stellar_withdrawal_room('direct')")).rows[0];
+      expect(stellar.liquidity_left).toBe('994490000');
+    });
+
+    test('a public balance is topped up the same way', async () => {
+      await fund(9_000_000n);
+      await float(1_000_000n);
+      await live();
+      const row = await open({ source_network: 'stellar-testnet', amount: '6000000', expected_out: '6000000', min_out: '6000000' });
+      expect(row.status).toBe('OK');
+      expect((await job(row.order.order_id)).units).toBe('5000000');
+      const r = rig({ units: 5_000_000n, swaps: false });
+      await r.until(row.order.order_id, (j) => j.state !== 'MOVING');
+      expect(await payouts()).toEqual([{ order_id: row.order.order_id, amount: '6000000', destination: RECIPIENT }]);
+      expect(await wallet()).toEqual({ posted: '9000000', held: '6000000' });
+    });
   });
 });

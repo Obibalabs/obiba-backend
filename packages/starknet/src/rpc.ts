@@ -204,7 +204,7 @@ export class RpcStarknetClient implements StarknetChainClient {
   async getEvents(filter: {
     address: string;
     fromBlock: number;
-    toBlock: number | 'latest';
+    toBlock: number | 'latest' | 'pre_confirmed';
     keys?: string[][];
   }): Promise<StarknetEmittedEvent[]> {
     const out: StarknetEmittedEvent[] = [];
@@ -223,7 +223,7 @@ export class RpcStarknetClient implements StarknetChainClient {
         {
           address: normalizeHex(filter.address),
           from_block: { block_number: filter.fromBlock },
-          to_block: filter.toBlock === 'latest' ? 'latest' : { block_number: filter.toBlock },
+          to_block: typeof filter.toBlock === 'string' ? filter.toBlock : { block_number: filter.toBlock },
           keys: filter.keys,
           chunk_size: 200,
           ...(continuationToken ? { continuation_token: continuationToken } : {}),
@@ -231,10 +231,10 @@ export class RpcStarknetClient implements StarknetChainClient {
       ]);
       for (let i = 0; i < res.events.length; i++) {
         const e = res.events[i]!;
-        if (typeof e.block_number !== 'number') continue;
+        if (typeof e.block_number !== 'number' && filter.toBlock !== 'pre_confirmed') continue;
         out.push({
           transactionHash: normalizeHex(e.transaction_hash),
-          blockNumber: e.block_number,
+          blockNumber: e.block_number ?? -1,
           fromAddress: normalizeHex(e.from_address),
           keys: e.keys.map(normalizeHex),
           data: e.data.map(normalizeHex),

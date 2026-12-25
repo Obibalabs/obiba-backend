@@ -5,7 +5,7 @@ import type { Pool, PoolClient } from 'pg';
 import { withUserTx } from '@obiba/db';
 import { USDC_DECIMALS, killSwitchKey } from '@obiba/domain';
 import {
-  OneClickClient, OneClickRoutingProvider, TESTNET_SETTLEMENT_URLS, TidepoolCatalog, chooseCombinedRoute, chooseRoute, combinedLimits, computeExchangeRate, liveRouteLimits, normalizeStarknetAddress, rescaleUnits, routeLimits,
+  CONSOLIDATION_NETWORKS, ConsolidationQuoter, OneClickClient, OneClickRoutingProvider, TESTNET_SETTLEMENT_URLS, TidepoolCatalog, chooseCombinedRoute, chooseRoute, combinedLimits, computeExchangeRate, liveRouteLimits, normalizeStarknetAddress, rescaleUnits, routeLimits,
   routedAssets, validPayoutAddress, withdrawalNetworks,
   type DestinationAsset, type LiveLimits, type PayoutRail, type SavingsAccountDescriptor, type SavingsContext, type WithdrawalAsset, type WithdrawalExecution,
   type WithdrawalNetwork, type WithdrawalProblem, type WithdrawalSource,
@@ -70,6 +70,7 @@ export interface StoredPlan {
   expiresAt: string;
   held: boolean;
   parts: StoredPart[];
+  movedUnits: string;
   transfer: { accountId: string; accountAddress: string; credentialId: string; nonce: string; expires: number } | null;
 }
 
@@ -82,6 +83,7 @@ export interface WithdrawalPlan {
   rate: string | null;
   providerFeeUsd: string | null;
   etaSeconds: number | null;
+  movedUnits: string | null;
 }
 
 interface SourceState {
@@ -184,6 +186,8 @@ export class WithdrawalOrders {
     const direct = (await c.query<Room>("select * from ops.stellar_withdrawal_room('direct')")).rows[0]!;
     const routed = (await c.query<Room>("select * from ops.stellar_withdrawal_room('intents')")).rows[0]!;
     const starknet = (await c.query<Room>('select * from ops.starknet_withdrawal_room()')).rows[0]!;
+    const move = (await c.query<{ enabled: boolean; source_network: string | null; destination_network: string | null; min_units: string; max_units: string }>(
+      'select * from ops.consolidation_room()')).rows[0] ?? null;
     const stellarFunder = (await c.query<{ account: string; asset: string; route_asset: string | null }>(
       'select account, asset, route_asset from ops.stellar_funder_status where id = 1')).rows[0] ?? null;
     const starknetFunder = (await c.query<{ account: string }>('select account from ops.starknet_funder_status where id = 1')).rows[0] ?? null;
@@ -191,7 +195,13 @@ export class WithdrawalOrders {
       id, enabled: room.enabled && live && !paused.all, minUnits: BigInt(room.min_units), maxUnits: BigInt(room.max_units),
       roomUnits: left ?? least(BigInt(room.daily_left), BigInt(room.liquidity_left)), settles,
     });
-    const starknetRail = (left?: bigint) => rail('starknet_direct', starknet, starknetFunder !== null, (a) => a.key === STARKNET_USDC_KEY, left);
+    const topUp = move?.enabled && !paused.stellar && stellarFunder && move.destination_network === this.starknetAsset()?.network && move.source_network
+      ? { network: move.source_network, minUnits: BigInt(move.min_units), maxUnits: BigInt(move.max_units), dailyUnits: BigInt(starknet.daily_left) } : null;
+    const starknetRail = (left?: bigint): PayoutRail =>
+      ({ ...rail('starknet_direct', starknet, starknetFunder !== null, (a) => a.key === STARKNET_USDC_KEY, left), topUp });
+    const ownTopUp = (ledger: bigint, drawable: bigint, own: PayoutRail): PayoutRail => ({
+      ...own, topUp: own.topUp && drawable === 0n ? { ...own.topUp, maxUnits: least(own.topUp.maxUnits, least(ledger, BigInt(direct.liquidity_left))) } : null,
+    });
     return {
       stellarAsset: stellarFunder?.asset.split(':')[1] ?? null,
       savingsIssuer: await this.savingsIssuer(),
@@ -202,9 +212,9 @@ export class WithdrawalOrders {
         rail('direct', direct, stellarFunder !== null && !paused.stellar, (a) => a.key === STELLAR_USDC_KEY),
         rail('intents', routed, Boolean(stellarFunder?.route_asset && this.config.STELLAR_ROUTING_USDC_ASSET) && !paused.stellar, (a) => a.assetId !== null),
       ],
-      ownStarknet: (ledger, drawable) => starknetRail(BigInt(withdrawalRoom({
+      ownStarknet: (ledger, drawable) => ownTopUp(ledger, drawable, starknetRail(BigInt(withdrawalRoom({
         dailyLeft: starknet.daily_left, liquidity: starknet.liquidity_left, ledger: ledger.toString(), drawable: drawable.toString(),
-      }))),
+      })))),
     };
   }
 
@@ -393,7 +403,7 @@ export class WithdrawalOrders {
   async plan(ctx: SavingsContext, input: WithdrawalPlanInput): Promise<WithdrawalPlan> {
     const none = (problem: WithdrawalProblem, minUnits: bigint | null = null, maxUnits: bigint | null = null): WithdrawalPlan => ({
       problem, minUnits: minUnits?.toString() ?? null, maxUnits: maxUnits !== null && maxUnits < 10n ** 30n ? maxUnits.toString() : null,
-      stored: null, sameAsset: false, rate: null, providerFeeUsd: null, etaSeconds: null,
+      stored: null, sameAsset: false, rate: null, providerFeeUsd: null, etaSeconds: null, movedUnits: null,
     });
     const units = BigInt(input.amount);
     const wanted = input.sourceKind === 'SAVINGS' ? (input.parts ?? [{ providerId: input.providerId!, amount: input.amount }]) : [];
@@ -466,6 +476,13 @@ export class WithdrawalOrders {
       etaSeconds += (quote.timeEstimateSeconds ?? 60) + (asset.chain === 'btc' ? BITCOIN_BLOCK_SECONDS : 0);
       expiresAt = Math.min(expiresAt, Date.parse(quote.deadline));
     }
+    const moved = route.movedUnits ?? 0n;
+    if (moved > 0n) {
+      const quote = await this.consolidation(read.float)?.quote(moved, read.float.stellarFunder!, true).catch(() => null);
+      if (!quote) return none('QUOTE_UNAVAILABLE');
+      etaSeconds += quote.etaSeconds;
+      if (quote.swap) expiresAt = Math.min(expiresAt, Date.parse(quote.swap.deadline));
+    }
     const stored: StoredPlan = {
       planId: randomBytes(16).toString('hex'), uid: ctx.uid, sourceKind: source.kind, sourceAccountId: read.main.sourceAccountId,
       providerId: route.execution === 'COMBINED' ? null : source.providerId,
@@ -473,7 +490,7 @@ export class WithdrawalOrders {
         : route.rail && source.kind === 'PUBLIC' ? (route.rail === 'starknet_direct' ? asset.network : this.stellarNetwork()) : source.network,
       amount: units.toString(), asset, recipient,
       memo: route.rail === 'direct' ? input.memo : null, custodyAddress: route.execution === 'SAVINGS_ROUTED' ? source.custodyAddress : null,
-      expectedOut: expectedOut.toString(), minOut: minOut.toString(), expiresAt: new Date(expiresAt).toISOString(), held: false,
+      expectedOut: expectedOut.toString(), minOut: minOut.toString(), expiresAt: new Date(expiresAt).toISOString(), held: false, movedUnits: moved.toString(),
       parts: route.execution === 'COMBINED' ? sources.map((s) => ({
         providerId: s.source.providerId!, sourceNetwork: s.source.network, amount: s.units.toString(), custodyAddress: s.source.custodyAddress!,
       })) : [],
@@ -485,8 +502,16 @@ export class WithdrawalOrders {
     return {
       problem: null, minUnits: route.minUnits.toString(), maxUnits: null, stored, sameAsset: route.sameAsset,
       rate: route.rail === 'intents' ? computeExchangeRate(units.toString(), USDC_DECIMALS, expectedOut.toString(), asset.decimals) : null,
-      providerFeeUsd, etaSeconds,
+      providerFeeUsd, etaSeconds, movedUnits: moved.toString(),
     };
+  }
+
+  private consolidation(float: FloatState): ConsolidationQuoter | null {
+    if (!float.stellarAsset) return null;
+    return new ConsolidationQuoter(CONSOLIDATION_NETWORKS[this.mainnet() ? 'mainnet' : 'testnet'], this.router, {
+      horizonUrl: this.config.STELLAR_HORIZON_URL ?? (this.mainnet() ? 'https://horizon.stellar.org' : 'https://horizon-testnet.stellar.org'),
+      heldIssuer: float.stellarAsset, heldAssetId: this.config.STELLAR_ROUTING_USDC_ASSET ?? null,
+    });
   }
 
   private planKey(uid: string, planId: string): string {
@@ -508,7 +533,7 @@ export class WithdrawalOrders {
 
   binding(plan: StoredPlan): string {
     return ['withdrawal', plan.planId, plan.sourceKind, plan.providerId ?? '', plan.sourceAccountId, plan.execution, plan.amount, plan.asset.key,
-      plan.asset.network, plan.recipient, plan.memo ?? '', plan.minOut,
+      plan.asset.network, plan.recipient, plan.memo ?? '', plan.minOut, plan.movedUnits ?? '0',
       ...plan.parts.map((p) => [p.providerId, p.sourceNetwork, p.amount, p.custodyAddress].join('/'))].join(':');
   }
 
@@ -563,6 +588,7 @@ export class WithdrawalOrders {
 }
 
 export interface OrderJson {
+  move?: { units: string; fromNetwork: string; toNetwork: string; state: string; sentTx: string | null; arrivedTx: string | null } | null;
   sources?: OrderJson[];
   orderId: string;
   sourceKind: string;

@@ -467,35 +467,55 @@ export class StellarWallets {
       [limit],
     );
     let found = 0;
+    let failed: unknown = null;
     for (const row of rows) {
-      let cursor: string | null = row.cursor ?? null;
-      for (let page = 0; page < this.opts.maxPages; page++) {
-        const got = await this.feed.page(row.account, cursor, this.opts.pageSize);
-        if (got.missing) break;
-        const items = got.records.map((r) => parseIncoming(row.account, r, this.opts.asset, this.system)).filter((x): x is Incoming => x !== null);
-        const next = got.records.length ? got.records[got.records.length - 1]!.paging_token : cursor;
-        await this.tx(async (c) => {
-          for (const it of items) {
-            const refund = it.kind === 'xlm'
-              && (await c.query('SELECT 1 FROM wallet_incoming WHERE account = $1 AND route_address = $2 LIMIT 1', [row.account, it.sender])).rows.length > 0;
-            const res = await c.query(
-              `INSERT INTO wallet_incoming (op_id, account, uid, tx_hash, closed_at, kind, asset, units, sender, state, auto_route, created_at, updated_at)
-               VALUES ($1, $2, $3, $4, to_timestamp($5), $6, $7, $8, $9, $10, $11, to_timestamp($12), to_timestamp($12)) ON CONFLICT (op_id) DO NOTHING`,
-              [it.opId, row.account, row.uid, it.txHash, it.closedAt, it.kind, it.asset, it.units.toString(), it.sender, it.kind === 'usdc' ? 'received' : 'held', it.kind === 'xlm' && !refund, this.opts.now()],
-            );
-            found += res.rowCount ?? 0;
-          }
-          await c.query(
-            `INSERT INTO wallet_cursors (account, cursor, scanned_at) VALUES ($1, $2, to_timestamp($3))
-             ON CONFLICT (account) DO UPDATE SET cursor = EXCLUDED.cursor, scanned_at = EXCLUDED.scanned_at`,
-            [row.account, next ?? '0', this.opts.now()],
-          );
-        });
-        cursor = next;
-        if (got.records.length < this.opts.pageSize) break;
+      try {
+        found += await this.scanWallet(row as { uid: string; account: string; cursor: string | null });
+      } catch (error) {
+        failed = error;
       }
     }
+    if (failed && found === 0) throw failed;
     return found;
+  }
+
+  private async scanWallet(row: { uid: string; account: string; cursor: string | null }): Promise<number> {
+    let found = 0;
+    let cursor: string | null = row.cursor ?? null;
+    for (let page = 0; page < this.opts.maxPages; page++) {
+      const got = await this.feed!.page(row.account, cursor, this.opts.pageSize);
+      const items = got.records.map((r) => parseIncoming(row.account, r, this.opts.asset, this.system)).filter((x): x is Incoming => x !== null);
+      const next = got.records.length ? got.records[got.records.length - 1]!.paging_token : cursor;
+      await this.tx(async (c) => {
+        for (const it of items) {
+          const refund = it.kind === 'xlm'
+            && (await c.query('SELECT 1 FROM wallet_incoming WHERE account = $1 AND route_address = $2 LIMIT 1', [row.account, it.sender])).rows.length > 0;
+          const res = await c.query(
+            `INSERT INTO wallet_incoming (op_id, account, uid, tx_hash, closed_at, kind, asset, units, sender, state, auto_route, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, to_timestamp($5), $6, $7, $8, $9, $10, $11, to_timestamp($12), to_timestamp($12)) ON CONFLICT (op_id) DO NOTHING`,
+            [it.opId, row.account, row.uid, it.txHash, it.closedAt, it.kind, it.asset, it.units.toString(), it.sender, it.kind === 'usdc' ? 'received' : 'held', it.kind === 'xlm' && !refund, this.opts.now()],
+          );
+          found += res.rowCount ?? 0;
+        }
+        await c.query(
+          `INSERT INTO wallet_cursors (account, cursor, scanned_at) VALUES ($1, $2, to_timestamp($3))
+           ON CONFLICT (account) DO UPDATE SET cursor = EXCLUDED.cursor, scanned_at = EXCLUDED.scanned_at`,
+          [row.account, next ?? '0', this.opts.now()],
+        );
+      });
+      cursor = next;
+      if (got.missing || got.records.length < this.opts.pageSize) break;
+    }
+    return found;
+  }
+
+  async watching(caller: VerifiedCaller, seconds: number): Promise<boolean | null> {
+    const { rows } = await this.db.query(
+      `SELECT c.scanned_at > to_timestamp($2) - make_interval(secs => $3) AS live
+         FROM personal_accounts p LEFT JOIN wallet_cursors c ON c.account = p.account WHERE p.uid = $1 AND p.state <> 'failed'`,
+      [caller.uid, this.opts.now(), seconds],
+    );
+    return rows[0] ? rows[0].live === true : null;
   }
 
   async deposits(caller: VerifiedCaller, limit = 20): Promise<IncomingView[]> {

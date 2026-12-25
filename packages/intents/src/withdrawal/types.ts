@@ -35,12 +35,20 @@ export interface WithdrawalNetwork {
   assets: WithdrawalAsset[];
 }
 
+export interface RailTopUp {
+  network: string;
+  minUnits: bigint;
+  maxUnits: bigint;
+  dailyUnits: bigint;
+}
+
 export interface PayoutRail {
   id: PayoutRailId;
   enabled: boolean;
   minUnits: bigint;
   maxUnits: bigint;
   roomUnits: bigint;
+  topUp?: RailTopUp | null;
   settles(asset: WithdrawalAsset): boolean;
 }
 
@@ -60,6 +68,7 @@ export interface WithdrawalRoute {
   sameAsset: boolean;
   minUnits: bigint;
   maxUnits: bigint;
+  movedUnits?: bigint;
 }
 
 export type RouteDecision = { ok: true; route: WithdrawalRoute } | { ok: false; problem: WithdrawalProblem; minUnits: bigint | null; maxUnits: bigint | null };

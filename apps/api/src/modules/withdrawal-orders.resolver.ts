@@ -100,6 +100,7 @@ export class WithdrawalPlanView {
   @Field(() => String, { nullable: true }) providerFeeUsd!: string | null;
   @Field() networkFee!: string;
   @Field(() => Int, { nullable: true }) etaSeconds!: number | null;
+  @Field(() => String, { nullable: true }) movedUnits!: string | null;
   @Field(() => String, { nullable: true }) expiresAt!: string | null;
   @Field(() => String, { nullable: true }) minUnits!: string | null;
   @Field(() => String, { nullable: true }) maxUnits!: string | null;
@@ -134,6 +135,16 @@ export class ConfirmWithdrawalInput {
 }
 
 @ObjectType()
+export class WithdrawalMoveView {
+  @Field() units!: string;
+  @Field() fromNetwork!: string;
+  @Field() toNetwork!: string;
+  @Field() state!: string;
+  @Field(() => String, { nullable: true }) sentTx!: string | null;
+  @Field(() => String, { nullable: true }) arrivedTx!: string | null;
+}
+
+@ObjectType()
 export class WithdrawalOrderView {
   @Field(() => ID) id!: string;
   @Field() sourceKind!: string;
@@ -160,6 +171,7 @@ export class WithdrawalOrderView {
   @Field() createdAt!: string;
   @Field(() => String, { nullable: true }) sourceConfirmedAt!: string | null;
   @Field(() => String, { nullable: true }) completedAt!: string | null;
+  @Field(() => WithdrawalMoveView, { nullable: true }) move!: WithdrawalMoveView | null;
   @Field(() => [WithdrawalOrderView]) sources!: WithdrawalOrderView[];
 }
 
@@ -179,7 +191,7 @@ export function toOrderView(o: OrderJson): WithdrawalOrderView {
     payTo: o.sourceKind === 'SAVINGS' && o.execution !== 'COMBINED' ? (o.custodyAddress ?? o.recipient) : null, state: o.state, sourceTx: o.sourceTx,
     destinationTx: o.destinationTx, received: o.received, failure: o.failure, createdAt: iso(o.createdAt)!,
     sourceConfirmedAt: iso(o.sourceConfirmedAt), completedAt: iso(o.completedAt),
-    sources: (o.sources ?? []).map(toOrderView),
+    move: o.move ?? null, sources: (o.sources ?? []).map(toOrderView),
   };
 }
 
@@ -238,7 +250,7 @@ export class WithdrawalOrdersResolver {
     return {
       status: plan.problem ?? 'OK', planId: s?.planId ?? null, execution: s?.execution ?? null, sameAsset: plan.sameAsset, recipient: s?.recipient ?? null,
       expectedOut: s?.expectedOut ?? null, minOut: s?.minOut ?? null, decimals: s?.asset.decimals ?? null, rate: plan.rate,
-      providerFeeUsd: plan.providerFeeUsd, networkFee: 'COVERED', etaSeconds: plan.etaSeconds, expiresAt: s?.expiresAt ?? null,
+      providerFeeUsd: plan.providerFeeUsd, networkFee: 'COVERED', etaSeconds: plan.etaSeconds, movedUnits: plan.movedUnits, expiresAt: s?.expiresAt ?? null,
       minUnits: plan.minUnits, maxUnits: plan.maxUnits,
     };
   }

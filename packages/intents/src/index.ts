@@ -920,7 +920,9 @@ export function computeExchangeRate(amountIn: string, inDecimals: number, amount
 
 export * from './settlement';
 export * from './deposit-routes';
+export * from './incoming';
 export * from './payout-router';
 export * from './savings';
 export * from './indexing';
 export * from './withdrawal';
+export * from './consolidation';

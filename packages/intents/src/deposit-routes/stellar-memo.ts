@@ -1,5 +1,5 @@
 import { parseStellarStroops, stellarOk } from '../index';
-import type { DepositRouteAdapter, DepositRouteSpec, InboundScan, InboundVerification } from './types';
+import type { DepositRouteAdapter, DepositRouteSpec, DetectedInbound, InboundScan, InboundVerification } from './types';
 
 export interface StellarMemoRouteConfig {
   horizonUrl: string;
@@ -17,6 +17,11 @@ interface HorizonPayment {
   paging_token: string;
   transaction_hash: string;
   transaction_successful?: boolean;
+  amount?: string;
+  asset_type?: string;
+  asset_code?: string;
+  asset_issuer?: string;
+  transaction?: { memo_type?: string; memo?: string };
 }
 
 interface HorizonTxRecord {
@@ -38,6 +43,7 @@ interface HorizonOpRecord {
   transaction_successful?: boolean;
 }
 
+const NETWORK_CHECK_TTL_MS = 300_000;
 const PAYMENT_TYPES = new Set(['payment', 'path_payment_strict_receive', 'path_payment_strict_send']);
 
 export const STELLAR_PASSPHRASES = {
@@ -49,6 +55,7 @@ export class StellarMemoDepositAdapter implements DepositRouteAdapter {
   readonly spec: DepositRouteSpec;
   private readonly base: string;
   private readonly fetchImpl: typeof fetch;
+  private networkCheckedAt = 0;
 
   constructor(private readonly config: StellarMemoRouteConfig) {
     if (!stellarOk(config.destination)) throw new Error('invalid Stellar deposit destination');
@@ -80,9 +87,12 @@ export class StellarMemoDepositAdapter implements DepositRouteAdapter {
   }
 
   async checkNetwork(): Promise<boolean> {
+    if (Date.now() - this.networkCheckedAt < NETWORK_CHECK_TTL_MS) return true;
     try {
       const r = await this.get<{ network_passphrase?: string }>('/');
-      return r.body?.network_passphrase === this.config.passphrase;
+      const matches = r.body?.network_passphrase === this.config.passphrase;
+      if (matches) this.networkCheckedAt = Date.now();
+      return matches;
     } catch {
       return false;
     }
@@ -97,19 +107,25 @@ export class StellarMemoDepositAdapter implements DepositRouteAdapter {
     }
     const size = Math.min(Math.max(limit, 1), 200);
     const page = await this.get<{ _embedded?: { records?: HorizonPayment[] } }>(
-      `/accounts/${dest}/payments?order=asc&limit=${size}&cursor=${encodeURIComponent(cursor)}`,
+      `/accounts/${dest}/payments?order=asc&join=transactions&limit=${size}&cursor=${encodeURIComponent(cursor)}`,
     );
     if (!page.body) throw new Error(`horizon_${page.status}`);
     const records = page.body._embedded?.records ?? [];
-    const seen = new Set<string>();
-    const items = [];
+    const items = new Map<string, DetectedInbound>();
     for (const r of records) {
       if (r.transaction_successful === false || !PAYMENT_TYPES.has(r.type) || r.to !== this.config.destination) continue;
-      if (!/^[0-9a-f]{64}$/i.test(r.transaction_hash) || seen.has(r.transaction_hash)) continue;
-      seen.add(r.transaction_hash);
-      items.push({ txHash: r.transaction_hash.toLowerCase(), logIndex: 0 });
+      if (!/^[0-9a-f]{64}$/i.test(r.transaction_hash)) continue;
+      const txHash = r.transaction_hash.toLowerCase();
+      const usdc = r.asset_type !== 'native' && r.asset_code === 'USDC' && r.asset_issuer === this.config.usdcIssuer;
+      const paid = usdc ? parseStellarStroops(r.amount) : null;
+      const prior = items.get(txHash);
+      if (prior) {
+        if (paid !== null) prior.amount = (prior.amount ?? 0n) + paid;
+        continue;
+      }
+      items.set(txHash, { txHash, logIndex: 0, amount: paid, ...normalizeStellarMemo(r.transaction?.memo_type, r.transaction?.memo) });
     }
-    return { items, cursor: records.length ? records[records.length - 1]!.paging_token : cursor };
+    return { items: [...items.values()], cursor: records.length ? records[records.length - 1]!.paging_token : cursor };
   }
 
   async verify(txHash: string): Promise<InboundVerification> {

@@ -14,6 +14,7 @@ import {
   type SettledSavingsAdd,
   StarknetRelayerService,
   type RelayerSubmitter,
+  type DetectedDeposit,
   type SettledDeposit,
   type StarknetDeploymentConfig,
 } from '@obiba/starknet-service';
@@ -64,6 +65,7 @@ export class StarknetWorkerLoop {
     private readonly onDrawSettled?: (settled: SettledDraw) => Promise<void>,
     onSavingsSettled?: (settled: SettledSavingsAdd) => Promise<void>,
     onSavingsQueued?: (queued: { ownerUid: string; accountId: string }) => Promise<void>,
+    onDepositDetected?: (detected: DetectedDeposit) => Promise<void>,
   ) {
     const rate = cfg.tongoRate ?? CIRCLE_SEPOLIA_USDC.tongoRate;
     const deployment: StarknetDeploymentConfig = {
@@ -95,7 +97,7 @@ export class StarknetWorkerLoop {
           cfg.provisioning.classHash, cfg.provisioning.appOrigin, undefined, cfg.provisioning.admission)
       : null;
     this.relayer = new StarknetRelayerService(this.store, this.chain, deployment, cfg.workerId);
-    this.deposits = new StarknetDepositTracking(pool, this.store, this.chain, deployment, cfg.depositScanFromBlock, undefined, onDepositSettled);
+    this.deposits = new StarknetDepositTracking(pool, this.store, this.chain, deployment, cfg.depositScanFromBlock, undefined, onDepositSettled, onDepositDetected);
     this.returns = new StarknetSavingsReturns(pool, new StarknetPaymentOrchestrator(this.store, deployment), onSavingsSettled, onSavingsQueued);
     this.reconciler = new StarknetReconciler(this.store, this.chain, this.accounts, deployment);
   }

@@ -21,6 +21,7 @@ import { PG_POOL } from '../infra/tokens';
 import { RateLimit } from '../security/decorators';
 import { classifyRecipient } from './recipients';
 import { identityOf, type ObibaRequest } from '../security/request';
+import { personalDepositAccount } from './incoming/starknet-accounts';
 import { StarknetBackendService } from './starknet.service';
 import { STRK20_FEE_CEILING } from './savings/strk20.provider';
 
@@ -377,7 +378,7 @@ export class StarknetResolver {
   }
 
   @Query(() => StarknetConfigView)
-  async starknetConfig(): Promise<StarknetConfigView> {
+  async starknetConfig(@Context('req') req: ObibaRequest): Promise<StarknetConfigView> {
     const isMain = this.env() === 'mainnet';
     const network = isMain ? 'starknet' : 'starknet-sepolia';
     const networkName = isMain ? 'Starknet' : 'Starknet Sepolia';
@@ -402,10 +403,8 @@ export class StarknetResolver {
       };
     }
     const cfg = this.starknet.config;
-    const funder = await this.pool
-      .query<{ account: string }>('select account from ops.starknet_funder_status where id = 1')
-      .then((r) => r.rows[0]?.account ?? null)
-      .catch(() => null);
+    const { uid } = identityOf(req);
+    const own = await withUserTx(this.pool, uid, (client) => personalDepositAccount(this.starknet, uid, client));
     return {
       enabled: true,
       network,
@@ -420,7 +419,7 @@ export class StarknetResolver {
       vaultContract: cfg.vaultAddress,
       shieldedPoolContract: cfg.shieldedPoolAddress ?? null,
       complianceRegistryContract: cfg.complianceRegistryAddress,
-      depositAddress: funder ?? cfg.gatewayAddress,
+      depositAddress: own?.smartAccountAddress ?? null,
       explorerTxBaseUrl,
     };
   }

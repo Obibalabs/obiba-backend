@@ -1,19 +1,30 @@
-import { Inject } from '@nestjs/common';
+import { Inject, Logger, Optional } from '@nestjs/common';
 import { Args, Context, Field, ID, Int, ObjectType, Query, Resolver } from '@nestjs/graphql';
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import { withUserTx } from '@obiba/db';
-import { DepositRouteRegistry, STELLAR_PASSPHRASES, StellarMemoDepositAdapter, type DepositAccountKind } from '@obiba/intents';
+import {
+  DepositRouteRegistry,
+  IncomingDepositRegistry,
+  STELLAR_PASSPHRASES,
+  StellarMemoDepositAdapter,
+  type DepositAccountKind,
+  type IncomingDepositFeed,
+} from '@obiba/intents';
+import { depositScanner } from '@obiba/starknet-service';
 import { APP_CONFIG, type AppConfig } from '../config';
 import { appError } from '../errors';
-import { PG_POOL } from '../infra/tokens';
+import { PG_POOL, PRIVATE_BALANCES } from '../infra/tokens';
 import { RateLimit } from '../security/decorators';
 import { identityOf, type ObibaRequest } from '../security/request';
+import { DEPOSIT_WATCH_SECONDS, RouteDepositSource, StarknetDepositSource, StellarWalletDepositSource } from './incoming/sources';
+import { personalDepositAccount } from './incoming/starknet-accounts';
+import type { PrivateBalances } from './private-balance.resolver';
+import { StarknetBackendService } from './starknet.service';
 
 export const DEPOSIT_ROUTES = Symbol('DEPOSIT_ROUTES');
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const BUSINESS_ID = /^[0-9a-f]{24}$/;
-const LIVE_SECONDS = 180;
 
 export function buildDepositRoutes(config: AppConfig): DepositRouteRegistry {
   const registry = new DepositRouteRegistry();
@@ -56,6 +67,38 @@ export class ReceiveRoute {
   @Field() minAmount!: string;
   @Field() available!: boolean;
   @Field(() => String, { nullable: true }) unavailableReason!: string | null;
+  @Field(() => ID, { nullable: true }) creditsAccountId!: string | null;
+  @Field(() => String, { nullable: true }) creditsAccountLabel!: string | null;
+}
+
+@ObjectType()
+export class IncomingDepositView {
+  @Field(() => ID) id!: string;
+  @Field() chain!: string;
+  @Field() network!: string;
+  @Field() networkName!: string;
+  @Field(() => String, { nullable: true }) assetSymbol!: string | null;
+  @Field(() => Int) assetDecimals!: number;
+  @Field(() => String, { nullable: true }) amount!: string | null;
+  @Field() txHash!: string;
+  @Field() creditsTo!: string;
+  @Field() phase!: string;
+  @Field(() => String, { nullable: true }) reason!: string | null;
+  @Field() detectedAt!: string;
+  @Field(() => String, { nullable: true }) completedAt!: string | null;
+}
+
+@ObjectType()
+export class DepositWatch {
+  @Field() chain!: string;
+  @Field() network!: string;
+  @Field() live!: boolean;
+}
+
+@ObjectType()
+export class IncomingDeposits {
+  @Field(() => [DepositWatch]) watching!: DepositWatch[];
+  @Field(() => [IncomingDepositView]) deposits!: IncomingDepositView[];
 }
 
 @ObjectType()
@@ -92,7 +135,67 @@ export class ReceiveResolver {
     @Inject(PG_POOL) private readonly pool: Pool,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
     @Inject(DEPOSIT_ROUTES) private readonly routes: DepositRouteRegistry,
-  ) {}
+    private readonly starknet: StarknetBackendService,
+    @Optional() @Inject(PRIVATE_BALANCES) privateBalances?: PrivateBalances | null,
+  ) {
+    const mainnet = config.NEAR_NETWORK === 'mainnet';
+    const wallets = privateBalances?.service;
+    const log = new Logger('IncomingDeposits');
+    this.starknetNetwork = mainnet ? { network: 'starknet', networkName: 'Starknet' } : { network: 'starknet-sepolia', networkName: 'Starknet Sepolia' };
+    this.incoming = new IncomingDepositRegistry((source) => log.warn(`${source} status unavailable`))
+      .register(new RouteDepositSource(pool, routes))
+      .register(new StarknetDepositSource(pool, starknet, this.starknetNetwork))
+      .register(
+        new StellarWalletDepositSource(
+          wallets ? () => wallets.wallets() : null,
+          mainnet ? { network: 'stellar', networkName: 'Stellar' } : { network: 'stellar-testnet', networkName: 'Stellar Testnet' },
+        ),
+      );
+  }
+
+  private readonly incoming: IncomingDepositRegistry;
+  private readonly starknetNetwork: { network: string; networkName: string };
+
+  private accountOf(personalAccountId: string | null, businessId: string | null): { kind: DepositAccountKind; account: string } {
+    if ((personalAccountId == null) === (businessId == null)) throw appError('BAD_INPUT', 'personalAccountId');
+    const kind: DepositAccountKind = personalAccountId != null ? 'PERSONAL' : 'BUSINESS';
+    const account = (personalAccountId ?? businessId)!;
+    if (kind === 'PERSONAL' ? !UUID.test(account) : !BUSINESS_ID.test(account)) throw appError('BAD_INPUT', kind === 'PERSONAL' ? 'personalAccountId' : 'businessId');
+    return { kind, account };
+  }
+
+  private async starknetRoute(c: PoolClient, uid: string): Promise<ReceiveRoute | null> {
+    const chain = this.starknet.config;
+    if (!this.starknet.enabled || !chain) return null;
+    const home = (
+      await c.query<{ id: string; label: string }>(
+        "select id, label from identity.personal_accounts where uid = $1 and account_type = 'PUBLIC' and slot = 1 and status = 'ACTIVE'",
+        [uid],
+      )
+    ).rows[0];
+    if (!home) return null;
+    const account = await personalDepositAccount(this.starknet, uid, c);
+    const live = (await c.query<{ ok: boolean }>('select ops.deposit_route_live($1, $2) as ok', [depositScanner(chain.chainId), DEPOSIT_WATCH_SECONDS])).rows[0]?.ok === true;
+    const available = Boolean(account) && live;
+    return {
+      ...this.starknetNetwork,
+      routeId: null,
+      adapter: 'starknet_account',
+      chain: 'starknet',
+      assetSymbol: chain.asset.symbol,
+      assetIssuer: null,
+      assetDecimals: chain.asset.decimals,
+      attribution: 'DEDICATED_ADDRESS',
+      address: available ? account!.smartAccountAddress : null,
+      memo: null,
+      memoType: null,
+      minAmount: '0',
+      available,
+      unavailableReason: available ? null : account ? 'Not available right now.' : 'Your address is being prepared.',
+      creditsAccountId: home.id,
+      creditsAccountLabel: home.label,
+    };
+  }
 
   @Query(() => ReceiveOptions)
   @RateLimit('quote')
@@ -102,10 +205,7 @@ export class ReceiveResolver {
     @Args('businessId', { type: () => String, nullable: true }) businessId: string | null,
   ): Promise<ReceiveOptions> {
     const { uid } = identityOf(req);
-    if ((personalAccountId == null) === (businessId == null)) throw appError('BAD_INPUT', 'personalAccountId');
-    const kind: DepositAccountKind = personalAccountId != null ? 'PERSONAL' : 'BUSINESS';
-    const account = (personalAccountId ?? businessId)!;
-    if (kind === 'PERSONAL' ? !UUID.test(account) : !BUSINESS_ID.test(account)) throw appError('BAD_INPUT', kind === 'PERSONAL' ? 'personalAccountId' : 'businessId');
+    const { kind, account } = this.accountOf(personalAccountId, businessId);
 
     return withUserTx(this.pool, uid, async (c) => {
       const ctx = (
@@ -129,8 +229,10 @@ export class ReceiveResolver {
           assetDecimals: spec.asset.decimals,
           attribution: spec.attribution,
           minAmount: decimalUnits(spec.minUnits, spec.asset.decimals),
+          creditsAccountId: kind === 'PERSONAL' ? account : null,
+          creditsAccountLabel: kind === 'PERSONAL' ? ctx.account_label : null,
         };
-        const live = (await c.query<{ ok: boolean }>('select ops.deposit_route_live($1, $2) as ok', [spec.scanner, LIVE_SECONDS])).rows[0]?.ok === true;
+        const live = (await c.query<{ ok: boolean }>('select ops.deposit_route_live($1, $2) as ok', [spec.scanner, DEPOSIT_WATCH_SECONDS])).rows[0]?.ok === true;
         if (!live) {
           routes.push({ ...base, routeId: null, address: null, memo: null, memoType: null, available: false, unavailableReason: 'Not available right now.' });
           continue;
@@ -160,6 +262,11 @@ export class ReceiveResolver {
         routes.push({ ...base, routeId: r.route_id, address: r.destination, memo: r.reference, memoType: r.reference_type, available: true, unavailableReason: null });
       }
 
+      if (kind === 'PERSONAL') {
+        const starknet = await this.starknetRoute(c, uid);
+        if (starknet) routes.push(starknet);
+      }
+
       return {
         accountKind: kind,
         accountId: account,
@@ -170,6 +277,21 @@ export class ReceiveResolver {
         otherNetworks: ctx.privacy === 'public' && this.config.DEPOSIT_NETWORKS !== 'none',
       };
     });
+  }
+
+  @Query(() => IncomingDeposits)
+  async incomingDeposits(
+    @Context('req') req: ObibaRequest,
+    @Args('personalAccountId', { type: () => ID, nullable: true }) personalAccountId: string | null,
+    @Args('businessId', { type: () => String, nullable: true }) businessId: string | null,
+  ): Promise<IncomingDepositFeed> {
+    const { uid } = identityOf(req);
+    const { kind, account } = this.accountOf(personalAccountId, businessId);
+    const ctx = await withUserTx(this.pool, uid, async (c) =>
+      (await c.query<{ privacy: 'public' | 'confidential' }>('select privacy from ops.receive_context($1, $2)', [kind, account])).rows[0],
+    );
+    if (!ctx) throw appError('NOT_FOUND', kind === 'PERSONAL' ? 'personalAccountId' : 'businessId');
+    return this.incoming.read({ uid, kind, account, privacy: ctx.privacy });
   }
 
   @Query(() => [ReceiveActivity])

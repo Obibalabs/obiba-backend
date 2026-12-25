@@ -589,6 +589,12 @@ type DepositRefund {
   txHash: String
 }
 
+type DepositWatch {
+  chain: String!
+  live: Boolean!
+  network: String!
+}
+
 type DeviceResult {
   provisioningQueued: Boolean!
   publicKey: String!
@@ -646,6 +652,27 @@ type HandleAvailability {
   handle: String!
   reason: String
   suggestions: [String!]!
+}
+
+type IncomingDepositView {
+  amount: String
+  assetDecimals: Int!
+  assetSymbol: String
+  chain: String!
+  completedAt: String
+  creditsTo: String!
+  detectedAt: String!
+  id: ID!
+  network: String!
+  networkName: String!
+  phase: String!
+  reason: String
+  txHash: String!
+}
+
+type IncomingDeposits {
+  deposits: [IncomingDepositView!]!
+  watching: [DepositWatch!]!
 }
 
 type IndicativeRate {
@@ -1796,6 +1823,7 @@ type Query {
   directDeposit: DirectDeposit!
   dismissedTips: [String!]!
   handleAvailability(handle: String!): HandleAvailability!
+  incomingDeposits(businessId: String, personalAccountId: ID): IncomingDeposits!
   indicativeRate(currency: String): IndicativeRate
   invoice(invoiceId: String!): InvoiceView
   invoicePayOptions: [DepositOption!]!
@@ -1952,6 +1980,8 @@ type ReceiveRoute {
   attribution: String!
   available: Boolean!
   chain: String!
+  creditsAccountId: ID
+  creditsAccountLabel: String
   memo: String
   memoType: String
   minAmount: String!
@@ -2823,6 +2853,15 @@ type WithdrawalCatalogView {
   sources: [WithdrawalSourceView!]!
 }
 
+type WithdrawalMoveView {
+  arrivedTx: String
+  fromNetwork: String!
+  sentTx: String
+  state: String!
+  toNetwork: String!
+  units: String!
+}
+
 type WithdrawalNetworkView {
   assets: [WithdrawalAssetView!]!
   chain: String!
@@ -2862,6 +2901,7 @@ type WithdrawalOrderView {
   id: ID!
   memo: String
   minOut: String!
+  move: WithdrawalMoveView
   network: String!
   networkName: String!
   payTo: String
@@ -2892,6 +2932,7 @@ type WithdrawalPlanView {
   maxUnits: String
   minOut: String
   minUnits: String
+  movedUnits: String
   networkFee: String!
   planId: ID
   providerFeeUsd: String

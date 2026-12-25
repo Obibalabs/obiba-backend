@@ -247,7 +247,7 @@ export interface StarknetTxReceipt {
   transactionHash: string;
   blockNumber: number | null;
   blockHash?: string | null;
-  finalityStatus: 'RECEIVED' | 'ACCEPTED_ON_L2' | 'ACCEPTED_ON_L1' | 'REJECTED';
+  finalityStatus: 'RECEIVED' | 'PRE_CONFIRMED' | 'ACCEPTED_ON_L2' | 'ACCEPTED_ON_L1' | 'REJECTED';
   executionStatus: 'SUCCEEDED' | 'REVERTED';
   revertReason?: string;
   actualFee?: { amount: string; unit: 'WEI' | 'FRI' };
@@ -295,7 +295,7 @@ export interface StarknetChainClient {
   getEvents(filter: {
     address: string;
     fromBlock: number;
-    toBlock: number | 'latest';
+    toBlock: number | 'latest' | 'pre_confirmed';
     keys?: string[][];
   }): Promise<StarknetEmittedEvent[]>;
   submitRelayedCalls(input: {

@@ -21,6 +21,24 @@ export interface SettledDeposit {
   failureCode: string | null;
 }
 
+export interface DetectedDeposit {
+  depositId: string;
+  ownerUid: string;
+  businessId: string | null;
+}
+
+export const DEPOSIT_DROPPED = 'TRANSACTION_DROPPED';
+
+export function depositScanner(chainId: string): string {
+  return `starknet_account:${normalizeHex(chainId)}`;
+}
+
+const SCAN_OVERLAP_BLOCKS = 5;
+const SCAN_MAX_BLOCKS = 240;
+const SCAN_ADDRESSES = 100;
+const SAVINGS_APPROVAL_MINUTES = 10;
+const DROPPED_AFTER_MS = 600_000;
+
 export interface TrackedDeposit {
   id: string;
   inserted: boolean;
@@ -130,6 +148,7 @@ export class StarknetDepositTracking {
     private readonly scanFromBlock?: number,
     private readonly now: () => Date = () => new Date(),
     private readonly onSettled?: (settled: SettledDeposit) => Promise<void>,
+    private readonly onDetected?: (detected: DetectedDeposit) => Promise<void>,
   ) {}
 
   async record(accountId: string, txHash: string, sender: string, mode: DepositMode, amount: bigint, submitted: boolean,
@@ -139,9 +158,11 @@ export class StarknetDepositTracking {
        values ($1, $2, $3, $4, $5, case when $6 then $7::timestamptz end, $8, $9)
        on conflict (account_id, tx_hash, sender, mode, amount_units)
        do update set submitted_at = coalesce(deposit_tracking.submitted_at, excluded.submitted_at),
-         destination = coalesce(deposit_tracking.destination, excluded.destination)
+         destination = coalesce(deposit_tracking.destination, excluded.destination),
+         status = case when not $6 and deposit_tracking.failure_code = $10 then 'PENDING' else deposit_tracking.status end,
+         failure_code = case when not $6 and deposit_tracking.failure_code = $10 then null else deposit_tracking.failure_code end
        returning *, (xmax = 0) as inserted`,
-      [accountId, normalizeHex(txHash), normalizeHex(sender), mode, amount.toString(), submitted, this.now(), businessId, destination],
+      [accountId, normalizeHex(txHash), normalizeHex(sender), mode, amount.toString(), submitted, this.now(), businessId, destination, DEPOSIT_DROPPED],
     );
     return result.rows[0]!;
   }
@@ -176,6 +197,66 @@ export class StarknetDepositTracking {
     });
   }
 
+  async scanIncoming(): Promise<number> {
+    const scanner = depositScanner(this.config.chainId);
+    try {
+      await this.verifyNetwork();
+      const [latest, accounts, saved] = await Promise.all([
+        this.chain.getBlockNumber(),
+        this.store.listActiveAccounts(),
+        this.pool.query<{ cursor: string | null }>('select ops.scan_cursor($1) as cursor', [scanner]),
+      ]);
+      const cursor = Number(saved.rows[0]?.cursor ?? latest);
+      const fromBlock = Math.max(0, Math.max(Math.min(cursor, latest) - SCAN_OVERLAP_BLOCKS, latest - SCAN_MAX_BLOCKS));
+      let detected = 0;
+      for (let index = 0; index < accounts.length; index += SCAN_ADDRESSES) {
+        detected += await this.scanAccounts(accounts.slice(index, index + SCAN_ADDRESSES), fromBlock);
+      }
+      await this.pool.query('select ops.touch_scan_cursor($1, $2, null)', [scanner, String(latest)]);
+      return detected;
+    } catch (error) {
+      await this.pool.query("select ops.touch_scan_cursor($1, null, 'scan_failed')", [scanner]).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  private async scanAccounts(accounts: StarknetAccountRecord[], fromBlock: number): Promise<number> {
+    const owners = new Map(accounts.map((account) => [normalizeHex(account.smartAccountAddress), account]));
+    const events = await this.chain.getEvents({
+      fromBlock, toBlock: 'pre_confirmed', address: this.config.asset.address, keys: [[transfer], [], [...owners.keys()]],
+    });
+    const found = new Map<string, { account: StarknetAccountRecord; txHash: string; sender: string; amount: bigint }>();
+    for (const event of events) {
+      const account = event.keys.length === 3 && event.data.length === 2 && hexEquals(event.fromAddress, this.config.asset.address)
+        ? owners.get(normalizeHex(event.keys[2]!)) : undefined;
+      if (!account) continue;
+      const sender = normalizeHex(event.keys[1]!);
+      if (sender === '0x0' || this.internalSender(account, sender)) continue;
+      const key = `${account.id}:${normalizeHex(event.transactionHash)}:${sender}`;
+      const amount = (found.get(key)?.amount ?? 0n) + unpackU256(event.data, 0);
+      found.set(key, { account, txHash: event.transactionHash, sender, amount });
+    }
+    let detected = 0;
+    for (const { account, txHash, sender, amount } of found.values()) {
+      if (amount <= 0n || amount >= 10n ** 39n || await this.fromOwnSavings(account.id, txHash)) continue;
+      const row = await this.record(account.id, txHash, sender, 'PUBLIC_ONLY', amount, false, this.pool, null,
+        await this.approvedDestination(account.id, sender, amount));
+      if (!row.inserted) continue;
+      detected += 1;
+      await this.announceDetected(row, account);
+    }
+    return detected;
+  }
+
+  private internalSender(account: StarknetAccountRecord, sender: string): boolean {
+    return [account.smartAccountAddress, this.config.gatewayAddress, this.config.vaultAddress, this.config.ledgerAddress]
+      .some((excluded) => hexEquals(sender, excluded));
+  }
+
+  private async announceDetected(row: TrackedDeposit, account: StarknetAccountRecord): Promise<void> {
+    await this.onDetected?.({ depositId: row.id, ownerUid: account.ownerUid, businessId: row.business_id ?? account.businessId });
+  }
+
   async recoverMissed() {
     await this.verifyNetwork();
     const [latest, accounts] = await Promise.all([this.chain.getBlockNumber(), this.store.listActiveAccounts()]);
@@ -191,6 +272,15 @@ export class StarknetDepositTracking {
       }),
     ]);
     if (results.some((result) => result.status === 'rejected')) throw new Error('Starknet deposit reconciliation will retry');
+  }
+
+  private async approvedDestination(accountId: string, sender: string, amount: bigint): Promise<DepositDestination | null> {
+    const approved = await this.pool.query(
+      `select 1 from starknet.savings_returns where account_id = $1 and wallet_address = $2 and units = $3::numeric
+         and state = 'AUTHORIZED' and expires_at > $4::timestamptz and created_at > $4::timestamptz - make_interval(mins => $5) limit 1`,
+      [accountId, normalizeHex(sender), amount.toString(), this.now(), SAVINGS_APPROVAL_MINUTES],
+    );
+    return approved.rowCount ? 'SAVINGS' : null;
   }
 
   private async fromOwnSavings(accountId: string, txHash: string): Promise<boolean> {
@@ -224,7 +314,9 @@ export class StarknetDepositTracking {
       if (!receipt || receipt.blockNumber === null || !this.accepted(receipt) || receipt.executionStatus !== 'SUCCEEDED' ||
         !hexEquals(receipt.transactionHash, txHash)) throw new Error('Deposit receipt unavailable');
       for (const match of depositMatches(receipt, account, this.config, mode)) {
-        const row = await this.record(account.id, txHash, match.sender, mode, match.amount, false);
+        const row = await this.record(account.id, txHash, match.sender, mode, match.amount, false, this.pool, null,
+          mode === 'PUBLIC_ONLY' ? await this.approvedDestination(account.id, match.sender, match.amount) : null);
+        if (row.inserted) await this.announceDetected(row, account);
         await this.process(row, account, receipt);
       }
     });
@@ -268,7 +360,9 @@ export class StarknetDepositTracking {
       ? depositMatches(receipt, account, this.config, row.mode)
         .find((entry) => hexEquals(entry.sender, row.sender) && entry.amount.toString() === row.amount_units)
       : undefined;
-    const error = match ? null : receipt?.finalityStatus === 'REJECTED' ? 'TRANSACTION_REJECTED'
+    const dropped = receipt === null && row.submitted_at === null && !completed && row.block_number === null &&
+      this.now().getTime() - row.detected_at.getTime() >= DROPPED_AFTER_MS;
+    const error = match ? null : dropped ? DEPOSIT_DROPPED : receipt?.finalityStatus === 'REJECTED' ? 'TRANSACTION_REJECTED'
       : accepted ? receipt.executionStatus === 'REVERTED' ? 'TRANSACTION_REVERTED' : 'DEPOSIT_EVENT_MISMATCH' : null;
     const blockHash = accepted ? receipt.blockHash ?? null : null;
     const blockNumber = accepted ? receipt.blockNumber : null;

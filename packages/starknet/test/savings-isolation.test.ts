@@ -269,6 +269,36 @@ describePg('Public and Savings deposits stay apart', () => {
     expect(await returnState(back)).toBe('QUEUED');
   });
 
+  test('adding the same amount again is not sent back because of an earlier add', async () => {
+    const first = await arrive(2_000_000n, 'SAVINGS', WALLET, 480);
+    await admin.query("update starknet.deposit_tracking set detected_at = now() - interval '8 hours' where id = $1", [first]);
+    await shield(2_000_000n, 'SUBMITTED', true);
+    await admin.query('update starknet.accounts set public_balance_units = 0, last_synced_block = 200 where id = $1', [account]);
+    const approval = await authorize(2_000_000n);
+    const second = await arrive(2_000_000n, 'SAVINGS');
+    await returns.run();
+    expect(await returnState(approval)).toBe('AUTHORIZED');
+    expect(queued).toEqual([]);
+
+    await admin.query("update starknet.deposit_tracking set completed_at = now() - interval '6 minutes' where id = $1", [second]);
+    await returns.run();
+    expect(await returnState(approval)).toBe('QUEUED');
+    expect((await admin.query('select deposit_id from starknet.savings_returns where id = $1', [approval])).rows[0].deposit_id).toBe(second);
+  });
+
+  test('the balance sync can read what it needs to pick a block, and no amounts', async () => {
+    const c = await admin.connect();
+    try {
+      await c.query('begin');
+      await c.query('set local role obiba_savings_indexer');
+      await c.query('select max(settled_block) from starknet.strk20_ledger_entries where account_id = $1', [account]);
+      await expect(c.query('select units from starknet.strk20_ledger_entries')).rejects.toThrow('permission denied');
+    } finally {
+      await c.query('rollback');
+      c.release();
+    }
+  });
+
   test('a return only follows a deposit from the same wallet and amount', async () => {
     const other = await authorize(200_000n, '0x' + 'd'.repeat(62));
     const amount = await authorize(300_000n);

@@ -35,6 +35,7 @@ export const SELECTORS: Record<string, string> = {
   get_recovery_state: '0x27fa6334be51e44944299d348c09b41cb791f72f82632aeb1b7629934595852',
   get_policy: '0x2767188d976e9b6f1e6f5701f04e03036b583bab5f6c998db9b570bec9adf14',
   is_outside_nonce_used: '0x2f0094a49359ee6b84d7181f4ce5208c23f55713b594180882ef0db106c496f',
+  is_nonce_used: '0x2169704a12e46dc0d073597da914bd11abd2f553deb61344f5b569399285b5e',
   account_class: '0x4bb650911e6bb7c0303bd5933f074d9568dfbe5732df5f19a668058afd3b',
   is_disclosure_valid: '0x25f7978a0e9cd34db3202aef5fe64bb8c6cf730051a6512fbccdf6b88017c0b',
   get_disclosure: '0x38d5f89448d6c303e59897efccd39b60cabc3eabd7353d44bf28e8888ec9456',

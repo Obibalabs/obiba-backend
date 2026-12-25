@@ -12,7 +12,7 @@ import { FastNearTxIndex, KmsSigner, LocalSigner, NearRpc, RedisNonceSource, Sto
 import { base58 } from '@scure/base';
 import type { WorkerConfig } from './config';
 import { DepositPoller, OutboxDispatcher, Provisioner, Reconciler, Relayer, type Budget } from './core';
-import { DepositRouteRegistry, EvmRpc, MAINNET_DESTINATIONS, OneClickClient, OneClickRoutingProvider, SettlementVerifiers, STELLAR_PASSPHRASES, StellarMemoDepositAdapter, TIDEPOOL_NEAR_USDC, TidepoolCatalog, originsFor, parseDestinations, walletOrigins, TESTNET_SETTLEMENT_URLS, payoutNetwork, routedPayoutNetwork, settlementVerifierFor } from '@obiba/intents';
+import { CONSOLIDATION_NETWORKS, ConsolidationQuoter, DepositRouteRegistry, EvmRpc, MAINNET_DESTINATIONS, OneClickClient, OneClickRoutingProvider, SettlementVerifiers, STELLAR_PASSPHRASES, StellarMemoDepositAdapter, TIDEPOOL_NEAR_USDC, TidepoolCatalog, originsFor, parseDestinations, walletOrigins, TESTNET_SETTLEMENT_URLS, payoutNetwork, routedPayoutNetwork, settlementVerifierFor, stellarVerifier } from '@obiba/intents';
 import { EvmSourceWatcher, JsonRpcEvm, type WatchedNetwork } from './evm-watcher';
 import { InvoicePaymentTracker, SandboxSettler, WithdrawalTracker } from './tracking';
 import { RecoveryRunner } from './recovery';
@@ -35,11 +35,13 @@ import {
   starknetNetworkForChainId,
 } from '@obiba/starknet-service';
 import { StarknetWorkerLoop, type SettledDraw } from './starknet-loop';
-import type { SettledDeposit, SettledSavingsAdd } from '@obiba/starknet-service';
+import type { DetectedDeposit, SettledDeposit, SettledSavingsAdd } from '@obiba/starknet-service';
 import { Strk20WorkerLoop } from './strk20-loop';
 import { DEFAULT_SEPOLIA_USDC, RpcStarknetWithdrawalChain, StarknetWithdrawalWorker } from './starknet-withdrawals';
 import { PayrollIntentsQuoter } from './payroll-intents';
 import { WithdrawalOrderWorker } from './withdrawal-orders';
+import { RpcConsolidationSource } from './consolidation-chain';
+import { WithdrawalConsolidations } from './consolidations';
 
 const STARKNET_ASSET_DECIMALS = 6;
 const STARKNET_DEPOSIT_METHOD = 'Direct transfer on Starknet';
@@ -118,6 +120,7 @@ export class WorkerRuntime {
   private readonly depositRoutes: DepositRouteRunner | null;
   private starknetDepositTimer: NodeJS.Timeout | null = null;
   private starknetDepositRecoveryTimer: NodeJS.Timeout | null = null;
+  private starknetDepositScanTimer: NodeJS.Timeout | null = null;
   private starknetProvisioningTimer: NodeJS.Timeout | null = null;
   private starknetTimer: NodeJS.Timeout | null = null;
   private readonly starknetSubmitter: AccountRelayerSubmitter | null;
@@ -129,6 +132,8 @@ export class WorkerRuntime {
   private readonly settlementVerifiers: SettlementVerifiers;
   private readonly withdrawalOrders: WithdrawalOrderWorker;
   private withdrawalOrderTimer: NodeJS.Timeout | null = null;
+  private readonly consolidations: WithdrawalConsolidations | null;
+  private consolidationTimer: NodeJS.Timeout | null = null;
   private readonly pruner: PayPruner;
 
   constructor(private readonly cfg: WorkerConfig) {
@@ -409,6 +414,7 @@ export class WorkerRuntime {
             (settled) => this.announceStarknetDeposit(settled),
             (settled) => this.announceNetworkDraw(settled),
             (settled) => this.announceSavingsAdd(settled), (queued) => this.announceSavingsReturn(queued),
+            (detected) => this.announceDetectedDeposit(detected),
           )
         : null;
     if (cfg.STARKNET_PROVISIONING_CLASS_HASH && !this.starknetLoop?.provisioning) {
@@ -486,6 +492,7 @@ export class WorkerRuntime {
         }
       },
     });
+    this.consolidations = this.buildConsolidations(oneclick);
     this.payrollIntentsQuoter = cfg.STELLAR_ROUTING_USDC_ASSET
       ? new PayrollIntentsQuoter(this.pool, oneclick, this.log, {
           originAsset: cfg.STELLAR_ROUTING_USDC_ASSET,
@@ -500,6 +507,48 @@ export class WorkerRuntime {
           },
         })
       : null;
+  }
+
+  private buildConsolidations(oneclick: OneClickClient): WithdrawalConsolidations | null {
+    const cfg = this.cfg;
+    const network = cfg.STELLAR_WITHDRAW_NETWORK;
+    if (cfg.WITHDRAWAL_CONSOLIDATION !== 'on' || !network || !this.stellarWithdrawals || !this.starknetSubmitter || !cfg.STARKNET_FUNDER_ADDRESS ||
+        !cfg.STARKNET_RPC_URL || !cfg.STELLAR_WITHDRAW_RPC_URL || !cfg.STELLAR_WITHDRAW_ASSET || !cfg.STELLAR_WITHDRAW_SIGNER_SECRET) return null;
+    const net = CONSOLIDATION_NETWORKS[network];
+    if (starknetNetworkForChainId(cfg.STARKNET_CHAIN_ID ?? STARKNET_SEPOLIA_CHAIN_ID) !== net.destinationNetwork) throw new Error('Withdrawal networks do not match');
+    const signer = Keypair.fromSecret(cfg.STELLAR_WITHDRAW_SIGNER_SECRET);
+    if (cfg.STELLAR_SETTLEMENT_CUSTODY_ADDRESS && cfg.STELLAR_SETTLEMENT_CUSTODY_ADDRESS !== signer.publicKey()) return null;
+    const heldIssuer = cfg.STELLAR_WITHDRAW_ASSET.slice(5);
+    const horizonUrl = cfg.STELLAR_HORIZON_URL ?? (network === 'mainnet' ? 'https://horizon.stellar.org' : 'https://horizon-testnet.stellar.org');
+    const verifier = stellarVerifier(net.sourceNetwork, horizonUrl);
+    const starknet = new RpcStarknetClient(cfg.STARKNET_RPC_URL);
+    return new WithdrawalConsolidations(
+      this.pool,
+      new RpcConsolidationSource(new stellarRpc.Server(cfg.STELLAR_WITHDRAW_RPC_URL, { allowHttp: cfg.STELLAR_WITHDRAW_RPC_URL.startsWith('http://') }), network, net, heldIssuer, signer),
+      this.log,
+      {
+        net, horizonUrl, starknet, readers: [starknet], route: oneclick, submitter: this.starknetSubmitter, publisher: this.redis,
+        quoter: new ConsolidationQuoter(net, new OneClickRoutingProvider(oneclick, { isTestnet: network !== 'mainnet', quotePublicKey: cfg.ONECLICK_QUOTE_PUBLIC_KEY! }), {
+          horizonUrl, heldIssuer, heldAssetId: cfg.STELLAR_ROUTING_USDC_ASSET ?? null,
+        }),
+        deliveredNative: (hashes, minimum) => verifier.verify({
+          hashes, network: net.sourceNetwork, token: null, issuer: null, symbol: 'XLM', native: true, recipient: signer.publicKey(), minAmount: minimum, confirmations: 1,
+        }),
+        token: cfg.STARKNET_USDC_CONTRACT ?? DEFAULT_SEPOLIA_USDC, recipient: cfg.STARKNET_FUNDER_ADDRESS,
+        paused: async () => {
+          try {
+            return (await this.redis.exists(killSwitchKey('withdrawals'), killSwitchKey('stellar_withdrawals'))) > 0;
+          } catch {
+            return true;
+          }
+        },
+      },
+    );
+  }
+
+  private async announceDetectedDeposit(detected: DetectedDeposit): Promise<void> {
+    await publishUserEvents(this.redis, [{ uid: detected.ownerUid, kind: 'deposit', id: detected.depositId, status: 'DETECTED' }])
+      .catch(() => this.log.warn('Deposit detection notice failed'));
   }
 
   private async announceStarknetDeposit(settled: SettledDeposit): Promise<void> {
@@ -756,9 +805,14 @@ export class WorkerRuntime {
       };
       const check = () => void runDepositCheck('lock:starknet-deposits', () => deposits.runPending());
       const recover = () => void runDepositCheck('lock:starknet-deposit-recovery', () => deposits.recoverMissed());
+      const scan = () => void runDepositCheck('lock:starknet-deposit-scan', async () => {
+        await deposits.scanIncoming();
+      });
       this.starknetDepositTimer = setInterval(check, 2_000);
+      this.starknetDepositScanTimer = setInterval(scan, 3_000);
       this.starknetDepositRecoveryTimer = setInterval(recover, 30_000);
       check();
+      scan();
       recover();
     }
     const provisioning = this.starknetLoop?.provisioning;
@@ -804,6 +858,23 @@ export class WorkerRuntime {
       }
     };
     this.withdrawalOrderTimer = setInterval(() => void withdrawalOrderTick(), 5_000);
+    const consolidationTick = async () => {
+      try {
+        const leader = await this.redis.set('lock:withdrawal-consolidations', process.pid.toString(), 'PX', 120_000, 'NX');
+        if (leader !== 'OK') return;
+        try {
+          await this.consolidations!.run();
+        } finally {
+          await this.redis.del('lock:withdrawal-consolidations');
+        }
+      } catch (err) {
+        this.log.error({ err: (err as Error).message.slice(0, 120) }, 'withdrawal consolidations failed');
+      }
+    };
+    if (this.consolidations) {
+      this.consolidationTimer = setInterval(() => void consolidationTick(), 4_000);
+      void consolidationTick();
+    }
     void withdrawalOrderTick();
     if (this.starknetLoop || this.starknetWithdrawals || this.payrollIntentsQuoter) {
       if (this.starknetSubmitter) {
@@ -840,10 +911,12 @@ export class WorkerRuntime {
     if (this.pruneTimer) clearInterval(this.pruneTimer);
     if (this.stellarWithdrawTimer) clearInterval(this.stellarWithdrawTimer);
     if (this.withdrawalOrderTimer) clearInterval(this.withdrawalOrderTimer);
+    if (this.consolidationTimer) clearInterval(this.consolidationTimer);
     if (this.depositRouteTimer) clearInterval(this.depositRouteTimer);
     if (this.starknetTimer) clearInterval(this.starknetTimer);
     if (this.strk20Timer) clearInterval(this.strk20Timer);
     if (this.starknetDepositTimer) clearInterval(this.starknetDepositTimer);
+    if (this.starknetDepositScanTimer) clearInterval(this.starknetDepositScanTimer);
     if (this.starknetDepositRecoveryTimer) clearInterval(this.starknetDepositRecoveryTimer);
     if (this.starknetProvisioningTimer) clearInterval(this.starknetProvisioningTimer);
     await Promise.allSettled([this.worker?.close(), this.mailWorker?.close()]);

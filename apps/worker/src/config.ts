@@ -67,7 +67,7 @@ const Schema = z
     SOLANA_RPC_URL: z.string().url().optional(),
     STELLAR_HORIZON_URL: z.string().url().optional(),
     STELLAR_DEPOSIT_ROUTES: z.enum(['off', 'testnet', 'mainnet']).default('off'),
-    STELLAR_DEPOSIT_ROUTES_INTERVAL_MS: z.coerce.number().int().min(3_000).max(300_000).default(10_000),
+    STELLAR_DEPOSIT_ROUTES_INTERVAL_MS: z.coerce.number().int().min(3_000).max(300_000).default(4_000),
     STELLAR_SETTLEMENT_CUSTODY_ADDRESS: z.string().regex(/^G[A-Z2-7]{55}$/).optional(),
     STELLAR_USDC_ISSUER: z.string().regex(/^G[A-Z2-7]{55}$/).optional(),
     STELLAR_WITHDRAW_RPC_URL: z.string().url().optional(),
@@ -76,6 +76,7 @@ const Schema = z
     STELLAR_WITHDRAW_ROUTE_ASSET: z.string().regex(/^USDC:G[A-Z2-7]{55}$/).optional(),
     STELLAR_WITHDRAW_SIGNER_SECRET: z.string().regex(/^S[A-Z2-7]{55}$/).optional(),
     STELLAR_WITHDRAW_SOURCE_SECRET: z.string().regex(/^S[A-Z2-7]{55}$/).optional(),
+    WITHDRAWAL_CONSOLIDATION: z.enum(['off', 'on']).default('off'),
     STELLAR_WITHDRAW_INTERVAL_MS: z.coerce.number().int().min(2_000).max(300_000).default(6_000),
     STARKNET_RPC_URL: z.string().url().optional(),
     STARKNET_CHAIN_ID: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
@@ -151,6 +152,7 @@ const Schema = z
     const withdraw = [c.STELLAR_WITHDRAW_RPC_URL, c.STELLAR_WITHDRAW_NETWORK, c.STELLAR_WITHDRAW_ASSET, c.STELLAR_WITHDRAW_SIGNER_SECRET, c.STELLAR_WITHDRAW_SOURCE_SECRET];
     if (withdraw.some(Boolean) && !withdraw.every(Boolean)) fail('Stellar withdrawals need RPC URL, network, asset, signer and source together');
     if (c.STELLAR_WITHDRAW_SIGNER_SECRET && c.STELLAR_WITHDRAW_SIGNER_SECRET === c.STELLAR_WITHDRAW_SOURCE_SECRET) fail('Stellar withdrawals need a separate source account so they never share a sequence with shielding');
+    if (c.WITHDRAWAL_CONSOLIDATION === 'on' && (!c.STELLAR_WITHDRAW_NETWORK || !c.STARKNET_FUNDER_ADDRESS || !c.ONECLICK_QUOTE_PUBLIC_KEY)) fail('Withdrawal consolidation needs Stellar and Starknet payouts and a quote key');
     if (c.STELLAR_WITHDRAW_NETWORK === 'mainnet' && c.NEAR_NETWORK !== 'mainnet') fail('Stellar mainnet withdrawals need a mainnet deployment');
     if (c.STELLAR_WITHDRAW_RPC_URL && c.NODE_ENV === 'production' && !c.STELLAR_WITHDRAW_RPC_URL.startsWith('https://')) fail('STELLAR_WITHDRAW_RPC_URL must be https');
     if (c.STELLAR_DEPOSIT_ROUTES !== 'off' && (!c.STELLAR_HORIZON_URL || !c.STELLAR_SETTLEMENT_CUSTODY_ADDRESS || !c.STELLAR_USDC_ISSUER)) fail('Stellar deposit routes need STELLAR_HORIZON_URL, STELLAR_SETTLEMENT_CUSTODY_ADDRESS and STELLAR_USDC_ISSUER');
