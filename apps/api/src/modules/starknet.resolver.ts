@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { Args, Context, Field, ID, InputType, Int, Mutation, ObjectType, Query, Resolver } from '@nestjs/graphql';
 import type { Pool } from 'pg';
 import { withUserTx } from '@obiba/db';
+import { isHexId } from '@obiba/domain';
 import {
   hexEquals, RpcStarknetClient, savingsKeyAuthorization, savingsOperationSignature, savingsWebAuthnSignature,
   newSavingsReturnNonce, noteSavingsAdd, saveSavingsReturn, savingsReturnAuthorization, savingsReturnPayload, SAVINGS_RETURN_WINDOW_SECONDS,
@@ -294,6 +295,7 @@ export class Strk20OperationInput {
   @Field() maxGasFee!: string;
   @Field() maxPoolFee!: string;
   @Field(() => ID, { nullable: true }) recipientAccountId?: string;
+  @Field(() => ID, { nullable: true }) moneyRequestId?: string | null;
 }
 
 @ObjectType()
@@ -914,6 +916,14 @@ export class StarknetResolver {
       }
     }
     if (direction !== 'SHIELD') await withUserTx(this.pool, uid, (client) => requireSavingsSpending(client, account.id));
+    const moneyRequestId = input.moneyRequestId ?? null;
+    if (moneyRequestId !== null) {
+      if (direction !== 'TRANSFER' || !isHexId(moneyRequestId)) throw appError('BAD_INPUT', 'moneyRequestId');
+      const { rows } = await withUserTx(this.pool, uid, (client) => client.query<{ ok: boolean }>(
+        'select ops.savings_request_payable($1, $2, $3) as ok', [moneyRequestId, input.recipientAccountId, input.amountUnits],
+      ));
+      if (rows[0]?.ok !== true) throw appError('CONFLICT', 'moneyRequestId');
+    }
     const prepared = await this.strk20Agent().prepare({
       uid,
       accountId: account.id,
@@ -924,6 +934,12 @@ export class StarknetResolver {
       maxPoolFee: BigInt(input.maxPoolFee),
       recipientId: input.recipientAccountId,
     });
+    if (moneyRequestId !== null) {
+      const { rows } = await withUserTx(this.pool, uid, (client) => client.query<{ ok: boolean }>(
+        'select ops.begin_savings_request_payment($1, $2) as ok', [moneyRequestId, prepared.operationId],
+      ));
+      if (rows[0]?.ok !== true) throw appError('CONFLICT', 'moneyRequestId');
+    }
     await this.audit.record({
       actor: uid, action: 'starknet.strk20.prepare', target: account.id, outcome: 'ALLOWED',
       details: { direction, operationId: prepared.operationId },

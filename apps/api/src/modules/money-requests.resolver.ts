@@ -29,6 +29,7 @@ interface RequestRow {
   updated_at: Date;
   permission: string;
   earlier_requests: number;
+  privacy: string | null;
 }
 
 interface FactsRow {
@@ -44,6 +45,7 @@ interface FactsRow {
 }
 
 const DECISIONS = new Set(['ALLOW', 'ALLOW_ONCE', 'BLOCK']);
+const PRIVACY = new Set(['CONFIDENTIAL', 'PUBLIC']);
 const CONTACT_ID = /^[pb][1-9]\d{0,17}$/;
 
 const LURE = /(https?:|www\.|\.(com|net|org|io|gh|me|ly|xyz|app)\b|@[a-z0-9-]+\.|(?:\+?233|0)[\s-]?\d{2}[\s-]?\d{3}[\s-]?\d{4}|\d{9,})/i;
@@ -103,6 +105,7 @@ function view(r: RequestRow): MoneyRequestView {
     updatedAt: new Date(r.updated_at).toISOString(),
     permission: r.permission,
     earlierRequests: r.earlier_requests,
+    privacy: r.privacy,
   };
 }
 
@@ -132,6 +135,8 @@ export class MoneyRequestsResolver {
     const units = amount(input.amount, USDC_DECIMALS, UNCAPPED_USD);
     const note = input.note == null || input.note.trim() === '' ? null : parse(reference, input.note.trim().replace(/\s+/g, ' '), 'note');
     if (note !== null && LURE.test(note)) throw appError('BAD_INPUT', 'note');
+    const privacy = input.privacy ?? null;
+    if (privacy !== null && !PRIVACY.has(privacy)) throw appError('BAD_INPUT', 'privacy');
     const requestId = newHexId();
     const created = await withUserTx(this.pool, uid, async (c) => {
       await activeAccount(c, uid);
@@ -140,7 +145,7 @@ export class MoneyRequestsResolver {
       if (payer.uid === uid) throw appError('BAD_INPUT', 'toHandle');
       await c.query('savepoint create_request');
       try {
-        await c.query('select ops.create_money_request($1, $2, $3, $4)', [requestId, payer.uid, units.toString(), note]);
+        await c.query('select ops.create_money_request($1, $2, $3, $4, $5)', [requestId, payer.uid, units.toString(), note, privacy]);
       } catch (err) {
         const hit = (err as { code?: string }).code === '23505' ? LIMITS.REQUEST_PENDING : LIMITS[dbMessage(err)];
         if (!hit) throw err;

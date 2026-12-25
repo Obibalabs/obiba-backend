@@ -202,6 +202,7 @@ export class CreateMoneyRequestInput {
   @Field() toHandle!: string;
   @Field() amount!: string;
   @Field(() => String, { nullable: true }) note?: string | null;
+  @Field(() => String, { nullable: true }) privacy?: string | null;
 }
 
 @ObjectType()
@@ -219,6 +220,7 @@ export class MoneyRequestView {
   @Field() updatedAt!: string;
   @Field() permission!: string;
   @Field(() => Int) earlierRequests!: number;
+  @Field(() => String, { nullable: true }) privacy!: string | null;
 }
 
 @ObjectType()

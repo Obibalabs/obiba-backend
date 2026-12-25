@@ -201,12 +201,13 @@ export class PersonalMoneyResolver {
 
   private async payee(c: PoolClient, uid: string, input: PersonalPaymentInput): Promise<Payee> {
     if (input.requestId != null) {
-      const r = await c.query<{ requester_uid: string; requester_account: string; amount: string }>(
-        'select requester_uid, requester_account, amount::text from ops.money_requests where request_id = $1 and payer_uid = $2',
+      const r = await c.query<{ requester_uid: string; requester_account: string; amount: string; privacy: string | null }>(
+        'select requester_uid, requester_account, amount::text, privacy from ops.money_requests where request_id = $1 and payer_uid = $2',
         [input.requestId, uid],
       );
       const row = r.rows[0];
       if (!row) throw appError('NOT_FOUND', 'requestId');
+      if (row.privacy === 'CONFIDENTIAL') throw appError('CONFLICT', 'privacy');
       if (row.amount !== input.amount) throw appError('BAD_INPUT', 'amount');
       const p = await c.query<{ display_name: string; handle: string | null }>('select display_name, handle from ops.resolve_recipient_by_account($1)', [row.requester_account]);
       return { uid: row.requester_uid, name: p.rows[0]?.display_name ?? null, handle: p.rows[0]?.handle ?? null };

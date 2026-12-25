@@ -443,6 +443,7 @@ input CreateInvoiceInput {
 input CreateMoneyRequestInput {
   amount: String!
   note: String
+  privacy: String
   toHandle: String!
 }
 
@@ -795,6 +796,7 @@ type MoneyRequestView {
   note: String
   paying: Boolean!
   permission: String!
+  privacy: String
   requestId: ID!
   status: String!
   updatedAt: String!
@@ -2699,6 +2701,7 @@ input Strk20OperationInput {
   direction: String!
   maxGasFee: String!
   maxPoolFee: String!
+  moneyRequestId: ID
   recipientAccountId: ID
   requestKey: String!
 }
