@@ -21,6 +21,7 @@ import { STELLAR_SAVINGS_PROVIDER_ID } from './savings/stellar.provider';
 import { STRK20_SAVINGS_PROVIDER_ID } from './savings/strk20.provider';
 import { StarknetBackendService } from './starknet.service';
 import { withdrawalDestinations } from './withdrawals.resolver';
+import { requireSavingsSpending, savingsSpendingHeld } from '../security/savings-hold';
 
 export const VERIFIABLE_NETWORKS_KEY = 'withdrawals:verifiable-networks';
 export const PLAN_TTL_SECONDS = 90;
@@ -242,7 +243,7 @@ export class WithdrawalOrders {
       ? (await c.query<{ account_id: string; smart_account_address: string; free_units: string }>(
           'select account_id, smart_account_address, free_units from ops.my_network_accounts() limit 1')).rows[0] ?? null
       : null;
-    const passkey = own
+    const passkey = own && !(await savingsSpendingHeld(c, own.account_id))
       ? (await c.query<{ credential_id: string }>('select credential_id from starknet.savings_passkey($1)', [own.account_id])).rows[0] ?? null
       : null;
     const ledger = BigInt(row.available);
@@ -423,6 +424,9 @@ export class WithdrawalOrders {
       const float = await this.floats(c);
       const networks = await this.networks(float);
       const main = await this.publicState(c, float, input.sourceKind === 'PUBLIC' ? input.sourceAccountId : null);
+      for (const { account: from } of held) {
+        if (from.providerId === STRK20_SAVINGS_PROVIDER_ID && from.accountRef) await requireSavingsSpending(c, from.accountRef);
+      }
       return { float, networks, main };
     });
     const listed = read.networks.flatMap((n) => n.assets).find((a) => a.key === input.assetKey);

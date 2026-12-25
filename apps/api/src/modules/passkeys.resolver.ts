@@ -25,7 +25,6 @@ const GUARDIAN_SIG = /^[A-Za-z0-9+/]{86}==$/;
 const NONCE = /^\d{1,20}$/;
 const IN_FLIGHT_MINUTES = 30;
 const COOLING_OFF_HOURS = 24;
-const ONBOARDING_MINUTES = 60;
 const USABLE = USABLE_PASSKEY;
 const PURPOSES = new Set(['enrol', 'remove']);
 
@@ -210,7 +209,7 @@ export class PasskeysResolver {
     if (!IV.test(input.iv)) throw appError('BAD_INPUT', 'iv');
     const response = parseResponse<RegistrationResponseJSON>(input.responseJson);
     const idToken = bearer(req);
-    const approved = (await this.requireApproval(req, uid, 'enrol', null, input.approvalJson ?? null)) || (await this.onboarding(uid));
+    const approved = (await this.requireApproval(req, uid, 'enrol', null, input.approvalJson ?? null)) || (await this.firstPasskey(uid));
     const passkey = await this.webauthn.verifyRegistration(uid, response);
     const name = label(input.label);
     const call = await this.store(uid, async (c, accountId) => {
@@ -346,15 +345,14 @@ export class PasskeysResolver {
     return r.rows;
   }
 
-  private async onboarding(uid: string): Promise<boolean> {
+  private async firstPasskey(uid: string): Promise<boolean> {
     const r = await withUserTx(this.pool, uid, (c) =>
       c.query(
         `select 1 from chain.accounts a
-          where a.uid = $1 and a.status = 'active' and a.created_at > now() - make_interval(mins => $2)
-            and (select count(*) from identity.devices d where d.uid = $1 and d.kind = 'browser' and d.status <> 'revoked') = 1
-            and exists (select 1 from identity.devices d where d.uid = $1 and d.initial and d.status = 'active')
-            and not exists (select 1 from identity.passkeys p where p.uid = $1 and p.status <> 'revoked')`,
-        [uid, ONBOARDING_MINUTES],
+          where a.uid = $1 and a.status = 'active'
+            and not exists (select 1 from identity.passkeys p where p.uid = $1 and p.activated_at is not null)
+            and not exists (select 1 from ops.recoveries r where r.uid = $1 and r.status = 'COMPLETED')`,
+        [uid],
       ),
     );
     return (r.rowCount ?? 0) > 0;

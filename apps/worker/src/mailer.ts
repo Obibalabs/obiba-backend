@@ -203,7 +203,7 @@ export const EMAIL_TEMPLATES: Record<string, { subject: string; body: (appOrigin
   },
   PASSKEY_ADDED: {
     subject: 'Obiba: passkey saved',
-    body: (o) => `A passkey was saved for your Obiba account. Unless an existing passkey approved it, it can be used to sign in 24 hours from now.\n\nIf you did not do this, open Obiba on any of your devices now, remove the passkey in Settings and change your password.\n\n${o}/settings#security`,
+    body: (o) => `A passkey was saved for your Obiba account. You can sign in with it now. If it replaced an earlier passkey without that passkey's approval, sending money is limited for 24 hours.\n\nIf you did not do this, open Obiba on any of your devices now, remove the passkey in Settings and change your password.\n\n${o}/settings#security`,
   },
   PASSKEY_REMOVED: {
     subject: 'Obiba: passkey removed',

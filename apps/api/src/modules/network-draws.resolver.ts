@@ -21,6 +21,7 @@ import { PG_POOL, REDIS } from '../infra/tokens';
 import { RateLimit } from '../security/decorators';
 import { identityOf, type ObibaRequest } from '../security/request';
 import { StarknetBackendService } from './starknet.service';
+import { requireSavingsSpending } from '../security/savings-hold';
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PREPARE_WINDOW_SECONDS = 900;
@@ -237,6 +238,7 @@ export class NetworkDrawsResolver {
         await c.query<{ credential_id: string }>('select credential_id from starknet.savings_passkey($1)', [account.account_id])
       ).rows[0];
       if (!passkey) throw appError('NOT_FOUND', 'passkey');
+      await requireSavingsSpending(c, account.account_id);
       return { account, custody, units: requested, credentialId: passkey.credential_id };
     });
     const expires = Math.floor(Date.now() / 1000) + PREPARE_WINDOW_SECONDS;
@@ -291,6 +293,7 @@ export class NetworkDrawsResolver {
         )
       ).rows[0];
       if (!row) throw appError('NOT_FOUND', 'accountId');
+      await requireSavingsSpending(c, input.accountId);
       const custody = await this.custodyAddress(c);
       return { address: row.smart_account_address, custody };
     });

@@ -64,8 +64,8 @@ describePg('Starknet account provisioning on PostgreSQL', () => {
     const signer = 'ed25519:' + ('a'.repeat(11) + randomUUID().replaceAll('-', '').replaceAll('0', '1'));
     await admin.query("insert into identity.devices (uid, public_key, status) values ($1, $2, 'active')", [uid, signer]);
     await admin.query(
-      `insert into identity.passkeys (uid, credential_id, public_key, device_public_key, status, wrapped_key, wrap_iv, prf_salt)
-       values ($1, $2, $3, $4, 'active', $5, $6, $7)`,
+      `insert into identity.passkeys (uid, credential_id, public_key, device_public_key, status, wrapped_key, wrap_iv, prf_salt, usable_at)
+       values ($1, $2, $3, $4, 'active', $5, $6, $7, now() + interval '23 hours')`,
       [uid, randomUUID(), Buffer.from(isoCBOR.encode(point)).toString('base64url'), signer, 'a'.repeat(64), 'a'.repeat(16), 'a'.repeat(43)],
     );
 

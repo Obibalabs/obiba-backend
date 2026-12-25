@@ -25,6 +25,7 @@ import { withUserTx } from '@obiba/db';
 import type { AppConfig } from '../../config';
 import { classifyRecipient } from '../recipients';
 import type { StarknetBackendService } from '../starknet.service';
+import { requireSavingsSpending } from '../../security/savings-hold';
 
 export const STRK20_SAVINGS_PROVIDER_ID = 'starknet-strk20';
 export const STRK20_SAVINGS_DEVICE_FLOW = 'strk20-v1';
@@ -401,6 +402,9 @@ export class Strk20SavingsProvider implements ConfidentialSavingsProvider {
     account: SavingsAccountDescriptor,
     request: SavingsOperationRequest,
   ): Promise<SavingsOperationHandle> {
+    if (request.verb !== 'ADD' && ctx.scope === 'PERSONAL') {
+      await withUserTx(this.pool, ctx.uid, (client) => requireSavingsSpending(client, account.accountRef!));
+    }
     const prepared = await this.agent().prepare({
       uid: ctx.uid,
       accountId: account.accountRef!,

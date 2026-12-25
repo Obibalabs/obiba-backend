@@ -24,6 +24,7 @@ import { identityOf, type ObibaRequest } from '../security/request';
 import { personalDepositAccount } from './incoming/starknet-accounts';
 import { StarknetBackendService } from './starknet.service';
 import { STRK20_FEE_CEILING } from './savings/strk20.provider';
+import { requireSavingsSpending } from '../security/savings-hold';
 
 const EXECUTE_GRACE_MS = 4_000;
 const ALLOWANCE_WAIT_MS = 90_000;
@@ -912,6 +913,7 @@ export class StarknetResolver {
         throw appError('BAD_INPUT', 'recipientAccountId');
       }
     }
+    if (direction !== 'SHIELD') await withUserTx(this.pool, uid, (client) => requireSavingsSpending(client, account.id));
     const prepared = await this.strk20Agent().prepare({
       uid,
       accountId: account.id,

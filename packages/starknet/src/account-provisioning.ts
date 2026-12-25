@@ -130,7 +130,7 @@ export class StarknetAccountProvisioning {
            and (exists (select 1 from identity.passkeys k
                   join identity.devices d on d.public_key = k.device_public_key and d.uid = k.uid and d.status = 'active'
                   where k.uid = p.owner_uid and k.status = 'active'
-                  and (k.usable_at is null or k.usable_at <= $3) and (p.passkey_id is null or k.id = p.passkey_id))
+                  and (p.passkey_id is null or k.id = p.passkey_id))
                 or (p.account_id is null and exists (select 1 from starknet.accounts a where a.owner_uid = p.owner_uid
                   and a.account_class = 'PERSONAL' and a.asset_contract = p.asset_contract)))
          order by p.next_attempt_at, p.owner_uid limit 5`,
@@ -169,10 +169,10 @@ export class StarknetAccountProvisioning {
       const credentials = await db.query<Credential>(
         `select k.id, k.public_key from identity.passkeys k
          join identity.devices d on d.public_key = k.device_public_key and d.uid = k.uid and d.status = 'active'
-         where k.uid = $1 and k.status = 'active' and (k.usable_at is null or k.usable_at <= $2)
-           and ($3::uuid is null or k.id = $3)
+         where k.uid = $1 and k.status = 'active'
+           and ($2::uuid is null or k.id = $2)
          order by k.created_at, k.id`,
-        [job.owner_uid, this.now(), job.passkey_id],
+        [job.owner_uid, job.passkey_id],
       );
       const passkey = credentials.rows.map((row) => readPasskey(row, this.rpIdHash)).find((key) => key !== null);
       if (!passkey) {
