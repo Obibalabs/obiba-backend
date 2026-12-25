@@ -111,6 +111,7 @@ export class WorkerRuntime {
   private watchTimer: NodeJS.Timeout | null = null;
   private trackTimer: NodeJS.Timeout | null = null;
   private reconcileTimer: NodeJS.Timeout | null = null;
+  private callSweepTimer: NodeJS.Timeout | null = null;
   private sourceWatchTimer: NodeJS.Timeout | null = null;
   private depositTimer: NodeJS.Timeout | null = null;
   private pruneTimer: NodeJS.Timeout | null = null;
@@ -743,6 +744,20 @@ export class WorkerRuntime {
         this.log.error({ err: (err as Error).message }, 'reconciliation failed');
       }
     };
+    const sweepCalls = async () => {
+      try {
+        if ((await this.redis.set('lock:account-calls', process.pid.toString(), 'PX', 120_000, 'NX')) !== 'OK') return;
+        try {
+          await this.calls.sweep();
+        } finally {
+          await this.redis.del('lock:account-calls');
+        }
+      } catch (err) {
+        this.log.error({ err: (err as Error).message.slice(0, 120) }, 'account call sweep failed');
+      }
+    };
+    this.callSweepTimer = setInterval(() => void sweepCalls(), 30_000);
+    void sweepCalls();
     this.reconcileTimer = setInterval(() => void safety(), 300_000);
     const watch = async () => {
       try {
@@ -926,6 +941,7 @@ export class WorkerRuntime {
     if (this.depositTimer) clearInterval(this.depositTimer);
     if (this.trackTimer) clearInterval(this.trackTimer);
     if (this.reconcileTimer) clearInterval(this.reconcileTimer);
+    if (this.callSweepTimer) clearInterval(this.callSweepTimer);
     if (this.sourceWatchTimer) clearInterval(this.sourceWatchTimer);
     if (this.watchTimer) clearInterval(this.watchTimer);
     if (this.pruneTimer) clearInterval(this.pruneTimer);

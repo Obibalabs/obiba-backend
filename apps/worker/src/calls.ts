@@ -2,10 +2,12 @@ import type { Pool, PoolClient } from 'pg';
 import { withTx } from '@obiba/db';
 import type { Logger } from 'pino';
 import { publishUserEvents, type EventPublisher } from '@obiba/domain';
-import { DEFAULT_RELAY_METHODS, RpcError, buildSignedTx, checkRelayable, decodeSignedDelegate, isFailure, signedDelegateAction, type FinalTxStatus, type NearRpc, type NonceSource, type Signer, type StorageSponsor } from '@obiba/near';
+import { DEFAULT_RELAY_METHODS, RpcError, buildSignedTx, checkRelayable, decodeSignedDelegate, isFailure, neverIncluded, signedDelegateAction, type FinalTxStatus, type NearRpc, type NonceSource, type Signer, type StorageSponsor } from '@obiba/near';
 import type { Budget } from './core';
 
 const DROPPED_MARGIN_BLOCKS = 100n;
+const UNSENT_SECONDS = 45;
+const ABANDONED_SECONDS = 360;
 
 export interface CallConfig {
   relayerAccount: string;
@@ -27,7 +29,34 @@ export class AccountCallRunner {
     private readonly sponsor: StorageSponsor,
   ) {}
 
+  async sweep(): Promise<number> {
+    const { rows } = await this.pool.query<{ call_id: string }>(
+      "select call_id from ops.account_calls where status = 'SUBMITTED' and updated_at < now() - make_interval(secs => $1) order by updated_at limit 10", [ABANDONED_SECONDS]);
+    let done = 0;
+    for (const { call_id } of rows) {
+      const result = await this.run(call_id).catch((err: Error) => {
+        this.log.warn({ call: call_id, err: err.message.slice(0, 120) }, 'account call still unresolved');
+        return 'skipped' as const;
+      });
+      if (result !== 'skipped') done += 1;
+    }
+    return done;
+  }
+
   async run(callId: string): Promise<'settled' | 'failed' | 'skipped'> {
+    try {
+      return await this.relay(callId);
+    } catch (err) {
+      const unsent = (await this.pool.query<{ uid: string }>(
+        "select uid from ops.account_calls where call_id = $1 and status = 'SUBMITTED' and tx_hash is null and created_at < now() - make_interval(secs => $2)",
+        [callId, UNSENT_SECONDS])).rows[0];
+      if (!unsent) throw err;
+      this.log.error({ call: callId, err: (err as Error).message.slice(0, 120) }, 'account call could not be sent');
+      return this.finish(callId, unsent.uid, 'FAILED', 'relay_unavailable');
+    }
+  }
+
+  private async relay(callId: string, retried = false): Promise<'settled' | 'failed' | 'skipped'> {
     const call = (
       await this.pool.query<{ uid: string; account_id: string; method: string; status: string; signed_delegate: string | null; tx_hash: string | null }>(
         'select uid, account_id, method, status, signed_delegate, tx_hash from ops.account_calls where call_id = $1',
@@ -47,9 +76,10 @@ export class AccountCallRunner {
     try {
       status = await this.rpc.sendTx(tx.signedBase64, 'FINAL');
     } catch (err) {
-      if (err instanceof RpcError && /InvalidNonce|INVALID_TRANSACTION/.test(err.message)) {
+      if (neverIncluded(err)) {
         await this.pool.query("update ops.account_calls set tx_hash = null, updated_at = now() where call_id = $1 and status = 'SUBMITTED'", [callId]);
         await this.nonces.reset(this.cfg.relayerAccount, await this.signer.publicKey());
+        if (!retried) return this.relay(callId, true);
         throw err;
       }
       this.log.warn({ call: callId, tx: tx.hash }, 'account call outcome unknown; retrying by hash');

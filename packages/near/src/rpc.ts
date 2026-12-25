@@ -122,7 +122,8 @@ export class NearRpc {
       }
       if (body.error) {
         const name = body.error.cause?.name ?? body.error.name ?? 'UNKNOWN';
-        throw new RpcError(name, body.error.name === 'HANDLER_ERROR' ? 'handler' : 'rpc', body.error.data);
+        const reason = name === 'INVALID_TRANSACTION' ? invalidReason(body.error.data) : null;
+        throw new RpcError(reason ? `${name}: ${reason}` : name, body.error.name === 'HANDLER_ERROR' ? 'handler' : 'rpc', body.error.data);
       }
       const result = body.result as unknown;
       if (method === 'query' && result !== null && typeof result === 'object' && typeof (result as { error?: unknown }).error === 'string') {
@@ -201,6 +202,16 @@ export class NearRpc {
   async txStatus(txHash: string, senderId: string): Promise<FinalTxStatus> {
     return this.call<FinalTxStatus>('EXPERIMENTAL_tx_status', { tx_hash: txHash, sender_account_id: senderId, wait_until: 'FINAL' });
   }
+}
+
+function invalidReason(data: unknown): string | null {
+  const inner = (data as { TxExecutionError?: { InvalidTxError?: unknown } } | null)?.TxExecutionError?.InvalidTxError;
+  const name = typeof inner === 'string' ? inner : inner !== null && typeof inner === 'object' ? Object.keys(inner)[0] : null;
+  return name && /^[A-Za-z]{3,60}$/.test(name) ? name : null;
+}
+
+export function neverIncluded(err: unknown): boolean {
+  return err instanceof RpcError && /InvalidNonce|INVALID_TRANSACTION/.test(err.message);
 }
 
 export function isFailure(status: FinalTxStatus['status'] | ExecutionOutcome['outcome']['status']): boolean {

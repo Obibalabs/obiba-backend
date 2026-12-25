@@ -1,6 +1,6 @@
 import { actions } from 'near-api-js';
 import type { AccountView, NearRpc } from './rpc';
-import { isFailure } from './rpc';
+import { isFailure, neverIncluded, type FinalTxStatus } from './rpc';
 import { buildSignedTx, type NonceSource } from './tx';
 import type { Signer } from './signer';
 
@@ -40,11 +40,26 @@ export class StorageSponsor {
   ) {}
 
   async ensure(accountId: string, method: string | undefined): Promise<bigint> {
+    try {
+      return await this.topUp(accountId, method);
+    } catch (err) {
+      if (!neverIncluded(err)) throw err;
+      return this.topUp(accountId, method);
+    }
+  }
+
+  private async topUp(accountId: string, method: string | undefined): Promise<bigint> {
     const amount = storageTopUp(await this.rpc.viewAccount(accountId), headroomFor(method));
     if (amount === 0n) return 0n;
     if (amount > MAX_TOP_UP_YOCTO) throw new Error(`storage top-up for ${accountId} exceeds the per-call cap`);
     const tx = await buildSignedTx(this.rpc, this.signer, this.nonces, this.sponsorAccount, accountId, [actions.transfer(amount)]);
-    const status = await this.rpc.sendTx(tx.signedBase64, 'FINAL');
+    let status: FinalTxStatus;
+    try {
+      status = await this.rpc.sendTx(tx.signedBase64, 'EXECUTED_OPTIMISTIC');
+    } catch (err) {
+      if (neverIncluded(err)) await this.nonces.reset(this.sponsorAccount, await this.signer.publicKey());
+      throw err;
+    }
     if (isFailure(status.status)) throw new Error(`storage top-up for ${accountId} failed`);
     return amount;
   }

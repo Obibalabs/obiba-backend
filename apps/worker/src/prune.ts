@@ -1,6 +1,6 @@
 import type { Redis } from 'ioredis';
 import type { Logger } from 'pino';
-import { actions, buildSignedTx, isFailure, YOCTO_PER_BYTE, type NearRpc, type NonceSource, type Signer } from '@obiba/near';
+import { actions, buildSignedTx, isFailure, neverIncluded, YOCTO_PER_BYTE, type NearRpc, type NonceSource, type Signer } from '@obiba/near';
 
 export const PAY_FLOAT_LOW_WATER_YOCTO = 50n * 10n ** 21n;
 export const PRUNE_EVERY_MS = 24 * 60 * 60 * 1000;
@@ -31,7 +31,10 @@ export class PayPruner {
     const last = Number((await this.redis.get(PRUNED_AT_KEY)) ?? 0);
     if (!shouldPrune(float, last, nowMs)) return 'skipped';
     const tx = await buildSignedTx(this.rpc, this.signer, this.nonces, this.relayerAccount, this.payContract, [actions.functionCall('prune', { max: 100 }, PRUNE_GAS, 0n)]);
-    const status = await this.rpc.sendTx(tx.signedBase64, 'FINAL');
+    const status = await this.rpc.sendTx(tx.signedBase64, 'FINAL').catch(async (err: unknown) => {
+      if (neverIncluded(err)) await this.nonces.reset(this.relayerAccount, await this.signer.publicKey());
+      throw err;
+    });
     if (isFailure(status.status)) throw new Error('obiba-pay prune failed');
     await this.redis.set(PRUNED_AT_KEY, String(nowMs));
     const after = payFloat(await this.rpc.viewAccount(this.payContract));
