@@ -65,6 +65,15 @@ export async function nativeNeeded(net: ConsolidationNetwork, horizonUrl: string
 
 export const withMargin = (stroopsNeeded: bigint): bigint => (stroopsNeeded * (10_000n + MARGIN_BPS)) / 10_000n + 1n;
 
+const EXCHANGE_NATIVE_PER_UNIT = 2n;
+
+export async function exchangeBudget(net: ConsolidationNetwork, horizonUrl: string, units: bigint, fetchImpl: Fetch = fetch): Promise<bigint | null> {
+  const needed = await nativeNeeded(net, horizonUrl, units, fetchImpl);
+  if (needed === null) return null;
+  const budget = withMargin(needed);
+  return budget <= units * 10n * EXCHANGE_NATIVE_PER_UNIT ? budget : null;
+}
+
 export interface ConsolidationQuote {
   units: string;
   etaSeconds: number;

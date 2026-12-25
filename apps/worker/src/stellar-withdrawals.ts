@@ -30,17 +30,26 @@ export interface BuildInput {
   stroops: bigint;
   ttlSeconds: number;
   route: WithdrawalRoute;
+  maxNative?: bigint;
+}
+
+export interface PayoutAlternate {
+  issuer: string;
+  budget(units: bigint): Promise<bigint | null>;
 }
 
 export interface WithdrawalChain {
   readonly funder: string;
   readonly routes: WithdrawalRoute[];
   holder(account: string, route: WithdrawalRoute): Promise<HolderState>;
+  alternateHolder?(account: string): Promise<HolderState | null>;
+  alternateBudget?(units: bigint): Promise<bigint | null>;
   build(input: BuildInput): Promise<{ envelope: string; hash: string; validUntil: number }>;
   send(envelope: string): Promise<Sent>;
   status(hash: string): Promise<TxStatus>;
 }
 
+const NATIVE_RESERVE = 500_000_000n;
 const PASSPHRASE = { testnet: 'Test SDF Network ; September 2015', mainnet: 'Public Global Stellar Network ; September 2015' } as const;
 
 export class RpcWithdrawalChain implements WithdrawalChain {
@@ -56,6 +65,7 @@ export class RpcWithdrawalChain implements WithdrawalChain {
     private readonly signer: Keypair,
     private readonly source: Keypair,
     routeAsset: { code: string; issuer: string } | null = null,
+    private readonly alternate: PayoutAlternate | null = null,
   ) {
     this.funder = signer.publicKey();
     this.assets = { direct: new Asset(asset.code, asset.issuer), intents: routeAsset ? new Asset(routeAsset.code, routeAsset.issuer) : null };
@@ -69,10 +79,22 @@ export class RpcWithdrawalChain implements WithdrawalChain {
     return a;
   }
 
-  async holder(account: string, route: WithdrawalRoute): Promise<HolderState> {
+  holder(account: string, route: WithdrawalRoute): Promise<HolderState> {
+    return this.holding(account, this.asset(route));
+  }
+
+  async alternateHolder(account: string): Promise<HolderState | null> {
+    return this.alternate ? this.holding(account, new Asset('USDC', this.alternate.issuer)) : null;
+  }
+
+  async alternateBudget(units: bigint): Promise<bigint | null> {
+    return this.alternate ? this.alternate.budget(units) : null;
+  }
+
+  private async holding(account: string, asset: Asset): Promise<HolderState> {
     const id = Keypair.fromPublicKey(account).xdrAccountId();
     const aKey = xdr.LedgerKey.account(new xdr.LedgerKeyAccount({ accountId: id }));
-    const tKey = xdr.LedgerKey.trustline(new xdr.LedgerKeyTrustLine({ accountId: id, asset: this.asset(route).toTrustLineXDRObject() }));
+    const tKey = xdr.LedgerKey.trustline(new xdr.LedgerKeyTrustLine({ accountId: id, asset: asset.toTrustLineXDRObject() }));
     const res = await this.server.getLedgerEntries(aKey, tKey);
     const found = new Map(res.entries.map((e) => [e.key.toXDR('base64'), e.val]));
     const out: HolderState = { exists: false, native: 0n, trustline: false, authorized: false, usdc: 0n };
@@ -92,7 +114,12 @@ export class RpcWithdrawalChain implements WithdrawalChain {
   async build(input: BuildInput): Promise<{ envelope: string; hash: string; validUntil: number }> {
     const loaded = await this.server.getAccount(this.source.publicKey());
     const builder = new TransactionBuilder(new Account(loaded.accountId(), loaded.sequenceNumber()), { fee: '1000', networkPassphrase: this.passphrase })
-      .addOperation(Operation.payment({ source: this.funder, destination: input.destination, asset: this.asset(input.route), amount: stroopsToAmount(input.stroops) }))
+      .addOperation(input.maxNative !== undefined && this.alternate
+        ? Operation.pathPaymentStrictReceive({
+            source: this.funder, sendAsset: Asset.native(), sendMax: stroopsToAmount(input.maxNative), destination: input.destination,
+            destAsset: new Asset('USDC', this.alternate.issuer), destAmount: stroopsToAmount(input.stroops), path: [],
+          })
+        : Operation.payment({ source: this.funder, destination: input.destination, asset: this.asset(input.route), amount: stroopsToAmount(input.stroops) }))
       .setTimeout(input.ttlSeconds);
     if (input.memo) builder.addMemo(input.memo.type === 'id' ? Memo.id(input.memo.value) : Memo.text(input.memo.value));
     const tx = builder.build();
@@ -339,10 +366,18 @@ export class StellarWithdrawals {
     if (row.order_id && row.route === 'intents' && !(Date.parse(row.target?.deadline ?? '') > Date.now() + 600_000)) return this.fail(row, 'quote_expired');
     const dest = await this.chain.holder(row.destination, row.route);
     if (!dest.exists) return this.fail(row, 'destination_missing');
-    if (!dest.trustline || !dest.authorized) return this.fail(row, 'no_trustline');
+    let maxNative: bigint | undefined;
+    if (!dest.trustline || !dest.authorized) {
+      const other = row.route === 'direct' && row.order_id ? await this.chain.alternateHolder?.(row.destination) : null;
+      if (!other?.trustline || !other.authorized) return this.fail(row, 'no_trustline');
+      const budget = await this.chain.alternateBudget!(stroops / 10n);
+      if (budget === null) return this.fail(row, 'route_unavailable');
+      if ((await this.chain.holder(this.chain.funder, 'direct')).native < budget + NATIVE_RESERVE) return this.fail(row, 'funder_unavailable');
+      maxNative = budget;
+    }
     if (float < stroops) return this.fail(row, 'funder_unavailable');
     const memo = row.route === 'intents' ? { type: 'id' as const, value: row.memo_id! } : row.memo ? { type: 'text' as const, value: row.memo } : null;
-    const built = await this.chain.build({ destination: row.destination, memo, stroops, ttlSeconds: this.opts.ttlSeconds, route: row.route });
+    const built = await this.chain.build({ destination: row.destination, memo, stroops, ttlSeconds: this.opts.ttlSeconds, route: row.route, ...(maxNative === undefined ? {} : { maxNative }) });
     const signed = await this.pool.query<{ s: string }>('select ops.sign_stellar_withdrawal($1, $2, $3, to_timestamp($4)) as s', [
       row.withdrawal_id,
       built.hash,

@@ -518,6 +518,50 @@ describePg('Withdrawal orders', () => {
   });
   const success = { status: 'SUCCESS', swapDetails: { destinationChainTxHashes: [{ hash: '0x' + 'd'.repeat(64) }], amountOut: '4990000' } };
 
+  describe('a Stellar address that holds the other test USDC', () => {
+    const holder = (over: Record<string, unknown> = {}) => ({ exists: true, native: 10n ** 11n, trustline: true, authorized: true, usdc: 10n ** 12n, ...over });
+    const direct = async () => {
+      await fund(20_000_000n);
+      return (await open({ payout_rail: 'direct', source_network: 'stellar-testnet', network: 'stellar-testnet', recipient: DEPOSIT,
+        target: { ...starknetTarget, key: 'USDC_STELLAR_EXCHANGED', networkName: 'Stellar Testnet', decimals: 7, token: null, issuer: STELLAR_FUNDER } })).order.order_id;
+    };
+    const chain = (over: Record<string, unknown> = {}) => ({
+      holder: async (account: string) => holder(account === DEPOSIT ? { trustline: false } : {}),
+      alternateHolder: async () => holder(), alternateBudget: jest.fn(async () => 27_000_000n),
+      build: jest.fn(async () => ({ envelope: 'AAAA', hash: 'c'.repeat(64), validUntil: Math.floor(Date.now() / 1000) + 120 })), ...over,
+    });
+
+    test('is paid the exact amount once', async () => {
+      const id = await direct();
+      const c = chain();
+      for (let i = 0; i < 3; i++) await stellar({}, null, c).run();
+      expect(c.build).toHaveBeenCalledTimes(1);
+      expect(c.build).toHaveBeenCalledWith(expect.objectContaining({ destination: DEPOSIT, stroops: 50_000_000n, maxNative: 27_000_000n }));
+      expect((await state(id)).state).toBe('COMPLETED');
+      expect(await wallet()).toEqual({ posted: '15000000', held: '0' });
+    });
+
+    test.each([
+      ['the price is out of range', { alternateBudget: async () => null }],
+      ['it cannot hold either', { alternateHolder: async () => holder({ trustline: false }) }],
+      ['the payout account is short', { holder: async (a: string) => holder(a === DEPOSIT ? { trustline: false } : { native: 500_000_000n }) }],
+    ])('gives the money back when %s', async (_name, over) => {
+      const id = await direct();
+      const c = chain(over);
+      await stellar({}, null, c).run();
+      expect(c.build).not.toHaveBeenCalled();
+      expect((await state(id)).state).not.toBe('COMPLETED');
+      expect(await wallet()).toEqual({ posted: '20000000', held: '0' });
+    });
+
+    test('an address that takes the usual one is paid as before', async () => {
+      await direct();
+      const c = chain({ holder: async () => holder() });
+      await stellar({}, null, c).run();
+      expect((c.build.mock.calls as unknown[][])[0]![0]).not.toHaveProperty('maxNative');
+    });
+  });
+
   test('a routed withdrawal completes only when delivery is seen on the destination network', async () => {
     const id = await routing();
     const verify = jest.fn().mockResolvedValue({ state: 'pending' });

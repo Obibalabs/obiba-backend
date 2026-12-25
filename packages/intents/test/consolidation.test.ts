@@ -1,5 +1,5 @@
 import {
-  CONSOLIDATION_NETWORKS, ConsolidationQuoter, attestedTransfer, byteArrayCalldata, chooseCombinedRoute, chooseRoute, combinedLimits, movedUnits, readTransferMessage, routeLimits,
+  CONSOLIDATION_NETWORKS, ConsolidationQuoter, exchangeBudget, attestedTransfer, byteArrayCalldata, chooseCombinedRoute, chooseRoute, combinedLimits, movedUnits, readTransferMessage, routeLimits,
   type PayoutRail, type WithdrawalAsset, type WithdrawalSource,
 } from '../src';
 
@@ -15,6 +15,13 @@ const stellar: WithdrawalSource = { kind: 'SAVINGS', providerId: 's', network: '
 const starknet: WithdrawalSource = { kind: 'SAVINGS', providerId: 'k', network: 'starknet-sepolia', availableUnits: null, directUnits: 100n * M, directAssetKey: usdc.key, custodyAddress: '0x2' };
 
 describe('Moving money between networks', () => {
+  test('an exchange has a small margin and is refused when it costs too much', async () => {
+    const priced = (source_amount: string) => (async () => json({ _embedded: { records: [{ source_amount, path: [] }] } })) as unknown as typeof fetch;
+    expect(await exchangeBudget(net, 'https://h', 5n * M, priced('2.6600000'))).toBe(27_132_001n);
+    expect(await exchangeBudget(net, 'https://h', 5n * M, priced('10.0000000'))).toBeNull();
+    expect(await exchangeBudget(net, 'https://h', 5n * M, (async () => json({ _embedded: { records: [] } })) as unknown as typeof fetch)).toBeNull();
+  });
+
   test('the whole balance is reachable on Starknet however little is held there', () => {
     const rails = [rail(3_155_000n)];
     const parts = [{ source: stellar, units: 6_510_000n }, { source: starknet, units: 2_000_000n }];

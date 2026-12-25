@@ -5,7 +5,7 @@ import type { Pool, PoolClient } from 'pg';
 import { withUserTx } from '@obiba/db';
 import { USDC_DECIMALS, killSwitchKey } from '@obiba/domain';
 import {
-  CONSOLIDATION_NETWORKS, ConsolidationQuoter, OneClickClient, OneClickRoutingProvider, TESTNET_SETTLEMENT_URLS, TidepoolCatalog, chooseCombinedRoute, chooseRoute, combinedLimits, computeExchangeRate, liveRouteLimits, normalizeStarknetAddress, rescaleUnits, routeLimits,
+  CONSOLIDATION_NETWORKS, ConsolidationQuoter, OneClickClient, OneClickRoutingProvider, TESTNET_SETTLEMENT_URLS, TidepoolCatalog, chooseCombinedRoute, chooseRoute, combinedLimits, computeExchangeRate, exchangeBudget, liveRouteLimits, normalizeStarknetAddress, rescaleUnits, routeLimits,
   routedAssets, validPayoutAddress, withdrawalNetworks,
   type DestinationAsset, type LiveLimits, type PayoutRail, type SavingsAccountDescriptor, type SavingsContext, type WithdrawalAsset, type WithdrawalExecution,
   type WithdrawalNetwork, type WithdrawalProblem, type WithdrawalSource,
@@ -31,6 +31,7 @@ const BITCOIN_BLOCK_SECONDS = 900;
 const XRP_REQUIRES_TAG = 0x00020000;
 const STARKNET_USDC_KEY = 'USDC_STARKNET_DIRECT';
 const STELLAR_USDC_KEY = 'USDC_STELLAR_DIRECT';
+const STELLAR_EXCHANGED_KEY = 'USDC_STELLAR_EXCHANGED';
 const ETA_SECONDS: Record<WithdrawalExecution, number> = { ACCOUNT_TRANSFER: 45, LEDGER_PAYOUT: 45, SAVINGS_DIRECT: 90, SAVINGS_ROUTED: 135, COMBINED: 180 };
 
 export interface WithdrawalPlanInput {
@@ -209,7 +210,7 @@ export class WithdrawalOrders {
       starknetFunder: starknetFunder?.account ?? null,
       rails: [
         starknetRail(),
-        rail('direct', direct, stellarFunder !== null && !paused.stellar, (a) => a.key === STELLAR_USDC_KEY),
+        rail('direct', direct, stellarFunder !== null && !paused.stellar, (a) => a.key === STELLAR_USDC_KEY || a.key === STELLAR_EXCHANGED_KEY),
         rail('intents', routed, Boolean(stellarFunder?.route_asset && this.config.STELLAR_ROUTING_USDC_ASSET) && !paused.stellar, (a) => a.assetId !== null),
       ],
       ownStarknet: (ledger, drawable) => ownTopUp(ledger, drawable, starknetRail(BigInt(withdrawalRoom({
@@ -331,7 +332,7 @@ export class WithdrawalOrders {
       return deployed !== null && BigInt(deployed) !== 0n;
     }
     if (asset.chain === 'stellar') {
-      const base = (this.config.STELLAR_HORIZON_URL ?? (this.mainnet() ? 'https://horizon.stellar.org' : 'https://horizon-testnet.stellar.org')).replace(/\/+$/, '');
+      const base = this.horizon().replace(/\/+$/, '');
       const res = await fetch(`${base}/accounts/${recipient}`, { signal: AbortSignal.timeout(8_000), redirect: 'error' });
       if (res.status === 404) return false;
       if (!res.ok) throw new Error('horizon unavailable');
@@ -426,10 +427,18 @@ export class WithdrawalOrders {
     });
     const listed = read.networks.flatMap((n) => n.assets).find((a) => a.key === input.assetKey);
     if (!listed || !read.main) return none('UNAVAILABLE');
-    const asset = account?.providerId === STELLAR_SAVINGS_PROVIDER_ID && listed.key === STELLAR_USDC_KEY
+    let asset = account?.providerId === STELLAR_SAVINGS_PROVIDER_ID && listed.key === STELLAR_USDC_KEY
       ? { ...listed, issuer: read.float.savingsIssuer } : listed;
     const recipient = this.recipientOf(asset, input.recipient);
     if (!recipient) return none('INVALID_ADDRESS');
+    if (asset.key === STELLAR_USDC_KEY && !this.mainnet()) {
+      try {
+        const other = { ...asset, key: STELLAR_EXCHANGED_KEY, issuer: CONSOLIDATION_NETWORKS.testnet.issuer };
+        if (other.issuer !== asset.issuer && !(await this.recipientReady(asset, recipient)) && await this.recipientReady(other, recipient)) asset = other;
+      } catch {
+        return none('QUOTE_UNAVAILABLE');
+      }
+    }
     const sources = held.flatMap((h) => {
       const from = this.savingsSource(h.account, h.available, read.float);
       return from ? [{ source: from, units: h.units }] : [];
@@ -476,6 +485,8 @@ export class WithdrawalOrders {
       etaSeconds += (quote.timeEstimateSeconds ?? 60) + (asset.chain === 'btc' ? BITCOIN_BLOCK_SECONDS : 0);
       expiresAt = Math.min(expiresAt, Date.parse(quote.deadline));
     }
+    if (asset.key === STELLAR_EXCHANGED_KEY &&
+        (await exchangeBudget(CONSOLIDATION_NETWORKS.testnet, this.horizon(), units).catch(() => null)) === null) return none('QUOTE_UNAVAILABLE');
     const moved = route.movedUnits ?? 0n;
     if (moved > 0n) {
       const quote = await this.consolidation(read.float)?.quote(moved, read.float.stellarFunder!, true).catch(() => null);
@@ -506,10 +517,14 @@ export class WithdrawalOrders {
     };
   }
 
+  private horizon(): string {
+    return this.config.STELLAR_HORIZON_URL ?? (this.mainnet() ? 'https://horizon.stellar.org' : 'https://horizon-testnet.stellar.org');
+  }
+
   private consolidation(float: FloatState): ConsolidationQuoter | null {
     if (!float.stellarAsset) return null;
     return new ConsolidationQuoter(CONSOLIDATION_NETWORKS[this.mainnet() ? 'mainnet' : 'testnet'], this.router, {
-      horizonUrl: this.config.STELLAR_HORIZON_URL ?? (this.mainnet() ? 'https://horizon.stellar.org' : 'https://horizon-testnet.stellar.org'),
+      horizonUrl: this.horizon(),
       heldIssuer: float.stellarAsset, heldAssetId: this.config.STELLAR_ROUTING_USDC_ASSET ?? null,
     });
   }

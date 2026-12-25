@@ -12,7 +12,7 @@ import { FastNearTxIndex, KmsSigner, LocalSigner, NearRpc, RedisNonceSource, Sto
 import { base58 } from '@scure/base';
 import type { WorkerConfig } from './config';
 import { DepositPoller, OutboxDispatcher, Provisioner, Reconciler, Relayer, type Budget } from './core';
-import { CONSOLIDATION_NETWORKS, ConsolidationQuoter, DepositRouteRegistry, EvmRpc, MAINNET_DESTINATIONS, OneClickClient, OneClickRoutingProvider, SettlementVerifiers, STELLAR_PASSPHRASES, StellarMemoDepositAdapter, TIDEPOOL_NEAR_USDC, TidepoolCatalog, originsFor, parseDestinations, walletOrigins, TESTNET_SETTLEMENT_URLS, payoutNetwork, routedPayoutNetwork, settlementVerifierFor, stellarVerifier } from '@obiba/intents';
+import { CONSOLIDATION_NETWORKS, ConsolidationQuoter, DepositRouteRegistry, EvmRpc, MAINNET_DESTINATIONS, OneClickClient, OneClickRoutingProvider, SettlementVerifiers, exchangeBudget, STELLAR_PASSPHRASES, StellarMemoDepositAdapter, TIDEPOOL_NEAR_USDC, TidepoolCatalog, originsFor, parseDestinations, walletOrigins, TESTNET_SETTLEMENT_URLS, payoutNetwork, routedPayoutNetwork, settlementVerifierFor, stellarVerifier } from '@obiba/intents';
 import { EvmSourceWatcher, JsonRpcEvm, type WatchedNetwork } from './evm-watcher';
 import { InvoicePaymentTracker, SandboxSettler, WithdrawalTracker } from './tracking';
 import { RecoveryRunner } from './recovery';
@@ -165,6 +165,12 @@ export class WorkerRuntime {
               Keypair.fromSecret(cfg.STELLAR_WITHDRAW_SIGNER_SECRET),
               Keypair.fromSecret(cfg.STELLAR_WITHDRAW_SOURCE_SECRET),
               cfg.STELLAR_WITHDRAW_ROUTE_ASSET ? { code: 'USDC', issuer: cfg.STELLAR_WITHDRAW_ROUTE_ASSET.slice(5) } : null,
+              cfg.STELLAR_WITHDRAW_NETWORK === 'testnet' && cfg.STELLAR_WITHDRAW_ASSET.slice(5) !== CONSOLIDATION_NETWORKS.testnet.issuer
+                ? {
+                    issuer: CONSOLIDATION_NETWORKS.testnet.issuer,
+                    budget: (units) => exchangeBudget(CONSOLIDATION_NETWORKS.testnet, cfg.STELLAR_HORIZON_URL ?? 'https://horizon-testnet.stellar.org', units),
+                  }
+                : null,
             ),
             this.log,
             {
