@@ -746,3 +746,56 @@ test('with no batch window a lone deposit is credited in one pass', async () => 
   const batch = (await dbs.confidential.query("SELECT lines FROM shield_batches WHERE state = 'confirmed' ORDER BY created_at DESC LIMIT 1")).rows[0];
   expect(batch.lines as unknown[]).toHaveLength(8);
 }, 120_000);
+
+test('a move larger than custody holds is not taken, and Public is released after ten minutes', async () => {
+  const chain = new ShieldFakeChain();
+  const custody = new FakeCustody(chain);
+  await shieldAccountReady(chain, custody);
+  const ama = await user(chain);
+  const pub = await publicAccount(ama.uid, 1_000_000);
+  const id = await requestMove(ama.uid, pub.id, await privateAccount(ama.uid), 1_000_000);
+  await dbs.liveAdmin.query("update ledger.balances b set posted = 0 from ledger.accounts a where a.id = b.account_id and a.kind = 'CLEARING' and a.ref = 'stellar_settlement'");
+  const d = desk(chain, custody, new FakeRelayer(), vault, async () => 9_999_999n);
+  expect(await d.run()).toMatchObject({ moved: 0, covered: false, funded: 0n });
+  expect(await transfer(id)).toMatchObject({ status: 'PENDING', error_code: 'custody_short' });
+  expect(await wallet(pub.ref)).toEqual({ posted: '1000000', held: '1000000' });
+  clock += 700;
+  await makeDue(id);
+  await d.run();
+  expect(await transfer(id)).toMatchObject({ status: 'FAILED', error_code: 'custody_short' });
+  expect(await wallet(pub.ref)).toEqual({ posted: '1000000', held: '0' });
+}, 120_000);
+
+test('a taken move that custody can no longer fund does not block others and is returned once', async () => {
+  const chain = new ShieldFakeChain();
+  const custody = new FakeCustody(chain);
+  await shieldAccountReady(chain, custody);
+  const ama = await user(chain);
+  const kofi = await user(chain);
+  const large = await publicAccount(ama.uid, 5_000_000);
+  const small = await publicAccount(kofi.uid, 1_000_000);
+  const stuck = await requestMove(ama.uid, large.id, await privateAccount(ama.uid), 5_000_000);
+  const next = await requestMove(kofi.uid, small.id, await privateAccount(kofi.uid), 1_000_000);
+  const relayer = new FakeRelayer();
+  let held = 1_000_000_000_000n;
+  let reads = 0;
+  await desk(chain, custody, relayer, vault, async () => (++reads <= 2 ? held : 0n)).run();
+  expect((await transfer(stuck)).status).toBe('PROCESSING');
+  expect(chain.deposits).toHaveLength(0);
+  await dbs.liveAdmin.query("update ledger.balances b set posted = 0 from ledger.accounts a where a.id = b.account_id and a.kind = 'CLEARING' and a.ref = 'stellar_settlement'");
+  held = 40_000_000n;
+  expect((await desk(chain, custody, relayer, vault, async () => held).run()).funded).toBeGreaterThan(0n);
+  expect(chain.deposits.map((x) => x.units)).toEqual([10_000_000n]);
+  expect((await transfer(next)).status).toBe('PROCESSING');
+  clock += 700;
+  await dbs.confidential.query("UPDATE shield_fundings SET state = 'sent' WHERE state = 'sending'");
+  held = 0n;
+  const d = desk(chain, custody, relayer, vault, async () => held);
+  const credits = async () => count(`SELECT count(*)::int AS n FROM shield_credits WHERE deposit_id = '${stuck}' AND funding IS NULL`);
+  expect(await credits()).toBe(1);
+  await d.releaseUnfunded();
+  await d.releaseUnfunded();
+  expect(await transfer(stuck)).toMatchObject({ status: 'FAILED', error_code: 'custody_short' });
+  expect(await wallet(large.ref)).toEqual({ posted: '5000000', held: '0' });
+  expect(await credits()).toBe(0);
+}, 120_000);

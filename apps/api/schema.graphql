@@ -841,6 +841,7 @@ type Mutation {
   cancelSupportRecovery: SupportCaseView!
   cancelWithdrawal(id: ID!): Boolean!
   changeHandle(handle: String!): Me!
+  chooseReceiveAccount(personalAccountId: ID!): ReceiveRoute!
   claimPendingPrivatePayment(paymentId: String, token: String): PendingPrivateClaim!
   completePersonalAccountDeletion(accountId: ID!): PersonalAccount!
   confirmPhone: Boolean!

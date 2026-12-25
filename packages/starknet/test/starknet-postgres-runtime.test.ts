@@ -235,7 +235,7 @@ maybeDescribe('Starknet PostgreSQL 16 runtime verification', () => {
     );
     expect(rlsRes.rows.map(({ tablename }) => tablename)).toEqual([
       'account_provisioning', 'accounts', 'deposit_recovery_cursors', 'deposit_tracking', 'deposits', 'disclosure_access_logs', 'disclosures',
-      'indexer_cursors', 'key_lifecycle', 'operations', 'passkey_rotations', 'savings_add_intents', 'savings_key_backups', 'savings_returns', 'strk20_approvals', 'strk20_authorizations', 'strk20_autoshield_queue', 'strk20_background_sync',
+      'indexer_cursors', 'key_lifecycle', 'operations', 'passkey_rotations', 'receive_choices', 'savings_add_intents', 'savings_key_backups', 'savings_returns', 'strk20_approvals', 'strk20_authorizations', 'strk20_autoshield_queue', 'strk20_background_sync',
       'strk20_fee_sponsorships', 'strk20_ledger_entries', 'strk20_note_reservations', 'strk20_note_snapshots', 'strk20_notes',
       'strk20_operations', 'strk20_savings_settings', 'strk20_scan_leases', 'strk20_viewing_keys', 'treasury_reconciliations',
     ]);

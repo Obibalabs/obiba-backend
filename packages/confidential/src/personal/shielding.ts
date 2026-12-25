@@ -64,6 +64,7 @@ CREATE INDEX IF NOT EXISTS shield_credits_queued ON shield_credits (queued_at) W
 CREATE INDEX IF NOT EXISTS shield_credits_unfunded ON shield_credits (queued_at) WHERE funding IS NULL;
 CREATE INDEX IF NOT EXISTS shield_credits_batch ON shield_credits (batch_id) WHERE batch_id IS NOT NULL;
 ALTER TABLE shield_credits ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'deposit';
+ALTER TABLE shield_credits ADD COLUMN IF NOT EXISTS releasing BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE shield_credits ALTER COLUMN settlement_tx DROP NOT NULL;
 ALTER TABLE shield_credits DROP CONSTRAINT IF EXISTS shield_credits_kind_check;
 ALTER TABLE shield_credits ADD CONSTRAINT shield_credits_kind_check CHECK (kind IN ('deposit', 'move', 'payroll') AND (kind = 'deposit') = (settlement_tx IS NOT NULL));
@@ -114,6 +115,7 @@ export interface ShieldOptions {
   mergeTimeoutMs: number;
   pollMs: number;
   moveExpirySeconds: number;
+  shortExpirySeconds: number;
   payrollExpirySeconds: number;
   fundConfirmMs: number;
   settleWaitMs: number;
@@ -133,6 +135,7 @@ export const SHIELD_DEFAULTS: Omit<ShieldOptions, 'groupId' | 'allowanceLedgers'
   mergeTimeoutMs: 180_000,
   pollMs: 1_000,
   moveExpirySeconds: 86_400,
+  shortExpirySeconds: 600,
   payrollExpirySeconds: 1_209_600,
   fundConfirmMs: 20_000,
   settleWaitMs: 30_000,
@@ -194,6 +197,7 @@ export class DepositShielding {
         const handle = await this.ensureAccount();
         tick.confirmed = await this.settle();
         tick.queued = await this.intake();
+        await this.releaseUnfunded();
         const moves = await this.intakeMoves();
         const payroll = await this.intakePayroll();
         tick.moved = moves.moved + payroll.moved;
@@ -320,15 +324,20 @@ export class DepositShielding {
   async intakeMoves(limit = 20): Promise<{ moved: number; covered: boolean }> {
     const { rows } = await this.live.query<{ transfer_id: string; uid: string; units: string; created: string }>('select * from bridge.due_private_moves($1)', [limit]);
     if (rows.length === 0) return { moved: 0, covered: true };
-    const covered = await this.custodyCovers();
+    const custody = await this.custodyRoom();
+    let covered = custody.covered;
+    let room = custody.room;
     let moved = 0;
     for (const row of rows) {
       if (!/^\d{1,16}$/.test(row.units) || BigInt(row.units) <= 0n || BigInt(row.units) > MAX_UNITS) {
         await this.live.query('select bridge.fail_private_move($1, $2)', [row.transfer_id, 'amount_invalid']);
         continue;
       }
-      if (!covered) {
-        await this.live.query('select bridge.defer_private_move($1, $2, $3)', [row.transfer_id, this.source && this.opts.custodyBalance ? 'custody_short' : 'custody_unavailable', this.opts.notReadyRetrySeconds]);
+      if (!custody.covered || BigInt(row.units) > room) {
+        covered = false;
+        const known = custody.known;
+        if (known && this.opts.now() - Number(row.created) > this.opts.shortExpirySeconds) await this.live.query('select bridge.fail_private_move($1, $2)', [row.transfer_id, 'custody_short']);
+        else await this.live.query('select bridge.defer_private_move($1, $2, $3)', [row.transfer_id, this.source && this.opts.custodyBalance ? 'custody_short' : 'custody_unavailable', this.opts.notReadyRetrySeconds]);
         continue;
       }
       const view = await this.accounts.view({ uid: row.uid, email: null, emailVerified: true, authTime: this.opts.now() }).catch(() => null);
@@ -343,7 +352,10 @@ export class DepositShielding {
         [row.transfer_id, row.uid, view.account, row.units, this.opts.asset, this.opts.now()],
       );
       const { rows: claim } = await this.live.query<{ s: string }>('select bridge.claim_private_move($1) as s', [row.transfer_id]);
-      if (claim[0]?.s === 'OK') moved++;
+      if (claim[0]?.s === 'OK') {
+        moved++;
+        room -= BigInt(row.units);
+      }
       else await this.db.query("DELETE FROM shield_credits WHERE deposit_id = $1 AND kind = 'move' AND state = 'queued' AND funding IS NULL", [row.transfer_id]);
     }
     return { moved, covered };
@@ -352,7 +364,9 @@ export class DepositShielding {
   async intakePayroll(limit = 20): Promise<{ moved: number; covered: boolean }> {
     const { rows } = await this.live.query<{ payout_id: string; uid: string; units: string; created: string }>('select * from bridge.due_payroll_shields($1)', [limit]);
     if (rows.length === 0) return { moved: 0, covered: true };
-    const covered = await this.custodyCovers();
+    const custody = await this.custodyRoom();
+    let covered = custody.covered;
+    let room = custody.room;
     let moved = 0;
     for (const row of rows) {
       if (!/^\d{1,16}$/.test(row.units) || BigInt(row.units) <= 0n || BigInt(row.units) > MAX_UNITS) {
@@ -368,7 +382,8 @@ export class DepositShielding {
         else await this.live.query('select bridge.defer_payroll_shield($1, $2, $3)', [row.payout_id, reason, retrySeconds]);
         continue;
       }
-      if (!covered) {
+      if (!custody.covered || BigInt(row.units) > room) {
+        covered = false;
         await this.live.query('select bridge.defer_payroll_shield($1, $2, $3)', [row.payout_id, this.source && this.opts.custodyBalance ? 'custody_short' : 'custody_unavailable', this.opts.notReadyRetrySeconds]);
         continue;
       }
@@ -377,23 +392,70 @@ export class DepositShielding {
         [row.payout_id, row.uid, view.account, row.units, this.opts.asset, this.opts.now()],
       );
       const { rows: claim } = await this.live.query<{ s: string }>('select bridge.claim_payroll_shield($1) as s', [row.payout_id]);
-      if (claim[0]?.s === 'OK') moved++;
+      if (claim[0]?.s === 'OK') {
+        moved++;
+        room -= BigInt(row.units);
+      }
       else await this.db.query("DELETE FROM shield_credits WHERE deposit_id = $1 AND kind = 'payroll' AND state = 'queued' AND funding IS NULL", [row.payout_id]);
     }
     return { moved, covered };
   }
 
-  async custodyCovers(): Promise<boolean> {
-    if (!this.source || !this.opts.custodyBalance) return false;
+  async custodyRoom(): Promise<{ known: boolean; covered: boolean; room: bigint }> {
+    const unknown = { known: false, covered: false, room: 0n };
+    if (!this.source || !this.opts.custodyBalance) return unknown;
     const held = await this.opts.custodyBalance(this.source.publicKey()).catch(() => null);
-    if (held === null) return false;
+    if (held === null) return unknown;
     const { rows: live } = await this.live.query<{ owed: string }>('select bridge.custody_backing($1, $2) as owed', [LEDGER_ASSET, STELLAR_DECIMALS]);
     const { rows: local } = await this.db.query<{ unfunded: string; sending: string }>(
       `SELECT (SELECT coalesce(sum(units), 0) FROM shield_credits WHERE funding IS NULL)::text AS unfunded,
               (SELECT coalesce(sum(units), 0) FROM shield_fundings WHERE state = 'sending' AND source = $1)::text AS sending`,
       [this.source.publicKey()],
     );
-    return held >= BigInt(live[0]!.owed) + BigInt(local[0]!.unfunded) + BigInt(local[0]!.sending);
+    const promised = BigInt(local[0]!.unfunded) + BigInt(local[0]!.sending);
+    return { known: true, covered: held >= BigInt(live[0]!.owed) + promised, room: held - promised };
+  }
+
+  async releaseUnfunded(): Promise<number> {
+    if (!this.source || !this.opts.custodyBalance) return 0;
+    const { rows: sending } = await this.db.query("SELECT 1 FROM shield_fundings WHERE state = 'sending' LIMIT 1");
+    if (sending.length === 0) {
+      const held = await this.opts.custodyBalance(this.source.publicKey()).catch(() => null);
+      if (held !== null) {
+        const fits = new Set((await this.unfunded(held)).map((r) => r.deposit_id));
+        const { rows: late } = await this.db.query<{ deposit_id: string }>(
+          "SELECT deposit_id FROM shield_credits WHERE kind = 'move' AND state = 'queued' AND funding IS NULL AND NOT releasing AND queued_at < to_timestamp($1)",
+          [this.opts.now() - this.opts.shortExpirySeconds],
+        );
+        const stuck = late.map((r) => r.deposit_id).filter((id) => !fits.has(id));
+        if (stuck.length > 0) {
+          await this.db.query("UPDATE shield_credits SET releasing = true WHERE deposit_id = ANY($1::uuid[]) AND state = 'queued' AND funding IS NULL", [stuck]);
+        }
+      }
+    }
+    const { rows } = await this.db.query<{ deposit_id: string }>("SELECT deposit_id FROM shield_credits WHERE releasing AND state = 'queued' AND funding IS NULL");
+    let released = 0;
+    for (const row of rows) {
+      const { rows: out } = await this.live.query<{ s: string }>('select bridge.release_private_move($1, $2) as s', [row.deposit_id, 'custody_short']);
+      if (out[0]?.s !== 'OK') continue;
+      await this.db.query('DELETE FROM shield_credits WHERE deposit_id = $1 AND releasing AND funding IS NULL', [row.deposit_id]);
+      released++;
+    }
+    return released;
+  }
+
+  private async unfunded(held: bigint | null): Promise<Array<{ deposit_id: string; units: string }>> {
+    const { rows } = await this.db.query<{ deposit_id: string; units: string }>(
+      "SELECT deposit_id, units::text AS units FROM shield_credits WHERE funding IS NULL AND state = 'queued' AND NOT releasing AND asset = $1 ORDER BY queued_at, deposit_id",
+      [this.opts.asset],
+    );
+    if (held === null) return rows;
+    let room = held;
+    return rows.filter((r) => {
+      if (BigInt(r.units) > room) return false;
+      room -= BigInt(r.units);
+      return true;
+    });
   }
 
   async settle(): Promise<number> {
@@ -461,10 +523,12 @@ export class DepositShielding {
     if (unresolved > 0 || !this.source) return 0n;
     const recent = await this.db.query("SELECT 1 FROM shield_fundings WHERE state = 'failed' AND done_at > to_timestamp($1) LIMIT 1", [this.opts.now() - this.opts.fundRetrySeconds]);
     if (recent.rows.length > 0) return 0n;
-    const { rows } = await this.db.query<{ deposit_id: string; units: string }>(
-      "SELECT deposit_id, units::text AS units FROM shield_credits WHERE funding IS NULL AND state = 'queued' AND asset = $1 ORDER BY queued_at, deposit_id",
-      [this.opts.asset],
-    );
+    let held: bigint | null = null;
+    if (this.opts.custodyBalance) {
+      held = await this.opts.custodyBalance(this.source.publicKey()).catch(() => null);
+      if (held === null) return 0n;
+    }
+    const rows = await this.unfunded(held);
     if (rows.length === 0) return 0n;
     const units = rows.reduce((sum, r) => sum + BigInt(r.units), 0n);
     let prepared: { envelope: string; hash: string };

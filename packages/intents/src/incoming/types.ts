@@ -7,6 +7,7 @@ export type IncomingDepositReason =
   | 'PROVIDER'
   | 'REVIEW'
   | 'DEVICE'
+  | 'APPROVAL'
   | 'BELOW_MINIMUM'
   | 'UNSUPPORTED_ASSET'
   | 'TRANSACTION_FAILED'

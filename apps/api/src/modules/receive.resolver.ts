@@ -1,5 +1,5 @@
 import { Inject, Logger, Optional } from '@nestjs/common';
-import { Args, Context, Field, ID, Int, ObjectType, Query, Resolver } from '@nestjs/graphql';
+import { Args, Context, Field, ID, Int, Mutation, ObjectType, Query, Resolver } from '@nestjs/graphql';
 import type { Pool, PoolClient } from 'pg';
 import { withUserTx } from '@obiba/db';
 import {
@@ -177,6 +177,15 @@ export class ReceiveResolver {
     const account = await personalDepositAccount(this.starknet, uid, c);
     const live = (await c.query<{ ok: boolean }>('select ops.deposit_route_live($1, $2) as ok', [depositScanner(chain.chainId), DEPOSIT_WATCH_SECONDS])).rows[0]?.ok === true;
     const available = Boolean(account) && live;
+    const savings = account
+      ? (await c.query<{ id: string; label: string }>(
+          `select id, label from identity.personal_accounts
+            where uid = $1 and account_type = 'CONFIDENTIAL' and status = 'ACTIVE' and starknet.receives_into_savings($2)
+            order by slot limit 1`,
+          [uid, account.id],
+        )).rows[0]
+      : undefined;
+    const credits = savings ?? home;
     return {
       ...this.starknetNetwork,
       routeId: null,
@@ -192,8 +201,8 @@ export class ReceiveResolver {
       minAmount: '0',
       available,
       unavailableReason: available ? null : account ? 'Not available right now.' : 'Your address is being prepared.',
-      creditsAccountId: home.id,
-      creditsAccountLabel: home.label,
+      creditsAccountId: credits.id,
+      creditsAccountLabel: credits.label,
     };
   }
 
@@ -276,6 +285,34 @@ export class ReceiveResolver {
         routes,
         otherNetworks: ctx.privacy === 'public' && this.config.DEPOSIT_NETWORKS !== 'none',
       };
+    });
+  }
+
+  @Mutation(() => ReceiveRoute)
+  @RateLimit('quote')
+  async chooseReceiveAccount(
+    @Context('req') req: ObibaRequest,
+    @Args('personalAccountId', { type: () => ID }) personalAccountId: string,
+  ): Promise<ReceiveRoute> {
+    const { uid } = identityOf(req);
+    const { account } = this.accountOf(personalAccountId, null);
+    return withUserTx(this.pool, uid, async (c) => {
+      const chosen = (
+        await c.query<{ account_type: string }>("select account_type from identity.personal_accounts where id = $1 and uid = $2 and status = 'ACTIVE'", [account, uid])
+      ).rows[0];
+      if (!chosen) throw appError('NOT_FOUND', 'personalAccountId');
+      const receiving = await personalDepositAccount(this.starknet, uid, c);
+      if (receiving) {
+        await c.query(
+          `insert into starknet.receive_choices(account_id, owner_uid, destination) values ($1, $2, $3)
+           on conflict (account_id) do update set destination = excluded.destination, chosen_at = now()
+             where receive_choices.destination <> excluded.destination`,
+          [receiving.id, uid, chosen.account_type === 'CONFIDENTIAL' ? 'SAVINGS' : 'PUBLIC'],
+        );
+      }
+      const route = await this.starknetRoute(c, uid);
+      if (!route) throw appError('NOT_FOUND', 'personalAccountId');
+      return route;
     });
   }
 

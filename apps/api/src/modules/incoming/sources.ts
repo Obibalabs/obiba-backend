@@ -54,7 +54,8 @@ export function starknetOutcome(row: { status: string; failure_code: string | nu
   if (row.status !== 'COMPLETED') return { state: 'OPEN' };
   if (row.destination !== 'SAVINGS') return { state: 'CREDITED' };
   if (row.savings_state === 'RETURNED') return { state: 'FAILED', reason: 'RETURNED' };
-  return row.savings_state === 'ADDED' ? { state: 'CREDITED' } : { state: 'OPEN' };
+  if (row.savings_state === 'ADDED') return { state: 'CREDITED' };
+  return row.savings_state === 'WAITING' ? { state: 'OPEN', reason: 'APPROVAL' } : { state: 'OPEN' };
 }
 
 export function stellarWalletOutcome(row: { kind: string; state: string; autoRoute: boolean; routeState: string | null }): IncomingDepositOutcome | null {

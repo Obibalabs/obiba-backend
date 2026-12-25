@@ -159,7 +159,9 @@ export class StarknetDepositTracking {
        values ($1, $2, $3, $4, $5, case when $6 then $7::timestamptz end, $8, $9)
        on conflict (account_id, tx_hash, sender, mode, amount_units)
        do update set submitted_at = coalesce(deposit_tracking.submitted_at, excluded.submitted_at),
-         destination = coalesce(deposit_tracking.destination, excluded.destination),
+         destination = case when deposit_tracking.by_address and $6 then coalesce(excluded.destination, 'PUBLIC')
+           else coalesce(deposit_tracking.destination, excluded.destination) end,
+         by_address = deposit_tracking.by_address and not $6,
          status = case when not $6 and deposit_tracking.failure_code = $10 then 'PENDING' else deposit_tracking.status end,
          failure_code = case when not $6 and deposit_tracking.failure_code = $10 then null else deposit_tracking.failure_code end
        returning *, (xmax = 0) as inserted`,
