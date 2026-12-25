@@ -94,6 +94,7 @@ input AuthorizeSavingsReturnInput {
   accountId: ID!
   amountUnits: String!
   backup: SavingsKeyBackupInput
+  depositId: ID
   expires: Int!
   nonce: String!
   signature: [String!]!
@@ -949,6 +950,7 @@ type Mutation {
   startDeposit(input: StartDepositInput!): DepositInstructions!
   startInvoicePayment(input: StartInvoicePaymentInput!): InvoicePayment!
   startRecovery(kitSignature: String, newPublicKey: String!): RecoveryView!
+  startSavingsAdd(input: PrepareSavingsReturnInput!): Boolean!
   submitAccountCall(callId: String!, signedDelegate: String!): AccountCall!
   submitSavingsViewingKey(input: SavingsViewingKeyInput!): Boolean!
   submitSavingsWithdrawal(id: ID!, invocation: InvocationInput!): WithdrawalOrderResult!
@@ -2511,6 +2513,7 @@ type StarknetDepositResult {
   inserted: Boolean!
   processingAt: String
   returnTxHash: String
+  returnWallet: String
   shieldingMode: String!
   status: String!
   submittedAt: String

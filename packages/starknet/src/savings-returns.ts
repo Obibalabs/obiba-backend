@@ -37,16 +37,24 @@ export function savingsReturnPayload(accountAddress: string, calldata: string[],
 }
 
 export async function saveSavingsReturn(client: PoolClient, input: {
-  accountId: string; uid: string; walletAddress: string; units: bigint; nonce: string; expires: number; payload: StarknetCallPayload;
+  accountId: string; uid: string; walletAddress: string; units: bigint; nonce: string; expires: number; payload: StarknetCallPayload; depositId?: string | null;
 }): Promise<string> {
   const id = randomUUID();
   await client.query(
-    `insert into starknet.savings_returns(id, account_id, owner_uid, wallet_address, units, outside_nonce, expires_at, call_payload)
-     values ($1, $2, $3, $4, $5, $6, to_timestamp($7), $8::jsonb)`,
+    `insert into starknet.savings_returns(id, account_id, owner_uid, wallet_address, units, outside_nonce, expires_at, call_payload, requested_for)
+     values ($1, $2, $3, $4, $5, $6, to_timestamp($7), $8::jsonb, $9)`,
     [id, input.accountId, input.uid, normalizeHex(input.walletAddress), input.units.toString(), normalizeHex(input.nonce),
-      input.expires, JSON.stringify(input.payload)],
+      input.expires, JSON.stringify(input.payload), input.depositId ?? null],
   );
   return id;
+}
+
+export async function noteSavingsAdd(client: PoolClient, input: { accountId: string; uid: string; walletAddress: string; units: bigint }): Promise<void> {
+  await client.query(
+    `insert into starknet.savings_add_intents(account_id, owner_uid, wallet_address, units) values ($1, $2, $3, $4)
+     on conflict (account_id, wallet_address, units) do update set created_at = now()`,
+    [input.accountId, input.uid, normalizeHex(input.walletAddress), input.units.toString()],
+  );
 }
 
 export interface SettledSavingsAdd {

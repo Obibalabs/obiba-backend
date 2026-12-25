@@ -50,6 +50,7 @@ export interface TrackedDeposit {
   destination: DepositDestination | null;
   return_state?: 'QUEUED' | 'RETURNED' | null;
   return_tx_hash?: string | null;
+  return_wallet?: string | null;
   amount_units: string;
   status: string;
   submitted_at: Date | null;
@@ -169,8 +170,9 @@ export class StarknetDepositTracking {
 
   async list(accountId: string, limit: number, db: Pool | PoolClient = this.pool) {
     const result = await db.query<TrackedDeposit>(
-      `select d.*, r.state as return_state, r.tx_hash as return_tx_hash from starknet.deposit_tracking d
+      `select d.*, r.state as return_state, r.tx_hash as return_tx_hash, u.wallet_address as return_wallet from starknet.deposit_tracking d
        left join starknet.savings_returns r on r.deposit_id = d.id and r.state in ('QUEUED', 'RETURNED')
+       left join starknet.unfinished_savings_adds($1) u on u.deposit_id = d.id
        where d.account_id = $1 and not (d.mode = 'PUBLIC_ONLY' and starknet.deposit_is_own_savings(d.account_id, d.tx_hash))
        order by d.detected_at desc, d.id desc limit $2`,
       [accountId, limit],
@@ -277,7 +279,10 @@ export class StarknetDepositTracking {
   private async approvedDestination(accountId: string, sender: string, amount: bigint): Promise<DepositDestination | null> {
     const approved = await this.pool.query(
       `select 1 from starknet.savings_returns where account_id = $1 and wallet_address = $2 and units = $3::numeric
-         and state = 'AUTHORIZED' and expires_at > $4::timestamptz and created_at > $4::timestamptz - make_interval(mins => $5) limit 1`,
+         and state = 'AUTHORIZED' and expires_at > $4::timestamptz and created_at > $4::timestamptz - make_interval(mins => $5)
+       union all
+       select 1 from starknet.savings_add_intents where account_id = $1 and wallet_address = $2 and units = $3::numeric
+         and created_at > $4::timestamptz - make_interval(mins => $5) limit 1`,
       [accountId, normalizeHex(sender), amount.toString(), this.now(), SAVINGS_APPROVAL_MINUTES],
     );
     return approved.rowCount ? 'SAVINGS' : null;

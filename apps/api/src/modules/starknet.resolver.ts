@@ -5,7 +5,7 @@ import type { Pool } from 'pg';
 import { withUserTx } from '@obiba/db';
 import {
   hexEquals, RpcStarknetClient, savingsKeyAuthorization, savingsOperationSignature, savingsWebAuthnSignature,
-  newSavingsReturnNonce, saveSavingsReturn, savingsReturnAuthorization, savingsReturnPayload, SAVINGS_RETURN_WINDOW_SECONDS,
+  newSavingsReturnNonce, noteSavingsAdd, saveSavingsReturn, savingsReturnAuthorization, savingsReturnPayload, SAVINGS_RETURN_WINDOW_SECONDS,
   STARKNET_SEPOLIA_CHAIN_ID, Strk20AgentClient,
   validateAssetAmount, type TrackedDeposit,
 } from '@obiba/starknet-service';
@@ -207,6 +207,7 @@ export class StarknetDepositResult {
   @Field(() => String, { nullable: true }) failureCode!: string | null;
   @Field(() => String, { nullable: true }) destination!: string | null;
   @Field(() => String, { nullable: true }) returnTxHash!: string | null;
+  @Field(() => String, { nullable: true }) returnWallet!: string | null;
 }
 
 @InputType()
@@ -241,6 +242,7 @@ export class AuthorizeSavingsReturnInput {
   @Field() nonce!: string;
   @Field(() => Int) expires!: number;
   @Field(() => [String]) signature!: string[];
+  @Field(() => ID, { nullable: true }) depositId?: string | null;
   @Field(() => SavingsKeyBackupInput, { nullable: true }) backup?: SavingsKeyBackupInput | null;
 }
 
@@ -248,7 +250,7 @@ function depositView(row: TrackedDeposit, inserted = false): StarknetDepositResu
   return {
     depositId: row.id,
     status: row.return_state === 'RETURNED' ? 'RETURNED' : row.return_state === 'QUEUED' ? 'RETURNING' : row.status,
-    destination: row.destination, returnTxHash: row.return_tx_hash ?? null, amountUnits: row.amount_units, txHash: row.tx_hash,
+    destination: row.destination, returnTxHash: row.return_tx_hash ?? null, returnWallet: row.return_wallet ?? null, amountUnits: row.amount_units, txHash: row.tx_hash,
     inserted, shieldingMode: row.mode, detectedAt: row.detected_at.toISOString(),
     submittedAt: row.submitted_at?.toISOString() ?? null,
     acceptedAt: row.accepted_at?.toISOString() ?? null,
@@ -674,6 +676,19 @@ export class StarknetResolver {
       walletAddress: input.walletAddress, units: BigInt(input.amountUnits), nonce: input.nonce, expires: input.expires };
   }
 
+  @Mutation(() => Boolean)
+  @RateLimit('savings_step')
+  async startSavingsAdd(@Context('req') req: ObibaRequest, @Args('input') input: PrepareSavingsReturnInput): Promise<boolean> {
+    const { uid } = identityOf(req);
+    const { account } = await this.savingsSetup(uid, input.accountId, true);
+    const walletAddress = normalizeStarknetAddress(input.walletAddress);
+    if (!walletAddress || BigInt(walletAddress) === 0n) throw appError('BAD_INPUT', 'walletAddress');
+    if (!/^[1-9]\d{0,38}$/.test(input.amountUnits)) throw appError('BAD_INPUT', 'amountUnits');
+    await withUserTx(this.pool, uid, (client) =>
+      noteSavingsAdd(client, { accountId: account.id, uid, walletAddress, units: BigInt(input.amountUnits) }));
+    return true;
+  }
+
   @Mutation(() => SavingsReturnChallengeView)
   @RateLimit('savings_step')
   async prepareSavingsReturn(
@@ -706,6 +721,7 @@ export class StarknetResolver {
     const terms = this.savingsReturnTerms(s, account.smartAccountAddress, input);
     const { backup } = input;
     if (backup && (!/^[A-Za-z0-9+/]{64}$/.test(backup.wrappedKey) || !/^[A-Za-z0-9+/]{16}$/.test(backup.wrapIv))) throw appError('BAD_INPUT', 'backup');
+    if (input.depositId != null && !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(input.depositId)) throw appError('BAD_INPUT', 'depositId');
     let signed: ReturnType<typeof savingsReturnAuthorization>;
     let signature: string[];
     let owner: string[] = [];
@@ -730,7 +746,7 @@ export class StarknetResolver {
       }
       await saveSavingsReturn(client, {
         accountId: account.id, uid, walletAddress: input.walletAddress, units: terms.units, nonce: signed.nonce, expires: input.expires,
-        payload: savingsReturnPayload(account.smartAccountAddress, signed.calldata, signature),
+        payload: savingsReturnPayload(account.smartAccountAddress, signed.calldata, signature), depositId: input.depositId ?? null,
       });
     });
     return true;

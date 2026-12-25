@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { Pool } from 'pg';
+import { Pool, type PoolClient } from 'pg';
 import {
-  CIRCLE_SEPOLIA_USDC, PgStarknetStore, StarknetPaymentOrchestrator, StarknetDepositTracking, StarknetSavingsReturns, Strk20Operations, readStrk20BalanceSnapshot,
+  CIRCLE_SEPOLIA_USDC, PgStarknetStore, StarknetPaymentOrchestrator, StarknetDepositTracking, StarknetSavingsReturns, Strk20Operations, noteSavingsAdd, saveSavingsReturn, readStrk20BalanceSnapshot,
   type SettledSavingsAdd, type StarknetDeploymentConfig,
 } from '../src';
 
@@ -284,6 +284,92 @@ describePg('Public and Savings deposits stay apart', () => {
     await returns.run();
     expect(await returnState(approval)).toBe('QUEUED');
     expect((await admin.query('select deposit_id from starknet.savings_returns where id = $1', [approval])).rows[0].deposit_id).toBe(second);
+  });
+
+  const asOwner = async <T>(run: (client: PoolClient) => Promise<T>): Promise<T> => {
+    const client = await admin.connect();
+    try {
+      await client.query('begin');
+      await client.query('set local role obiba_app');
+      await client.query("select set_config('obiba.uid', $1, true)", [uid]);
+      const result = await run(client);
+      await client.query('commit');
+      return result;
+    } catch (error) {
+      await client.query('rollback');
+      throw error;
+    } finally {
+      client.release();
+    }
+  };
+  const unfinished = async () => (await asOwner((c) =>
+    c.query<{ deposit_id: string; wallet_address: string }>('select * from starknet.unfinished_savings_adds($1)', [account]))).rows;
+  const sendBack = async (depositId: string, units: bigint, wallet = WALLET) => asOwner((c) => saveSavingsReturn(c, {
+    accountId: account, uid, walletAddress: wallet, units, nonce: '0x' + randomUUID().replace(/-/g, '').replace(/^0+/, ''),
+    expires: Math.floor(Date.now() / 1000) + 86_400, depositId,
+    payload: { contractAddress: '0x5', entrypoint: 'execute_from_outside', calldata: [] },
+  }));
+
+  test('a failed add with no signature stays put, then goes back once the owner signs for it', async () => {
+    const deposit = await arrive(200_000n, 'SAVINGS', WALLET, 30);
+    await shield(200_000n, 'EXPIRED');
+    await returns.run();
+    expect(queued).toEqual([]);
+    expect(await position()).toEqual({ chain_units: '200000', waiting_units: '200000', public_units: '0' });
+    expect(await unfinished()).toEqual([{ deposit_id: deposit, wallet_address: WALLET }]);
+
+    const back = await sendBack(deposit, 200_000n);
+    await returns.run();
+    expect(await returnState(back)).toBe('QUEUED');
+    expect(await unfinished()).toEqual([]);
+    await relay('CONFIRMED');
+    await returns.run();
+    expect(await returnState(back)).toBe('RETURNED');
+    expect(await position()).toEqual({ chain_units: '0', waiting_units: '0', public_units: '0' });
+  });
+
+  test('a signature for one deposit is never used for another', async () => {
+    const older = await arrive(200_000n, 'SAVINGS', WALLET, 60);
+    const newer = await arrive(200_000n, 'SAVINGS', WALLET, 30);
+    const back = await sendBack(older, 200_000n);
+    await returns.run();
+    expect((await admin.query('select deposit_id from starknet.savings_returns where id = $1', [back])).rows[0].deposit_id).toBe(older);
+    expect((await unfinished()).map((row) => row.deposit_id)).toEqual([newer]);
+  });
+
+  test('a send back must match the wallet, the amount and a Savings deposit', async () => {
+    const saved = await arrive(200_000n, 'SAVINGS');
+    const open = await arrive(200_000n, 'PUBLIC');
+    await expect(sendBack(saved, 200_000n, '0x' + 'd'.repeat(62))).rejects.toThrow('row-level security');
+    await expect(sendBack(saved, 300_000n)).rejects.toThrow('row-level security');
+    await expect(sendBack(open, 200_000n)).rejects.toThrow('row-level security');
+  });
+
+  test('an add in progress or finished is not offered again', async () => {
+    await arrive(200_000n, 'SAVINGS');
+    await shield(200_000n, 'PREPARED');
+    expect(await unfinished()).toEqual([]);
+    await admin.query('delete from starknet.strk20_operations where account_id = $1', [account]);
+    await shield(200_000n, 'SUBMITTED', true);
+    expect(await unfinished()).toEqual([]);
+  });
+
+  test('an abandoned add is still offered after a larger or equal one succeeds', async () => {
+    const left = await arrive(100_000n, 'SAVINGS', WALLET, 60);
+    await arrive(500_000n, 'SAVINGS', WALLET, 30);
+    await shield(500_000n, 'SUBMITTED', true);
+    expect((await unfinished()).map((row) => row.deposit_id)).toEqual([left]);
+    await arrive(100_000n, 'SAVINGS', WALLET, 10);
+    await shield(100_000n, 'SUBMITTED', true);
+    expect((await unfinished()).map((row) => row.deposit_id)).toEqual([left]);
+  });
+
+  test('the choice of Savings is noted without a signature and only for the owner', async () => {
+    await asOwner((c) => noteSavingsAdd(c, { accountId: account, uid, walletAddress: WALLET, units: 200_000n }));
+    await asOwner((c) => noteSavingsAdd(c, { accountId: account, uid, walletAddress: WALLET, units: 200_000n }));
+    expect((await admin.query('select 1 from starknet.savings_add_intents where account_id = $1', [account])).rowCount).toBe(1);
+    await expect(asOwner((c) => noteSavingsAdd(c, { accountId: account, uid: 'someone-else', walletAddress: WALLET, units: 1n })))
+      .rejects.toThrow('row-level security');
   });
 
   test('the balance sync can read what it needs to pick a block, and no amounts', async () => {
