@@ -77,7 +77,7 @@ const Schema = z
     STELLAR_WITHDRAW_SIGNER_SECRET: z.string().regex(/^S[A-Z2-7]{55}$/).optional(),
     STELLAR_WITHDRAW_SOURCE_SECRET: z.string().regex(/^S[A-Z2-7]{55}$/).optional(),
     WITHDRAWAL_CONSOLIDATION: z.enum(['off', 'on']).default('off'),
-    STELLAR_WITHDRAW_INTERVAL_MS: z.coerce.number().int().min(2_000).max(300_000).default(6_000),
+    STELLAR_WITHDRAW_INTERVAL_MS: z.coerce.number().int().min(2_000).max(300_000).default(2_000),
     STARKNET_RPC_URL: z.string().url().optional(),
     STARKNET_CHAIN_ID: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
     STARKNET_USDC_CONTRACT: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),

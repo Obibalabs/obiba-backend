@@ -134,6 +134,7 @@ export class WorkerRuntime {
   private withdrawalOrderTimer: NodeJS.Timeout | null = null;
   private readonly consolidations: WithdrawalConsolidations | null;
   private consolidationTimer: NodeJS.Timeout | null = null;
+  private starknetPayoutTimer: NodeJS.Timeout | null = null;
   private readonly pruner: PayPruner;
 
   constructor(private readonly cfg: WorkerConfig) {
@@ -834,7 +835,6 @@ export class WorkerRuntime {
         if (leader !== 'OK') return;
         try {
           if (this.starknetLoop) await this.starknetLoop.run();
-          if (this.starknetWithdrawals) await this.starknetWithdrawals.run();
           if (this.payrollIntentsQuoter) await this.payrollIntentsQuoter.run();
         } finally {
           await this.redis.del('lock:starknet-loop');
@@ -843,6 +843,20 @@ export class WorkerRuntime {
         this.log.error({ err: (err as Error).message.slice(0, 120) }, 'starknet loop failed');
       }
     };
+    const starknetPayoutTick = async () => {
+      try {
+        const leader = await this.redis.set('lock:starknet-payouts', process.pid.toString(), 'PX', 120_000, 'NX');
+        if (leader !== 'OK') return;
+        try {
+          await this.starknetWithdrawals!.run();
+        } finally {
+          await this.redis.del('lock:starknet-payouts');
+        }
+      } catch (err) {
+        this.log.error({ err: (err as Error).message.slice(0, 120) }, 'starknet payouts failed');
+      }
+    };
+    if (this.starknetWithdrawals) this.starknetPayoutTimer = setInterval(() => void starknetPayoutTick(), 2_000);
     const withdrawalOrderTick = async () => {
       try {
         const leader = await this.redis.set('lock:withdrawal-orders', process.pid.toString(), 'PX', 120_000, 'NX');
@@ -857,13 +871,13 @@ export class WorkerRuntime {
         this.log.error({ err: (err as Error).message.slice(0, 120) }, 'withdrawal orders failed');
       }
     };
-    this.withdrawalOrderTimer = setInterval(() => void withdrawalOrderTick(), 5_000);
+    this.withdrawalOrderTimer = setInterval(() => void withdrawalOrderTick(), 1_500);
     const consolidationTick = async () => {
       try {
         const leader = await this.redis.set('lock:withdrawal-consolidations', process.pid.toString(), 'PX', 120_000, 'NX');
         if (leader !== 'OK') return;
         try {
-          await this.consolidations!.run();
+          for (let step = 0; step < 12 && (await this.consolidations!.run()) > 0; step += 1);
         } finally {
           await this.redis.del('lock:withdrawal-consolidations');
         }
@@ -872,7 +886,7 @@ export class WorkerRuntime {
       }
     };
     if (this.consolidations) {
-      this.consolidationTimer = setInterval(() => void consolidationTick(), 4_000);
+      this.consolidationTimer = setInterval(() => void consolidationTick(), 1_000);
       void consolidationTick();
     }
     void withdrawalOrderTick();
@@ -912,6 +926,7 @@ export class WorkerRuntime {
     if (this.stellarWithdrawTimer) clearInterval(this.stellarWithdrawTimer);
     if (this.withdrawalOrderTimer) clearInterval(this.withdrawalOrderTimer);
     if (this.consolidationTimer) clearInterval(this.consolidationTimer);
+    if (this.starknetPayoutTimer) clearInterval(this.starknetPayoutTimer);
     if (this.depositRouteTimer) clearInterval(this.depositRouteTimer);
     if (this.starknetTimer) clearInterval(this.starknetTimer);
     if (this.strk20Timer) clearInterval(this.strk20Timer);

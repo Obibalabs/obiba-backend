@@ -70,13 +70,14 @@ export class WithdrawalOrderWorker {
 
   private async settleSource(row: SourceRow): Promise<boolean> {
     if (row.status === 'FAILED' || row.status === 'REVIEW') return this.failSource(row, row.status === 'REVIEW');
-    if (row.status !== 'CONFIRMED' || !row.tx_hash) return this.touch(row);
+    const early = row.status === 'PENDING' && row.execution !== 'ACCOUNT_TRANSFER' && row.tx_hash !== null;
+    if ((row.status !== 'CONFIRMED' && !early) || !row.tx_hash) return this.touch(row);
     const payer = row.execution === 'ACCOUNT_TRANSFER' ? row.payer : this.opts.poolAddress;
     if (!payer) return this.touch(row);
     const evidence = await verifyStarknetTransfer(this.opts.starknetReaders, {
       txHash: row.tx_hash, token: this.opts.starknetToken, recipient: row.recipient, amountUnits: BigInt(row.amount), payer,
     });
-    if (evidence.state === 'pending') return this.touch(row);
+    if (evidence.state === 'pending' || (early && evidence.state === 'mismatch')) return this.touch(row);
     if (evidence.state === 'mismatch') {
       this.log.error({ orderId: row.order_id, reason: evidence.reason }, 'withdrawal source does not match its order');
       return this.failSource(row, evidence.reason !== 'reverted');

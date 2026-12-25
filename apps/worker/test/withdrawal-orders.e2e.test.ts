@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { Pool, type PoolClient } from 'pg';
 import pino from 'pino';
 import { CONSOLIDATION_NETWORKS, SettlementError, type SettlementVerifiers } from '@obiba/intents';
@@ -173,6 +175,52 @@ describePg('Withdrawal orders', () => {
     expect(await state(id)).toMatchObject({ state: 'COMPLETED', destination_tx: tx, received: '5' });
     expect(await networkUnits()).toBe('25000000');
     expect((await admin.query('select count(*)::int as n from ledger.journals where op_ref = $1', ['withdrawal_order_source:' + id])).rows[0].n).toBe(1);
+  });
+
+  test('Savings money is confirmed from its own receipt without waiting for the Savings sync', async () => {
+    const { order } = await savings();
+    const operation = await strk20(order.order_id, 5_000_000n, RECIPIENT);
+    expect(await bind(order.order_id, operation)).toBe('OK');
+    const tx = hex();
+    await admin.query(`update starknet.strk20_operations set state = 'SUBMITTED', transaction_hash = $2, submission_nonce = '0x1',
+      proof_block_number = 1, proof_block_hash = '0x1' where id = $1`, [operation, tx]);
+    await worker().run();
+    expect((await state(order.order_id)).state).toBe('SOURCE_PENDING');
+    paid(tx, POOL, '0x6666', 5_000_000n);
+    await worker().run();
+    expect((await state(order.order_id)).state).toBe('SOURCE_PENDING');
+    paid(tx, POOL, RECIPIENT, 5_000_000n);
+    await worker().run();
+    expect(await state(order.order_id)).toMatchObject({ state: 'COMPLETED', destination_tx: tx, received: '5' });
+  });
+
+  test('the relay can read the withdrawals and deposits it has to finish when postgres owns the tables', async () => {
+    const row = await combined();
+    const [stellar] = partsOf(row);
+    await relay(stellar);
+    const c = await admin.connect();
+    try {
+      await c.query('begin');
+      await c.query("do $$ begin if not exists (select 1 from pg_roles where rolname = 'obiba_migrator') then create role obiba_migrator; end if; end $$");
+      await c.query('grant usage, create on schema ops, bridge to obiba_migrator');
+      await c.query('grant select on ops.personal_account_transfers to obiba_migrator');
+      await c.query('alter function bridge.open_confidential_withdrawals(integer) owner to obiba_migrator');
+      await c.query('drop policy if exists bridge_read on ops.withdrawal_orders');
+      await c.query('drop policy if exists bridge_read on ops.network_treasury_deposits');
+      await c.query('drop policy if exists bridge_complete on ops.network_treasury_deposits');
+      await c.query('revoke all on ops.withdrawal_orders from obiba_migrator');
+      await c.query('savepoint before');
+      await c.query('set local role obiba_confidential_bridge');
+      await expect(c.query('select * from bridge.open_confidential_withdrawals(20)')).rejects.toThrow('permission denied');
+      await c.query('rollback to savepoint before');
+      await c.query(readFileSync(join(__dirname, '../../../packages/db/migrations/0115_bridge_reads_withdrawals_and_deposits.sql'), 'utf8'));
+      await c.query('set local role obiba_confidential_bridge');
+      const { rows } = await c.query<{ transfer_id: string }>('select transfer_id from bridge.open_confidential_withdrawals(20)');
+      expect(rows).toHaveLength(1);
+    } finally {
+      await c.query('rollback');
+      c.release();
+    }
   });
 
   test('a receipt that pays someone else goes to review and never completes', async () => {
