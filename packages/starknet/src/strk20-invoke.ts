@@ -51,7 +51,7 @@ function address(value: string, pool: Strk20Pool): string {
   return normalized;
 }
 
-function prepareInvoke(sender: string, calldata: string[], nonce: string, bounds: Strk20GasBounds, maxGasFee: bigint): Strk20Invoke {
+export function prepareInvoke(sender: string, calldata: string[], nonce: string, bounds: Strk20GasBounds, maxGasFee: bigint): Strk20Invoke {
   let maximumFee = 0n;
   const resource_bounds = { ...bounds };
   for (const name of gasNames) {

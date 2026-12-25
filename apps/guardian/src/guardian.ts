@@ -260,6 +260,9 @@ export class Guardian {
         [call.uid],
       );
       rules.within_daily_adds = Number(recent.rows[0]!.n) < MAX_DEVICE_ADDS_PER_DAY;
+    } else {
+      const savings = await this.pool.query<{ state: string }>('select starknet.passkey_savings_state($1, $2) as state', [call.uid, publicKey]);
+      rules.savings_released = savings.rows[0]?.state === 'NONE' || savings.rows[0]?.state === 'EMPTY';
     }
     let chain: ChainPolicy | null = null;
     try {

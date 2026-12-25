@@ -6,6 +6,7 @@ export * from './signer';
 export * from './store';
 export * from './accounts';
 export * from './account-provisioning';
+export * from './passkey-rotation';
 export * from './outside';
 export * from './savings-setup';
 export * from './draws';

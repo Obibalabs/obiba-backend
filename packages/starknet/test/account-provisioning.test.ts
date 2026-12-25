@@ -197,7 +197,34 @@ describePg('Starknet account provisioning on PostgreSQL', () => {
     }
 
     const firstAddress = deployed;
-    await admin.query("update starknet.accounts set status = 'ARCHIVED' where id = $1", [accountId]);
+    const statusOf = async () => (await admin.query('select status from starknet.accounts where id = $1', [accountId])).rows[0].status;
+    await admin.query("update starknet.accounts set status = 'ACTIVE', public_balance_units = 5 where id = $1", [accountId]);
+    await admin.query('delete from starknet.savings_key_backups where account_id = $1', [accountId]);
+    const passkeyId = (await admin.query('select passkey_id from starknet.account_provisioning where account_id = $1', [accountId])).rows[0].passkey_id;
+    const setPasskey = (status: string) => admin.query(
+      `update identity.passkeys set status = $2, wrapped_key = case when $2 = 'active' then $3 end, wrap_iv = case when $2 = 'active' then $4 end,
+         revoked_at = case when $2 = 'revoked' then now() end where id = $1`, [passkeyId, status, 'a'.repeat(64), 'a'.repeat(16)]);
+    let onChain = 7n;
+    const reads = (chain.callContract as unknown as jest.SpyInstance).getMockImplementation()!;
+    jest.spyOn(chain, 'callContract').mockImplementation(async (address, entrypoint, calldata) =>
+      entrypoint === 'balance_of' ? splitU256(onChain) : reads(address, entrypoint, calldata));
+    await setPasskey('revoked');
+    await provisioner.run();
+    expect(await statusOf()).toBe('ACTIVE');
+    await admin.query('update starknet.accounts set public_balance_units = 0 where id = $1', [accountId]);
+    await provisioner.run();
+    expect(await statusOf()).toBe('ACTIVE');
+    onChain = 0n;
+    await setPasskey('active');
+    await provisioner.run();
+    expect(await statusOf()).toBe('ACTIVE');
+    await setPasskey('revoked');
+    await provisioner.run();
+    expect(await statusOf()).toBe('ARCHIVED');
+    expect((await admin.query("select count(*)::int as n from audit.log where action = 'savings.account.retired' and target = $1", [accountId])).rows).toEqual([{ n: 1 }]);
+    expect(submitted).toHaveBeenCalledTimes(automaticAdmission ? 1 : 2);
+    currentTime = new Date(currentTime.getTime() + 16 * 60_000);
+    await setPasskey('active');
     expect(await store.listAccountsByOwner(uid)).toEqual([]);
     admitted = false;
     submitted.mockImplementationOnce(async (request) => {

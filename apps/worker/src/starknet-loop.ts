@@ -8,6 +8,7 @@ import {
   StarknetAccountProvisioning,
   StarknetAccountService,
   StarknetDepositTracking,
+  StarknetPasskeyRotations,
   StarknetPaymentOrchestrator,
   StarknetReconciler,
   StarknetSavingsReturns,
@@ -53,6 +54,7 @@ export class StarknetWorkerLoop {
   readonly provisioning: StarknetAccountProvisioning | null;
   readonly reconciler: StarknetReconciler;
   readonly returns: StarknetSavingsReturns;
+  readonly rotations: StarknetPasskeyRotations | null;
   private tickCount = 0;
 
   constructor(
@@ -99,6 +101,7 @@ export class StarknetWorkerLoop {
     this.relayer = new StarknetRelayerService(this.store, this.chain, deployment, cfg.workerId);
     this.deposits = new StarknetDepositTracking(pool, this.store, this.chain, deployment, cfg.depositScanFromBlock, undefined, onDepositSettled, onDepositDetected);
     this.returns = new StarknetSavingsReturns(pool, new StarknetPaymentOrchestrator(this.store, deployment), onSavingsSettled, onSavingsQueued);
+    this.rotations = submitter ? new StarknetPasskeyRotations(pool, this.chain) : null;
     this.reconciler = new StarknetReconciler(this.store, this.chain, this.accounts, deployment);
   }
 
@@ -128,6 +131,11 @@ export class StarknetWorkerLoop {
       return { sent: 0, returned: 0 };
     });
     if (returns.sent > 0 || returns.returned > 0) this.log.info(returns, 'savings returns');
+    const rotations = await this.rotations?.run().catch((err: unknown) => {
+      this.log.error({ err }, 'savings passkey moves unavailable');
+      return null;
+    });
+    if (rotations && (rotations.moved || rotations.failed || rotations.retrying)) this.log.info(rotations, 'savings passkey moves');
     const relayerRes = await this.relayer.processBatch(20);
     const confirmRes = await this.reconciler.reconcileSubmittedOperations(30);
     if (confirmRes.confirmed > 0) await this.beforeDrawsSettle?.();

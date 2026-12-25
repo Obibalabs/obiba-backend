@@ -63,6 +63,7 @@ import { DEPOSIT_ROUTES, ReceiveResolver, buildDepositRoutes } from './modules/r
 import { BusinessPrivacyResolver } from './modules/business-privacy.resolver';
 import { BusinessPrivacyService } from './modules/business-privacy.service';
 import { StarknetBackendService } from './modules/starknet.service';
+import { SavingsPasskeyResolver } from './modules/savings-passkey.resolver';
 import { StarknetResolver } from './modules/starknet.resolver';
 import { NetworkDrawsResolver } from './modules/network-draws.resolver';
 import { SavingsProviders, SavingsResolver } from './modules/savings.resolver';
@@ -165,6 +166,7 @@ export class AppModule {
       PrivateBalanceResolver,
       PayrollResolver,
       StarknetBackendService,
+      SavingsPasskeyResolver,
       StarknetResolver,
       NetworkDrawsResolver,
       SavingsProviders,

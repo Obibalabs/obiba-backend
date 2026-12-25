@@ -90,6 +90,14 @@ input AuthorizeNetworkDrawInput {
   units: String!
 }
 
+input AuthorizeSavingsPasskeyMoveInput {
+  digest: String!
+  responseJson: String!
+  signature: [String!]!
+  wrapIv: String
+  wrappedKey: String
+}
+
 input AuthorizeSavingsReturnInput {
   accountId: ID!
   amountUnits: String!
@@ -800,6 +808,7 @@ type Mutation {
   approveStrk20Allowance(operationId: ID!): Boolean!
   approveStrk20Operation(input: Strk20ApprovalInput!): Boolean!
   authorizeNetworkDraw(input: AuthorizeNetworkDrawInput!): NetworkDrawView!
+  authorizeSavingsPasskeyMove(input: AuthorizeSavingsPasskeyMoveInput!): Boolean!
   authorizeSavingsReturn(input: AuthorizeSavingsReturnInput!): Boolean!
   beginCheckoutApproval(checkoutId: String!, sourceAccountId: String!): PaymentApproval!
   beginCommercePayoutApproval(businessId: String!, units: String!): PaymentApproval!
@@ -879,6 +888,7 @@ type Mutation {
   preparePayroll(approveDays: Int, approverUids: [ID!], businessId: ID!, draft: PayrollDraftRevision, externalApproved: Boolean! = false, lines: [PayrollLineInput!], period: String!, prepareDays: Int, privacy: PrivacyMode, requiredApprovals: Int): PreparedPayroll!
   prepareRemoveDevice(approvalJson: String, publicKey: String!): AccountCall!
   prepareSavingsOperation(input: SavingsOperationInput!): SavingsOperationView!
+  prepareSavingsPasskeyMove(devicePublicKey: String!): SavingsPasskeyMoveView!
   prepareSavingsReturn(input: PrepareSavingsReturnInput!): SavingsReturnChallengeView!
   prepareSavingsWithdrawal(id: ID!): SavingsOperationView!
   prepareStarknetSavings(input: StarknetSavingsProofInput!): StarknetSavingsChallengeView!
@@ -1885,6 +1895,8 @@ type Query {
   savingsBalance: SavingsBalanceView!
   savingsDelivery(businessId: ID!, limit: Int! = 25): SavingsDeliveryView!
   savingsHistory(limit: Int! = 25): [SavingsActivityView!]!
+  savingsPasskey: SavingsPasskeyView
+  savingsPasskeyMoveState(digest: String!): String
   savingsPayoutRoutes(businessId: ID!, employeeIds: [ID!]!): [SavingsPayoutDecisionView!]!
   savingsRecipient(query: String!): SavingsRecipientView!
   savingsRecipientRoutes(query: String!): SavingsRoutesView!
@@ -2342,6 +2354,25 @@ type SavingsOperationView {
   requiresDeviceAuthorization: Boolean!
   state: String!
   verb: String!
+}
+
+type SavingsPasskeyMoveView {
+  credentialId: String!
+  digest: String!
+  prfSalt: String!
+}
+
+type SavingsPasskeyView {
+  accountAddress: String!
+  accountId: ID!
+  busy: Boolean!
+  chainId: String!
+  credentialId: String!
+  devicePublicKey: String!
+  holds: Boolean!
+  prfSalt: String!
+  wrapIv: String
+  wrappedKey: String
 }
 
 type SavingsPayoutDecisionView {

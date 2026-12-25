@@ -158,6 +158,13 @@ export class RpcStarknetClient implements StarknetChainClient {
     return normalizeHex(await this.rpc<string>('starknet_getNonce', [block, normalizeHex(account)]));
   }
 
+  async getGasPrices(): Promise<{ l1_gas: bigint; l1_data_gas: bigint; l2_gas: bigint }> {
+    const block = await this.rpc<Record<'l1_gas_price' | 'l1_data_gas_price' | 'l2_gas_price', { price_in_fri: string }>>(
+      'starknet_getBlockWithTxHashes', ['latest']);
+    return { l1_gas: BigInt(block.l1_gas_price.price_in_fri), l1_data_gas: BigInt(block.l1_data_gas_price.price_in_fri),
+      l2_gas: BigInt(block.l2_gas_price.price_in_fri) };
+  }
+
   async submitSignedInvoke(transaction: import('./strk20-invoke').Strk20Invoke): Promise<string> {
     try {
       const result = await this.rpc<{ transaction_hash: string }>('starknet_addInvokeTransaction', [transaction]);

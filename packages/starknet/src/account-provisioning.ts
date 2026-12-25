@@ -3,7 +3,7 @@ import { cose, decodeCredentialPublicKey } from '@simplewebauthn/server/helpers'
 import type { Pool, PoolClient } from 'pg';
 import { constants, hash } from 'starknet';
 import type { StarknetAccountService } from './accounts';
-import { hexEquals, normalizeHex, splitU256, STARKNET_SEPOLIA_CHAIN_ID } from './assets';
+import { hexEquals, normalizeHex, splitU256, STARKNET_SEPOLIA_CHAIN_ID, unpackU256 } from './assets';
 import type { RpcStarknetClient } from './rpc';
 import type { PgStarknetStore } from './store';
 import type { StarknetAccountRecord, StarknetCallPayload, StarknetDeploymentConfig } from './types';
@@ -35,9 +35,9 @@ interface Admission {
   sponsor: string;
 }
 
-function readPasskey(credential: Credential, rpIdHash: string) {
+export function passkeyPoint(publicKey: string): { x: string; y: string } | null {
   try {
-    const key = decodeCredentialPublicKey(Buffer.from(credential.public_key, 'base64url'));
+    const key = decodeCredentialPublicKey(Buffer.from(publicKey, 'base64url'));
     if (!cose.isCOSEPublicKeyEC2(key) || key.get(cose.COSEKEYS.crv) !== cose.COSECRV.P256 ||
         key.get(cose.COSEKEYS.alg) !== cose.COSEALG.ES256) return null;
     const x = key.get(cose.COSEKEYS.x);
@@ -49,15 +49,15 @@ function readPasskey(credential: Credential, rpIdHash: string) {
       key: { kty: 'EC', crv: 'P-256', x: xBytes.toString('base64url'), y: yBytes.toString('base64url') },
       format: 'jwk',
     });
-    return {
-      id: credential.id,
-      x: normalizeHex('0x' + xBytes.toString('hex')),
-      y: normalizeHex('0x' + yBytes.toString('hex')),
-      rpIdHash,
-    };
+    return { x: normalizeHex('0x' + xBytes.toString('hex')), y: normalizeHex('0x' + yBytes.toString('hex')) };
   } catch {
     return null;
   }
+}
+
+function readPasskey(credential: Credential, rpIdHash: string) {
+  const point = passkeyPoint(credential.public_key);
+  return point && { id: credential.id, ...point, rpIdHash };
 }
 
 export class StarknetAccountProvisioning {
@@ -99,6 +99,7 @@ export class StarknetAccountProvisioning {
       if (!locked) return { linked: 0, failed: 0 };
       if (!hexEquals(await this.chain.getChainId(), this.chainId)) throw new Error('Starknet provisioning chain mismatch');
 
+      await this.retireRemovedPasskeys(db);
       await db.query(
         `update starknet.account_provisioning p
          set salt = gen_random_uuid(), passkey_id = null, deployment_address = null, deployment_tx_hash = null,
@@ -155,6 +156,40 @@ export class StarknetAccountProvisioning {
         throw new Error('Starknet provisioning lock release failed');
       }
       db.release();
+    }
+  }
+
+  private async retireRemovedPasskeys(db: PoolClient) {
+    await db.query(
+      `update starknet.account_provisioning p
+       set salt = gen_random_uuid(), passkey_id = null, deployment_address = null, deployment_tx_hash = null,
+           deployment_retry_at = null, admission_tx_hash = null, admission_retry_at = null, next_attempt_at = $3
+       from identity.passkeys k
+       where k.id = p.passkey_id and k.status = 'revoked' and p.account_id is null
+         and p.chain_id = $1 and p.asset_contract = $2`,
+      [this.chainId, this.asset, this.now()],
+    );
+    const { rows } = await db.query<{ account_id: string; address: string; owner_uid: string; device: string }>(
+      `select a.id as account_id, a.smart_account_address as address, a.owner_uid, k.device_public_key as device
+       from starknet.account_provisioning p
+       join starknet.accounts a on a.id = p.account_id and a.status = 'ACTIVE'
+       join identity.passkeys k on k.id = p.passkey_id and k.status = 'revoked'
+       where p.chain_id = $1 and p.asset_contract = $2
+         and starknet.passkey_savings_state(p.owner_uid, k.device_public_key) = 'EMPTY'
+       order by a.id limit 5`,
+      [this.chainId, this.asset],
+    );
+    for (const row of rows) {
+      const held = await this.chain.callContract(this.asset, 'balance_of', [row.address]).catch(() => null);
+      if (held?.length !== 2 || unpackU256(held, 0) !== 0n) continue;
+      await db.query(
+        `with retired as (
+           update starknet.accounts set status = 'ARCHIVED', updated_at = now()
+           where id = $1 and status = 'ACTIVE' and starknet.passkey_savings_state($2, $3) = 'EMPTY' returning id)
+         insert into audit.log(actor, action, target, outcome, details)
+         select 'worker', 'savings.account.retired', id::text, 'ALLOWED', '{"reason":"passkey_removed"}'::jsonb from retired`,
+        [row.account_id, row.owner_uid, row.device],
+      );
     }
   }
 

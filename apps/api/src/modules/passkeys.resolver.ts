@@ -130,6 +130,13 @@ async function abandon(c: PoolClient, uid: string, callId: string, publicKey: st
   await c.query("update identity.passkeys set status = 'revoked', wrapped_key = null, wrap_iv = null, revoked_at = now() where uid = $1 and device_public_key = $2 and status = 'pending'", [uid, publicKey]);
 }
 
+async function requireSavingsReleased(c: PoolClient, publicKey: string): Promise<void> {
+  const r = await c.query<{ state: string }>('select starknet.my_passkey_savings_state($1) as state', [publicKey]);
+  const state = r.rows[0]?.state;
+  if (state === 'HOLDS') throw appError('CONFLICT', 'savings');
+  if (state !== 'NONE' && state !== 'EMPTY') throw appError('CONFLICT', 'busy');
+}
+
 async function lockUser(c: PoolClient, uid: string): Promise<void> {
   await c.query("select pg_advisory_xact_lock(hashtextextended('obiba:device-change:' || $1, 0))", [uid]);
 }
@@ -323,12 +330,14 @@ export class PasskeysResolver {
     const { uid } = identityOf(req);
     validKey(publicKey, 'publicKey');
     const idToken = bearer(req);
+    await withUserTx(this.pool, uid, (c) => requireSavingsReleased(c, publicKey));
     await this.requireApproval(req, uid, 'remove', publicKey, approvalJson);
     const call = await this.store(
       uid,
       async (c, accountId) => {
         const d = await c.query<{ kind: string }>("select kind from identity.devices where uid = $1 and public_key = $2 and status = 'active'", [uid, publicKey]);
         if (!d.rows[0]) throw appError('NOT_FOUND', 'publicKey');
+        await requireSavingsReleased(c, publicKey);
         const active = await c.query<{ n: string }>("select count(*)::text as n from identity.devices where uid = $1 and status = 'active'", [uid]);
         if (Number(active.rows[0]!.n) < 2) throw appError('CONFLICT', 'lastDevice');
         return { accountId, publicKey, kind: 'device_remove', ref: d.rows[0].kind };
