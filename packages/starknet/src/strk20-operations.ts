@@ -372,12 +372,14 @@ export class Strk20Operations {
     });
   }
 
-  private async recordedOutputs(accountId: string, tx: string, block: Strk20ProofBlock): Promise<Strk20DiscoveredNote[]> {
+  private async recordedOutputs(accountId: string, tx: string, block: Strk20ProofBlock): Promise<Strk20DiscoveredNote[] | null> {
+    const covered = await this.db.query(
+      'select 1 from starknet.strk20_note_snapshots where account_id = $1 and block_number >= $2', [accountId, block.number],
+    );
+    if (!covered.rowCount) return null;
     const { rows } = await this.db.query<NoteRow>(
       `select n.note_id, n.nullifier, n.amount_units from starknet.strk20_notes n
-       join starknet.strk20_note_snapshots s on s.account_id = n.account_id
-       where n.account_id = $1 and n.created_tx_hash = $2 and n.created_block = $3 and n.spent_block is null
-         and n.verified_block = s.block_number and n.verified_block_hash = s.block_hash and s.block_number >= $3
+       where n.account_id = $1 and n.created_tx_hash = $2 and n.created_block = $3 and n.verified_block >= $3
        order by n.note_id`,
       [accountId, strk20Felt(tx), block.number],
     );
@@ -404,7 +406,7 @@ export class Strk20Operations {
        where strk20_notes.account_id = excluded.account_id and strk20_notes.nullifier = excluded.nullifier
          and strk20_notes.amount_units = excluded.amount_units and strk20_notes.created_block = excluded.created_block
          and strk20_notes.created_tx_hash = excluded.created_tx_hash
-         and strk20_notes.spent_block is null`,
+         and (strk20_notes.spent_block is null or strk20_notes.spent_block > excluded.verified_block)`,
       [id, accountId, nullifier, String(amount), note.createdBlock, block.number, strk20Felt(block.hash), strk20Felt(note.transactionHash)],
     );
     if (!rowCount) throw new Error('STRK20 note changed');
@@ -547,8 +549,9 @@ export class Strk20Operations {
         return atReceipt(await discover(address, block));
       } catch (error) {
         const recorded = await this.recordedOutputs(accountId, tx, block);
-        if (recorded.length === 0 && operation.direction !== 'WITHDRAW') throw error;
-        return recorded;
+        const mayBeEmpty = operation.direction === 'WITHDRAW' || (operation.direction === 'TRANSFER' && accountId === operation.account_id && recorded !== null);
+        if (!recorded?.length && !mayBeEmpty) throw error;
+        return recorded ?? [];
       }
     };
     const [change, credits, reserved] = await Promise.all([

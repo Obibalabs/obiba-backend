@@ -45,6 +45,7 @@ export class Strk20WorkerLoop {
   private readonly approvals: Strk20ApprovalStore;
   private compatible: boolean | null = null;
   private tickCount = 0;
+  private lastFailures = '';
   private readonly discoveryBatch = 50;
   private readonly discoveryLanes = 4;
 
@@ -109,8 +110,11 @@ export class Strk20WorkerLoop {
     const reconciled = await this.agent.reconcile();
     const discovered = await this.discoverNotes();
     const expired = await this.approvals.expire().catch(() => 0);
+    const failures = JSON.stringify(reconciled.failures ?? reconciled.failed);
+    const failuresChanged = failures !== this.lastFailures && (reconciled.failed > 0 || this.lastFailures !== '');
+    this.lastFailures = failures;
     if (shielded.prepared > 0 || shielded.skipped > 0 || reconciled.settled > 0 ||
-        reconciled.superseded > 0 || reconciled.failed > 0 || discovered > 0 || indexed > 0 || expired > 0) {
+        reconciled.superseded > 0 || failuresChanged || discovered > 0 || indexed > 0 || expired > 0) {
       this.log.info({ ...shielded, ...reconciled, discovered, indexed, expired }, 'strk20 worker cycle');
     }
   }
