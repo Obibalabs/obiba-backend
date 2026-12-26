@@ -29,6 +29,8 @@ export const SELECTORS: Record<string, string> = {
   get_nonce: '0x1ac47721ee58ba2813c2a816bca188512839a00d3970f67c05eab986b14006d',
   auditor_key: '0x1bed13bfc639fcb784c43548007c185de01257d45846f054579c319a6a3f426',
   get_public_key: '0x1a35984e05126dbecb7c3bb9929e7dd9106d460c59b1633739a5c733a5fb13b',
+  get_auditor_public_key: '0xb51b7502a1988e54b03bbb621eb9c30b8babc8650c8c741e667753f1e525da',
+  get_enc_private_key: '0x1d990aa85657e6bceb6fd0956a887d061c9346a73ac4a31388771bd67b46e29',
   is_valid_signature: '0x28420862938116cb3bbdbedee07451ccc54d4e9412dbef71142ad1980a30941',
   get_passkey: '0x198e5644ac6a4e62a7e8c39172c1c12c11173ea7460ae12ef0184e3386b6329',
   get_passkey_rp_id_hash: '0x4067704e4948c73bd471d81680cad5902bb7b6bca70adc523282c0a220e31d',

@@ -185,7 +185,8 @@ export class PasskeysResolver {
   @RequireFreshSession()
   @RateLimit('passkey_options', 'passkey_options_ip')
   async beginPasskeyRegistration(@Context('req') req: ObibaRequest): Promise<PasskeyRegistrationOptions> {
-    const { uid } = identityOf(req);
+    const { uid, emailVerified } = identityOf(req);
+    if (!emailVerified) throw appError('EMAIL_NOT_VERIFIED');
     const ctx = await withUserTx(this.pool, uid, async (c) => {
       await activeAccount(c, uid);
       await expireStale(c, uid);
@@ -210,7 +211,8 @@ export class PasskeysResolver {
   @RateLimit('passkey_verify', 'passkey_verify_ip')
   @KillSwitch('provisioning')
   async finishPasskeyRegistration(@Context('req') req: ObibaRequest, @Args('input') input: FinishPasskeyRegistrationInput): Promise<AccountCall> {
-    const { uid } = identityOf(req);
+    const { uid, emailVerified } = identityOf(req);
+    if (!emailVerified) throw appError('EMAIL_NOT_VERIFIED');
     validKey(input.devicePublicKey, 'devicePublicKey');
     if (!WRAPPED.test(input.wrappedKey)) throw appError('BAD_INPUT', 'wrappedKey');
     if (!IV.test(input.iv)) throw appError('BAD_INPUT', 'iv');
