@@ -117,6 +117,8 @@ export async function startStrk20Agent(options) {
     },
     'POST /allowance': async (body) => runtime.approveAllowance(String(body.operationId ?? ''), String(body.userId ?? ''), String(body.asset ?? '')),
     'POST /execute': async (body) => runtime.execute(String(body.operationId ?? ''), String(body.userId ?? '')),
+    'POST /register': async (body) => runtime.register(String(body.accountId ?? ''), String(body.userId ?? ''),
+      { maxGasFee: BigInt(body.maxGasFee ?? 0), maxPoolFee: BigInt(body.maxPoolFee ?? 0) }),
     'POST /reconcile': async () => runtime.reconcile(),
   };
 

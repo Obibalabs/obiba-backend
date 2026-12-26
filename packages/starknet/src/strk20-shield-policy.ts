@@ -228,6 +228,19 @@ export function assertStrk20Shield(calldata: string[], policy: Strk20ShieldPolic
   return { amountUnits, noteId: note[0]!, noteIndex: matchedIndex };
 }
 
+export function assertStrk20Registration(calldata: string[], policy: {
+  account: string; token: string; viewingKey: string; auditorPublicKey: string;
+}): void {
+  const { actions, screening } = decodeStrk20Apply(calldata);
+  if (screening !== null) throw new Error('STRK20 registration rejected');
+  try {
+    assertRegistration(actions, strk20Felt(policy.account, addressLimit), strk20Felt(policy.token, addressLimit),
+      policy.viewingKey, policy.auditorPublicKey);
+  } catch {
+    throw new Error('STRK20 registration rejected');
+  }
+}
+
 export type Strk20PayoutPolicy = {
   account: string;
   token: string;

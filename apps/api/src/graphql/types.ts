@@ -662,6 +662,8 @@ export class PendingPrivateItem {
   @Field() expiresAt!: string;
   @Field() createdAt!: string;
   @Field(() => String, { nullable: true }) txHash!: string | null;
+  @Field() rail!: string;
+  @Field(() => ID, { nullable: true }) recipientRef!: string | null;
 }
 
 @InputType()

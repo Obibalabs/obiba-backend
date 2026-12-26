@@ -804,6 +804,7 @@ type MoneyRequestView {
 
 type Mutation {
   acceptInvitation(token: String!): AcceptResult!
+  acceptSavingsPayments(accountId: ID!): Boolean!
   activateStarknetSavings(input: ActivateStarknetSavingsInput!): String!
   addPersonalContactToBusiness(businessId: ID!, category: String, department: String, payrollId: String, personalContactId: ID!): BusinessContact!
   approvePayrollSchedule(approvalJson: String, businessId: ID!, externalApproved: Boolean! = false, scheduleHash: String!, version: Int!): PayrollSchedule!
@@ -857,6 +858,7 @@ type Mutation {
   createPaymentLink(input: CreatePaymentLinkInput!): CheckoutView!
   createPendingPrivatePayment(clientId: String!, to: String!, units: String!): PendingPrivatePayment!
   createPersonalAccount(input: CreatePersonalAccountInput!): PersonalAccount!
+  createSavingsPending(clientId: String!, to: String!, units: String!): SavingsPendingView!
   createTreasuryTransfer(approvalJson: String, businessId: ID!, clientId: String!, kind: TreasuryTransferKind!, note: String, recipientTag: String, units: String!): TreasuryTransfer!
   deactivatePersonalAccount(input: DeactivatePersonalAccountInput!): PersonalAccount!
   decidePayroll(approvalJson: String, businessId: ID!, decision: Decision!, externalApproved: Boolean! = false, instructionHash: String!, runId: ID!): Boolean!
@@ -943,6 +945,7 @@ type Mutation {
   savePersonalContact(input: PersonalContactInput!): PersonalContact!
   savePrivateKeyBackup(account: String!, credentialId: String!, iv: String!, wrappedSecret: String!): Boolean!
   saveRecipients(businessId: ID!, externalApproved: Boolean! = false, rows: [RecipientInput!]!): [ID!]!
+  saveSavingsKey(input: SavingsKeyInput!): Boolean!
   sendFromPersonalAccount(approvalJson: String, input: PersonalPaymentInput!): PersonalPaymentResult!
   sendPhoneVerificationCode: PhoneCode!
   sendPrivatePayment(clientId: String!, invocation: InvocationInput!, requestId: String, requestProof: String, to: String!): PrivatePayment!
@@ -964,6 +967,7 @@ type Mutation {
   startInvoicePayment(input: StartInvoicePaymentInput!): InvoicePayment!
   startRecovery(kitSignature: String, newPublicKey: String!): RecoveryView!
   startSavingsAdd(input: PrepareSavingsReturnInput!): Boolean!
+  startSavingsReceiving(accountId: ID!): Boolean!
   submitAccountCall(callId: String!, signedDelegate: String!): AccountCall!
   submitSavingsViewingKey(input: SavingsViewingKeyInput!): Boolean!
   submitSavingsWithdrawal(id: ID!, invocation: InvocationInput!): WithdrawalOrderResult!
@@ -1343,6 +1347,8 @@ type PendingPrivateItem {
   direction: String!
   expiresAt: String!
   paymentId: String!
+  rail: String!
+  recipientRef: ID
   state: String!
   txHash: String
 }
@@ -2256,7 +2262,9 @@ type SavingsActivityView {
   explorerUrl: String
   id: ID!
   occurredAt: String!
+  person: String
   providerId: String!
+  requested: Boolean!
   state: String!
   txRef: String
   verb: String!
@@ -2340,6 +2348,14 @@ input SavingsKeyBackupInput {
   wrappedKey: String!
 }
 
+input SavingsKeyInput {
+  accountId: ID!
+  publicKeyX: String!
+  publicKeyY: String!
+  wrapIv: String!
+  wrappedKey: String!
+}
+
 input SavingsOperationInput {
   amountUnits: String!
   providerId: String
@@ -2394,6 +2410,11 @@ type SavingsPayoutRouteView {
   reference: String!
   requiresRecipientSetup: Boolean!
   unavailableReason: String
+}
+
+type SavingsPendingView {
+  expiresAt: Int!
+  paymentId: ID!
 }
 
 type SavingsProviderView {
@@ -2702,6 +2723,7 @@ input Strk20OperationInput {
   maxGasFee: String!
   maxPoolFee: String!
   moneyRequestId: ID
+  pendingPaymentId: ID
   recipientAccountId: ID
   requestKey: String!
 }

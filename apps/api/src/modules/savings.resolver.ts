@@ -105,6 +105,8 @@ export class SavingsActivityView {
   @Field(() => String, { nullable: true }) txRef!: string | null;
   @Field(() => String, { nullable: true }) explorerUrl!: string | null;
   @Field() occurredAt!: string;
+  @Field(() => String, { nullable: true }) person!: string | null;
+  @Field() requested!: boolean;
 }
 
 @ObjectType()
@@ -335,6 +337,8 @@ export class SavingsResolver {
       txRef: e.txRef,
       explorerUrl: e.explorerUrl,
       occurredAt: e.occurredAt,
+      person: e.person,
+      requested: e.requested,
     }));
   }
 

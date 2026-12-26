@@ -1,5 +1,5 @@
 import {
-  assertStrk20Shield, assertStrk20Transfer, assertStrk20Withdraw, decodeStrk20Apply, strk20ChannelKey,
+  assertStrk20Registration, assertStrk20Shield, assertStrk20Transfer, assertStrk20Withdraw, decodeStrk20Apply, strk20ChannelKey,
   strk20NoteId, strk20NoteStorageAddress, strk20NextNoteIndex, strk20Nullifier, strk20PublicKey,
   strk20SelfChannelKey, strk20SubchannelMarker,
 } from '../src/strk20-shield-policy';
@@ -284,5 +284,24 @@ describe('a private transfer may not pay out public money', () => {
   it('refuses a transfer that also withdraws or deposits', () => {
     expect(() => assertStrk20Transfer(withdrawCalldata())).toThrow('STRK20 transfer rejected');
     expect(() => assertStrk20Transfer(shieldCalldata())).toThrow('STRK20 transfer rejected');
+  });
+});
+
+describe('registration only opens an account', () => {
+  const owner = '0x2a69e83024ed3fa051f15bfc34304287e54f38185879d7395c4cee0929a9214';
+  const registration = ['0x8', '0x0', '0x1e536ce7ef4ac367c4505a8bed8d4fadfc771009818a641bfaaa18167daf239', '0x1', '0x3599826b68f16db6ce7f5474869a0725939dd7728b4b1438d6808f857fdf6c0', '0x0', '0x156e68a357cc45be926e36e3ae0b1327abefc46451e6696484652b0ab5a557e', '0x3', '0x70d3b41ffbc547883de498fbc36778926d97a0042cdb976b3a94e78cbbab66a', '0x692ac135f5de7b8605db5b3f858dfcc143e4a6b8a1e0cae7f70b8f2f4f4851', '0x36747d42c20dcfacc8482bb4c0224db6b0fd8c618888c504a4ff6d2d5d6dec8', '0x4', '0x2a69e83024ed3fa051f15bfc34304287e54f38185879d7395c4cee0929a9214', '0x3599826b68f16db6ce7f5474869a0725939dd7728b4b1438d6808f857fdf6c0', '0x70d3b41ffbc547883de498fbc36778926d97a0042cdb976b3a94e78cbbab66a', '0x692ac135f5de7b8605db5b3f858dfcc143e4a6b8a1e0cae7f70b8f2f4f4851', '0x36747d42c20dcfacc8482bb4c0224db6b0fd8c618888c504a4ff6d2d5d6dec8', '0x1', '0x2a69e83024ed3fa051f15bfc34304287e54f38185879d7395c4cee0929a9214', '0x24767998303acbe8ede3b5e260ef1f24354e72bfb0e8d36a59aea4e7d987e90', '0x27476e90e0a08850d4cbf2b425686f892374694565372f2bfc5bef4cd299ba3', '0x334e530f4538c0f0a8e9abf68addf267226c27dce229a75560e6d174495d3e7', '0x0', '0xa3d23d14a87fec7d825fed3d2c1a9641955e3586c9c0049561a6b4f4f94dce', '0x1', '0x1', '0x0', '0x62ef152446b1a4d05fef669d60029c4423a0569ccedb582e34e439d053d3534', '0x2', '0x17964b0264369fb471b16adadc1c2cabef86b3273702378c768a61208ae56a', '0x7c13818bf9e0a900cd8ea79a4184d515be795073dae7b755873a04f92c356ac', '0x0', '0x640c2878da061b64cb121cd6a858f68bbf63fc8c7196acbbb1fc9f6d40c2607', '0x2', '0x74b46c10c1f04191a0160d7d53504b6b2041785c0a23c428745a5b9b1501293', '0xa020f7750d2c291a5b5a122c701e3eef431530bceb6ee3c5764c3b3cb91d61', '0x0', '0x62e145ef338dca3379378bfbb645049091962d19d0caff0c9b9c782ef186856', '0x1', '0x1', '0x1'];
+  const auditorPublicKey = registration[7]!;
+  const check = (calldata: string[]) => () => assertStrk20Registration(calldata, { account: owner, token, viewingKey, auditorPublicKey });
+
+  it('refuses a registration made with a key the owner does not hold', () => {
+    expect(decodeStrk20Apply(registration).actions).toHaveLength(8);
+    expect(check(registration)).toThrow('STRK20 registration rejected');
+  });
+
+  it('refuses money moving in place of, or beside, a registration', () => {
+    expect(check(shieldTx)).toThrow('STRK20 registration rejected');
+    const [, ...rest] = registration;
+    const tail = rest.pop()!;
+    expect(check(['0x9', ...rest, '0x3', other, token, '0x1', tail])).toThrow('STRK20 registration rejected');
   });
 });

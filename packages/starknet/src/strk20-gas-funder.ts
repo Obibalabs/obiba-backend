@@ -4,7 +4,7 @@ import type { RelayerSubmitter } from './rpc';
 import { Strk20FeeSponsor, type Strk20SponsorLimits } from './strk20-sponsor';
 import type { StarknetTxReceipt } from './types';
 
-export type Strk20GasRequest = { accountId: string; operationId: string; address: string; requiredFri: bigint };
+export type Strk20GasRequest = { accountId: string; operationId: string | null; address: string; requiredFri: bigint };
 
 type FunderChain = {
   callContract(address: string, entrypoint: string, calldata: string[]): Promise<string[]>;
@@ -82,7 +82,7 @@ export class Strk20GasFunder {
     let transactionHash: string;
     try {
       ({ txHash: transactionHash } = await this.submitter.submit({
-        actorAddress: address, opId: operationId, outsideNonce: null,
+        actorAddress: address, opId: operationId ?? plan.id, outsideNonce: null,
         calls: [{ contractAddress: this.token, entrypoint: 'transfer', calldata: [address, ...splitU256(plan.unitsFri)] }],
       }));
     } catch (error) {

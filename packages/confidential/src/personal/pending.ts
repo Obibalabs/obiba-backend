@@ -68,6 +68,8 @@ export interface PendingListItem {
   expiresAt: string;
   createdAt: string;
   txHash: string | null;
+  rail: 'DEVICE' | 'SAVINGS';
+  recipientRef: string | null;
 }
 
 export interface PendingLedger {

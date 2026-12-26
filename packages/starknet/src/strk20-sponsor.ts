@@ -40,7 +40,7 @@ export class Strk20FeeSponsor {
 
   async plan(input: {
     accountId: string;
-    operationId: string;
+    operationId: string | null;
     requiredFri: bigint;
     accountBalanceFri: bigint;
     sponsorBalanceFri: bigint;

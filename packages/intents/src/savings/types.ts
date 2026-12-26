@@ -109,6 +109,8 @@ export interface SavingsHistoryEntry {
   txRef: string | null;
   explorerUrl: string | null;
   occurredAt: string;
+  person: string | null;
+  requested: boolean;
 }
 
 export interface SavingsRecipientResolution {

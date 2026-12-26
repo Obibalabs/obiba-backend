@@ -18,7 +18,7 @@ export type Strk20ApprovalChallenge = {
   account: string;
   recipient: string | null;
   asset: string;
-  direction: Strk20Intent['direction'];
+  direction: Strk20Intent['direction'] | 'REGISTER';
   amountUnits: string;
   maxGasFee: string;
   maxPoolFee?: string;
@@ -126,6 +126,10 @@ export class Strk20AgentClient {
 
   execute(operationId: string, userId: string): Promise<Strk20SubmissionResult> {
     return this.call('POST', 'execute', { operationId, userId });
+  }
+
+  register(accountId: string, userId: string, limits: { maxGasFee: bigint; maxPoolFee: bigint }): Promise<Strk20SubmissionResult> {
+    return this.call('POST', 'register', { accountId, userId, ...limits });
   }
 
   refresh(accountId: string, uid: string, maxPoolFee: bigint): Promise<{ refreshed: boolean }> {

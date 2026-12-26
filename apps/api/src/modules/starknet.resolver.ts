@@ -27,6 +27,9 @@ import { StarknetBackendService } from './starknet.service';
 import { STRK20_FEE_CEILING } from './savings/strk20.provider';
 import { requireSavingsSpending } from '../security/savings-hold';
 
+const PENDING_SECONDS = 7 * 86_400;
+const PENDING_GRACE_SECONDS = 3 * 86_400;
+const PENDING_MAX_OPEN = 20;
 const EXECUTE_GRACE_MS = 4_000;
 const ALLOWANCE_WAIT_MS = 90_000;
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -296,6 +299,22 @@ export class Strk20OperationInput {
   @Field() maxPoolFee!: string;
   @Field(() => ID, { nullable: true }) recipientAccountId?: string;
   @Field(() => ID, { nullable: true }) moneyRequestId?: string | null;
+  @Field(() => ID, { nullable: true }) pendingPaymentId?: string | null;
+}
+
+@InputType()
+export class SavingsKeyInput {
+  @Field(() => ID) accountId!: string;
+  @Field() publicKeyX!: string;
+  @Field() publicKeyY!: string;
+  @Field() wrappedKey!: string;
+  @Field() wrapIv!: string;
+}
+
+@ObjectType()
+export class SavingsPendingView {
+  @Field(() => ID) paymentId!: string;
+  @Field(() => Int) expiresAt!: number;
 }
 
 @ObjectType()
@@ -924,6 +943,10 @@ export class StarknetResolver {
       ));
       if (rows[0]?.ok !== true) throw appError('CONFLICT', 'moneyRequestId');
     }
+    const pendingPaymentId = input.pendingPaymentId ?? null;
+    if (pendingPaymentId !== null && (direction !== 'TRANSFER' || moneyRequestId !== null || !isHexId(pendingPaymentId))) {
+      throw appError('BAD_INPUT', 'pendingPaymentId');
+    }
     const prepared = await this.strk20Agent().prepare({
       uid,
       accountId: account.id,
@@ -940,6 +963,12 @@ export class StarknetResolver {
       ));
       if (rows[0]?.ok !== true) throw appError('CONFLICT', 'moneyRequestId');
     }
+    if (pendingPaymentId !== null) {
+      const { rows } = await withUserTx(this.pool, uid, (client) => client.query<{ ok: boolean }>(
+        'select ops.begin_savings_pending($1, $2) as ok', [pendingPaymentId, prepared.operationId],
+      ));
+      if (rows[0]?.ok !== true) throw appError('CONFLICT', 'pendingPaymentId');
+    }
     await this.audit.record({
       actor: uid, action: 'starknet.strk20.prepare', target: account.id, outcome: 'ALLOWED',
       details: { direction, operationId: prepared.operationId },
@@ -949,6 +978,80 @@ export class StarknetResolver {
       expiresAt: prepared.expiresAt,
       noteCount: prepared.notes?.length ?? 0,
     };
+  }
+
+  @Mutation(() => Boolean)
+  @RateLimit('money')
+  async startSavingsReceiving(
+    @Context('req') req: ObibaRequest,
+    @Args('accountId', { type: () => ID }) accountId: string,
+  ): Promise<boolean> {
+    const { uid } = identityOf(req);
+    const account = await this.strk20Account(uid, accountId);
+    return this.startAgentStep(uid, account.id, 'starknet.strk20.register',
+      this.strk20Agent().register(account.id, uid, STRK20_FEE_CEILING));
+  }
+
+  @Mutation(() => Boolean)
+  @RateLimit('savings_step')
+  async saveSavingsKey(@Context('req') req: ObibaRequest, @Args('input') input: SavingsKeyInput): Promise<boolean> {
+    const { uid } = identityOf(req);
+    if (![input.publicKeyX, input.publicKeyY].every((value) => /^0x[0-9a-f]{1,64}$/.test(value)) ||
+        !/^[A-Za-z0-9+/]{64}$/.test(input.wrappedKey) || !/^[A-Za-z0-9+/]{16}$/.test(input.wrapIv)) {
+      throw appError('BAD_INPUT', 'input');
+    }
+    const account = await this.strk20Account(uid, input.accountId);
+    const { rows } = await withUserTx(this.pool, uid, (client) => client.query<{ saved: boolean }>(
+      'select starknet.save_savings_key_backup($1, $2, $3, $4, $5) as saved',
+      [account.id, input.publicKeyX, input.publicKeyY, input.wrappedKey, input.wrapIv]));
+    if (rows[0]?.saved !== true) throw appError('CONFLICT', 'wrappedKey');
+    return true;
+  }
+
+  @Mutation(() => Boolean)
+  @RateLimit('savings_step')
+  async acceptSavingsPayments(
+    @Context('req') req: ObibaRequest,
+    @Args('accountId', { type: () => ID }) accountId: string,
+  ): Promise<boolean> {
+    const { uid } = identityOf(req);
+    const account = await this.strk20Account(uid, accountId);
+    const key = await this.starknet.requireEnabled()
+      .chain.callContract(this.config.STRK20_POOL_CONTRACT!, 'get_public_key', [account.smartAccountAddress])
+      .catch(() => { throw appError('SERVICE_PAUSED', 'savings'); });
+    if (typeof key[0] !== 'string' || BigInt(key[0]) === 0n) return false;
+    await withUserTx(this.pool, uid, (client) => client.query('select ops.ready_savings_pending($1)', [PENDING_GRACE_SECONDS]));
+    return true;
+  }
+
+  @Mutation(() => SavingsPendingView)
+  @RateLimit('money')
+  async createSavingsPending(
+    @Context('req') req: ObibaRequest,
+    @Args('clientId') clientId: string,
+    @Args('to') to: string,
+    @Args('units') units: string,
+  ): Promise<SavingsPendingView> {
+    const { uid } = identityOf(req);
+    if (!/^[A-Za-z0-9_-]{16,64}$/.test(clientId)) throw appError('BAD_INPUT', 'clientId');
+    if (!/^[1-9]\d{0,29}$/.test(units)) throw appError('BAD_INPUT', 'units');
+    const asked = classifyRecipient(to);
+    if (asked.by !== 'handle') throw appError('BAD_INPUT', 'to');
+    try {
+      return await withUserTx(this.pool, uid, async (client) => {
+        const found = (await client.query<{ account_id: string }>('select account_id from ops.resolve_recipient($1)', [asked.value])).rows[0];
+        if (!found) throw appError('NOT_FOUND', 'to');
+        const { rows: [row] } = await client.query<{ payment_id: string; expires_at: string }>(
+          'select * from ops.create_savings_pending($1, $2, $3, $4, $5, $6, $7)',
+          [randomBytes(16).toString('hex'), clientId, found.account_id, units, randomBytes(32).toString('base64url'), PENDING_SECONDS, PENDING_MAX_OPEN]);
+        return { paymentId: row!.payment_id, expiresAt: Number(row!.expires_at) };
+      });
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : '';
+      if (reason === 'PENDING_LIMIT' || reason === 'PENDING_CONFLICT') throw appError('CONFLICT', 'units');
+      if (reason === 'PENDING_RECIPIENT_UNKNOWN') throw appError('NOT_FOUND', 'to');
+      throw error;
+    }
   }
 
   @Query(() => Strk20ApprovalView, { nullable: true })

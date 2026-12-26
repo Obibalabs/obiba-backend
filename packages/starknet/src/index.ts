@@ -37,3 +37,4 @@ export * from './strk20-discovery';
 export * from './strk20-shield-policy';
 export * from './strk20-kms';
 export * from './transfer-evidence';
+export * from './strk20-registrations';

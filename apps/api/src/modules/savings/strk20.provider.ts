@@ -243,7 +243,12 @@ export class Strk20SavingsProvider implements ConfidentialSavingsProvider {
         'select savings_operation_id as id from ops.withdrawal_orders where savings_operation_id = any($1::uuid[])', [rows.map((row) => row.id)],
       );
       const outside = new Set(payouts.map((row) => row.id));
-      return rows.map((row) => ({ ...row, outside: outside.has(row.id) }));
+      const { rows: people } = await client.query<{ id: string; person: string | null; requested: boolean }>(
+        'select * from starknet.savings_history_people($1, $2)', [account.accountRef, rows.map((row) => row.id)],
+      );
+      const other = new Map(people.map((row) => [row.id, row]));
+      return rows.map((row) => ({ ...row, outside: outside.has(row.id), person: other.get(row.id)?.person ?? null,
+        requested: other.get(row.id)?.requested === true }));
     }).catch(() => []);
     return rows.slice(0, Math.max(1, limit)).map((row) => ({
       id: row.id,
@@ -255,6 +260,8 @@ export class Strk20SavingsProvider implements ConfidentialSavingsProvider {
       txRef: row.tx_hash,
       explorerUrl: this.explorer(row.tx_hash),
       occurredAt: row.updated_at.toISOString(),
+      person: row.person,
+      requested: row.requested,
     }));
   }
 

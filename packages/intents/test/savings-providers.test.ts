@@ -217,6 +217,8 @@ describe('mergeSavingsHistory', () => {
     txRef: null,
     explorerUrl: null,
     occurredAt: at,
+    person: null,
+    requested: false,
   });
 
   it('merges newest first across providers and drops duplicates', () => {
@@ -257,6 +259,8 @@ describe('ConfidentialSavingsRegistry', () => {
           txRef: '0xabc',
           explorerUrl: null,
           occurredAt: '2026-12-21T10:00:00.000Z',
+          person: null,
+          requested: false,
         },
       ],
     );

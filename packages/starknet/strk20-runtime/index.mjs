@@ -4,7 +4,7 @@ import { loadStrk20Execution, submitStrk20Allowance } from './execution.mjs';
 import { makeStrk20PrivateCompiler } from './compiler.mjs';
 import { makeStrk20DiscoveryRpc, makeStrk20Submission } from './rpc.mjs';
 
-const { RpcStarknetClient, Strk20Operations, Strk20SepoliaPool, Strk20SepoliaProver, Strk20SubmissionRecovery,
+const { RpcStarknetClient, Strk20Operations, Strk20Registrations, Strk20SepoliaPool, Strk20SepoliaProver, Strk20SubmissionRecovery,
   resolveStrk20Pool, strk20Felt, strk20GasRequirement, strk20Pool } = service;
 const officialPoolStartBlock = 8_271_125;
 
@@ -26,6 +26,7 @@ export async function createStrk20SavingsRuntime(config) {
     throw new Error('STRK20 Sepolia access unavailable');
   }
   const operations = new Strk20Operations(workerPool);
+  const registrations = new Strk20Registrations(workerPool);
   const peers = rpcUrls.map((url) => new RpcStarknetClient(url));
   const chain = new Strk20SepoliaPool(...peers, pool, undefined, undefined, undefined, sessionClassHash);
   const recovery = new Strk20SubmissionRecovery(...peers, pool);
@@ -94,6 +95,7 @@ export async function createStrk20SavingsRuntime(config) {
       prepare: writesRefused,
       approveAllowance: writesRefused,
       execute: writesRefused,
+      register: writesRefused,
       reconcile: writesRefused,
       async refresh(accountId, uid, maximumFee) {
         const block = await proofBlock(accountId, maximumFee);
@@ -144,6 +146,18 @@ export async function createStrk20SavingsRuntime(config) {
         throw error;
       } finally {
         executing.delete(operationId);
+      }
+    },
+    async register(accountId, userId, limits) {
+      const { id, account } = await registrations.open(accountId, userId);
+      try {
+        const block = await proofBlock(accountId, limits.maxPoolFee);
+        return await withViewingKey(account.address, (viewingKeyBytes) => execute.register({ registrationId: id, account, ...limits,
+          accountClassHash, viewingKeyBytes, proofBlock: block, discovery, chain, prover, registrations, privateCompiler, submission, pool,
+          fundGas, authorize: (challenge) => passkeyApproval(userId, challenge) }));
+      } catch (error) {
+        await registrations.release(id).catch(() => undefined);
+        throw error;
       }
     },
     async refresh(accountId, uid, maximumFee) {
