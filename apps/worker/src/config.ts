@@ -111,6 +111,8 @@ const Schema = z
     STRK20_PROVER_RELEASE: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/).optional(),
     STRK20_PROVER_GIT_SHA: z.string().regex(/^[0-9a-f]{8,40}$/).optional(),
     STRK20_PROVER_CIRCUIT_REVISION: z.string().regex(/^[0-9a-f]{40}$/).optional(),
+    STRK20_PAYROLL_ADDRESS: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
+    STRK20_PAYROLL_PUBLIC_KEY: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
     STRK20_INTERVAL_MS: z.coerce.number().int().min(5_000).max(300_000).default(30_000),
     STELLAR_ROUTING_USDC_ASSET: z.string().min(4).max(200).optional(),
     ONECLICK_QUOTE_PUBLIC_KEY: z.string().min(10).optional(),
@@ -173,6 +175,10 @@ const Schema = z
       !c.STRK20_WITNESS_RPC_URL || !c.STRK20_PROVER_URL || !c.STRK20_PROVER_RELEASE || !c.STRK20_PROVER_GIT_SHA ||
       !c.STRK20_PROVER_CIRCUIT_REVISION || !c.STARKNET_RPC_URL)) {
       fail('STRK20 Private Savings needs its agent token, pool, witness RPC and pinned prover identity');
+    }
+    if (Boolean(c.STRK20_PAYROLL_ADDRESS) !== Boolean(c.STRK20_PAYROLL_PUBLIC_KEY) ||
+        (c.STRK20_PAYROLL_ADDRESS && (!c.STRK20_AGENT_URL || !c.STARKNET_FUNDER_ADDRESS || BigInt(c.STRK20_PAYROLL_ADDRESS) === BigInt(c.STARKNET_FUNDER_ADDRESS)))) {
+      fail('STRK20_PAYROLL_ADDRESS needs its public key, the agent and a separate funder');
     }
     if (isOfficialStrk20PoolAddress(c.STRK20_POOL_CONTRACT)) {
       fail('STRK20_POOL_CONTRACT must be our own pool');

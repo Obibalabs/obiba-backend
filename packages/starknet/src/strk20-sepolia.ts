@@ -16,6 +16,7 @@ const FELT_LIMIT = (1n << 251n) + (17n << 192n) + 1n;
 const ADDRESS_LIMIT = (1n << 251n) - 256n;
 const FUNDING_ATTEMPTS = 6;
 const FUNDING_RETRY_MS = 2_000;
+const LAPSE_MARGIN_BLOCKS = 100;
 
 type Strk20Chain = Pick<RpcStarknetClient, 'getChainId' | 'getBlockNumber' | 'getBlockHashAt' | 'getBlockTime' | 'getClassHashAt' | 'callContractAt' | 'getTransactionReceipt'>;
 
@@ -231,6 +232,24 @@ export class Strk20SepoliaPool {
         !shaped || signature.length > 600 || !signature.every((value) => validFelt(value))) {
       return false;
     }
+    return this.accepts(address, block, digest, signature, (deployed) => {
+      const personal = hexEquals(deployed, classHash);
+      const sessions = sessionClass !== null && hexEquals(deployed, sessionClass);
+      return session ? sessions : personal || sessions;
+    });
+  }
+
+  async verifyKey(account: string, accountClassHash: string, blockHash: string, digest: string, signature: string[]) {
+    const address = normalizeHex(account);
+    const classHash = normalizeHex(accountClassHash);
+    const block = normalizeHex(blockHash);
+    if (!validFelt(address, ADDRESS_LIMIT) || address === '0x0' || address === this.pool.address || !validFelt(classHash) ||
+        classHash === '0x0' || !validFelt(block) || block === '0x0' || !validFelt(digest) || signature.length !== 2 ||
+        !signature.every((value) => validFelt(value) && BigInt(value) !== 0n)) return false;
+    return this.accepts(address, block, digest, signature, (deployed) => hexEquals(deployed, classHash));
+  }
+
+  private async accepts(address: string, block: string, digest: string, signature: string[], known: (deployed: string) => boolean) {
     await this.requireSepolia();
     const blockId = { block_hash: block };
     const selector = hash.getSelectorFromName('is_valid_signature');
@@ -238,10 +257,7 @@ export class Strk20SepoliaPool {
     const expected = '0x' + Buffer.from('VALID').toString('hex');
     const checks = await Promise.all([this.chain, this.verifier].map(async (rpc) => {
       const deployed = await rpc.getClassHashAt(address, blockId);
-      const known = hexEquals(deployed ?? '0x0', classHash)
-        || (sessionClass !== null && hexEquals(deployed ?? '0x0', sessionClass));
-      if (!deployed || !known) return false;
-      if (session && !(sessionClass !== null && hexEquals(deployed, sessionClass))) return false;
+      if (!deployed || !known(deployed)) return false;
       const result = await rpc.callContractAt(address, selector, calldata, blockId);
       return result.length === 1 && hexEquals(result[0]!, expected);
     }));
@@ -326,6 +342,56 @@ export class Strk20SepoliaPool {
         !receipt.blockHash || !witness.blockHash || !hexEquals(receipt.blockHash, witness.blockHash) ||
         receipt.executionStatus !== 'SUCCEEDED' || witness.executionStatus !== 'SUCCEEDED') return null;
     return { block: { number: receipt.blockNumber, hash: normalizeHex(receipt.blockHash) } };
+  }
+
+  async revertedOperation(transactionHash: string) {
+    const tx = normalizeHex(transactionHash);
+    if (!validFelt(tx) || tx === '0x0') return null;
+    await this.requireSepolia();
+    const [receipt, witness] = await Promise.all([this.chain.getTransactionReceipt(tx), this.verifier.getTransactionReceipt(tx)]);
+    const included = (value: StarknetTxReceipt | null) => value !== null && hexEquals(value.transactionHash, tx) &&
+      value.executionStatus === 'REVERTED' && (value.finalityStatus === 'ACCEPTED_ON_L2' || value.finalityStatus === 'ACCEPTED_ON_L1');
+    if (!receipt || !witness || !included(receipt) || !included(witness) || receipt.blockNumber === null ||
+        receipt.blockNumber !== witness.blockNumber || !receipt.blockHash || !witness.blockHash ||
+        !hexEquals(receipt.blockHash, witness.blockHash) || receipt.actualFee?.unit !== 'FRI' || witness.actualFee?.unit !== 'FRI' ||
+        !hexEquals(receipt.actualFee.amount, witness.actualFee.amount) || !validFelt(receipt.actualFee.amount, 1n << 128n)) return null;
+    const blockHash = await this.requireCanonicalBlock(receipt.blockNumber, receipt.blockHash);
+    return { block: { number: receipt.blockNumber, hash: blockHash }, status: 'REVERTED' as const, gasFee: BigInt(receipt.actualFee.amount) };
+  }
+
+  async submissionLapsed(transactionHash: string, proofBlockNumber: number): Promise<boolean> {
+    const { blockNumber, proofValidityBlocks } = await this.inspectDeployment();
+    if (blockNumber <= proofBlockNumber + Number(proofValidityBlocks) + LAPSE_MARGIN_BLOCKS) return false;
+    const receipts = await Promise.all([this.chain, this.verifier].map((rpc) => rpc.getTransactionReceipt(normalizeHex(transactionHash))));
+    return receipts.every((receipt) => receipt === null);
+  }
+
+  async verifyPrivatePayment(input: { transactionHash: string; account: string; consumedNullifiers: string[]; changeNotes: string[] }) {
+    const tx = normalizeHex(input.transactionHash);
+    const account = normalizeHex(input.account);
+    const nonzero = (value: string) => validFelt(value) && BigInt(value) !== 0n;
+    if (!nonzero(tx) || !validFelt(account, ADDRESS_LIMIT) || account === '0x0' || input.consumedNullifiers.length === 0 ||
+        !input.consumedNullifiers.every(nonzero) || !input.changeNotes.every(nonzero)) return null;
+    await this.requireSepolia();
+    const [receipt, witness] = await Promise.all([this.chain.getTransactionReceipt(tx), this.verifier.getTransactionReceipt(tx)]);
+    if (!accepted(receipt, tx) || !accepted(witness, tx) || receipt.blockNumber !== witness.blockNumber ||
+        !hexEquals(receipt.blockHash, witness.blockHash) || !sameEvents(receipt.events, witness.events)) return null;
+    const blockHash = await this.requireCanonicalBlock(receipt.blockNumber, receipt.blockHash);
+    const poolEvents = receipt.events.filter((event) => hexEquals(event.fromAddress, this.pool.address) && event.keys[0]);
+    const ids = (selector: string) => poolEvents.filter((event) => hexEquals(event.keys[0]!, selector) && event.keys[1])
+      .map((event) => normalizeHex(event.keys[1]!));
+    const spent = ids(NOTE_USED).sort();
+    const created = new Set(ids(STRK20_ENCRYPTED_NOTE_SELECTOR));
+    const change = new Set(input.changeNotes.map(normalizeHex));
+    if (!matchesFelts(spent, input.consumedNullifiers.map(normalizeHex).sort()) || ![...change].every((id) => created.has(id)) ||
+        created.size <= change.size) return null;
+    const exposed = poolEvents.some((event) => [DEPOSIT, WITHDRAWAL, hash.getSelectorFromName('OpenNoteCreated')]
+      .some((selector) => hexEquals(event.keys[0]!, selector))) ||
+      receipt.events.some((event) => hexEquals(event.fromAddress, USDC) && event.keys[0] && hexEquals(event.keys[0], EVENT_KEYS.Transfer));
+    if (exposed) return null;
+    const used = await Promise.all(input.consumedNullifiers.map((value) => this.readFelt('nullifier_exists', [value], blockHash)));
+    if (used.some((value) => value !== '0x1')) return null;
+    return { transactionHash: tx, blockNumber: receipt.blockNumber, blockHash };
   }
 
   async finalizedOperation(transactionHash: string) {

@@ -403,7 +403,10 @@ async function main(): Promise<void> {
               (await db.query<{ uid: string }>("SELECT uid FROM personal_accounts WHERE uid = ANY($1::text[]) AND state = 'active'", [uids])).rows.map((r) => r.uid),
             )
           : new Set<string>();
+        const others = uids.filter((uid) => !active.has(uid));
+        const reachable = new Set(others.length ? await directory.privatePayoutRecipients(others).catch(() => []) : []);
         return request.recipients.map((r) => {
+          if (r.uid && reachable.has(r.uid)) return { reference: r.reference, providerId: 'starknet-strk20', ready: true, reason: null };
           if (r.uid && active.has(r.uid)) return { reference: r.reference, providerId: 'stellar-confidential', ready: true, reason: null };
           return { reference: r.reference, providerId: null, ready: false, reason: 'recipient_setup' };
         });

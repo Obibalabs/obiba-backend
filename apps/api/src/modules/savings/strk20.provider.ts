@@ -348,14 +348,17 @@ export class Strk20SavingsProvider implements ConfidentialSavingsProvider {
     if (process.env.STRK20_PAYROLL_ENABLED !== 'true') return route(false, 'provider_unavailable');
     if (!ctx.businessId) return route(false, 'business_unknown');
     if (!recipient.uid) return route(false, 'recipient_unknown');
-    const found = await withUserTx(this.pool, ctx.uid, async (client) => {
+    const state = await withUserTx(this.pool, ctx.uid, async (client) => {
       const { rows } = await client.query<{ savings_account_id: string; account_address: string }>(
         'select * from starknet.business_payout_recipient($1, $2)',
         [ctx.businessId, recipient.uid],
       );
-      return rows[0] ?? null;
+      const open = await client.query<{ ok: boolean }>('select ops.private_payout_ready(0) as ok');
+      return { recipient: rows[0] ?? null, open: open.rows[0]?.ok === true };
     }).catch(() => undefined);
-    if (found === undefined) return route(false, 'unreachable');
+    if (state === undefined) return route(false, 'unreachable');
+    if (!state.open) return route(false, 'provider_unavailable');
+    const found = state.recipient;
     if (found === null) return route(false, 'recipient_setup', null, true);
     const registered = await this.starknet
       .requireEnabled()

@@ -92,6 +92,8 @@ export interface LiveDirectory {
   treasuryExternalPayoutStatus?(transferId: string): Promise<TreasuryExternalPayoutState | null>;
   openPayrollPayout(input: PayrollPayoutOpen): Promise<string>;
   payoutFeeNeeded?(network: string, units: string): Promise<string | null>;
+  privateFeeNeeded?(units: string): Promise<string | null>;
+  privatePayoutRecipients?(uids: string[]): Promise<string[]>;
   setPayrollPayoutProvider(payoutId: string, providerId: string): Promise<string>;
   payrollPayoutStates(runId: string): Promise<PayrollPayoutState[]>;
   cancelPayrollPayout(payoutId: string): Promise<string>;
@@ -110,6 +112,7 @@ export interface PayrollPayoutOpen {
   destination: string | null;
   network: string | null;
   maxFeeUnits?: string;
+  providerId?: string | null;
 }
 
 export interface TreasuryExternalPayoutOpen {
@@ -232,8 +235,8 @@ export class PgLiveDirectory implements LiveDirectory {
 
   async openPayrollPayout(i: PayrollPayoutOpen): Promise<string> {
     const { rows } = await this.live.query<{ s: string }>(
-      'select bridge.open_payroll_payout($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) as s',
-      [i.payoutId, i.businessId, i.runId, i.employeeId, i.recipientUid, i.rail, i.units, i.destination, i.network, i.maxFeeUnits ?? '0'],
+      'select bridge.open_payroll_payout($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) as s',
+      [i.payoutId, i.businessId, i.runId, i.employeeId, i.recipientUid, i.rail, i.units, i.destination, i.network, i.maxFeeUnits ?? '0', i.providerId ?? null],
     );
     return rows[0]?.s ?? 'FAILED';
   }
@@ -241,6 +244,16 @@ export class PgLiveDirectory implements LiveDirectory {
   async payoutFeeNeeded(network: string, units: string): Promise<string | null> {
     const { rows } = await this.live.query<{ fee: string | null }>('select bridge.payout_fee_needed($1, $2::numeric)::text as fee', [network, units]);
     return rows[0]?.fee ?? null;
+  }
+
+  async privateFeeNeeded(units: string): Promise<string | null> {
+    const { rows } = await this.live.query<{ fee: string | null }>('select bridge.private_fee_needed($1::numeric)::text as fee', [units]);
+    return rows[0]?.fee ?? null;
+  }
+
+  async privatePayoutRecipients(uids: string[]): Promise<string[]> {
+    const { rows } = await this.live.query<{ uid: string }>('select uid from bridge.private_payout_recipients($1::text[])', [uids]);
+    return rows.map((r) => r.uid);
   }
 
   async setPayrollPayoutProvider(payoutId: string, providerId: string): Promise<string> {

@@ -5,13 +5,13 @@ import { makeStrk20PrivateCompiler } from './compiler.mjs';
 import { makeStrk20DiscoveryRpc, makeStrk20Submission } from './rpc.mjs';
 
 const { RpcStarknetClient, Strk20Operations, Strk20Registrations, Strk20SepoliaPool, Strk20SepoliaProver, Strk20SubmissionRecovery,
-  resolveStrk20Pool, strk20Felt, strk20GasRequirement, strk20Pool } = service;
+  resolveStrk20Pool, strk20Felt, strk20GasRequirement, strk20Pool, STRK20_PAYROLL_UID } = service;
 const officialPoolStartBlock = 8_271_125;
 
 export async function createStrk20SavingsRuntime(config) {
   const { rpcUrls, workerPool, sdkDirectory, accountClassHash, sessionClassHash = null, resourceBounds, proverEndpoint, proverAuthorize,
     compilerEndpoint, compilerAuthorize, compilerTrustedHosts = [], viewingKey, passkeyApproval, screener = null, fundGas = null, canFundGas = null,
-    role = 'full' } = config;
+    role = 'full', payroll = null } = config;
   if (role !== 'full' && role !== 'discovery') throw new Error('STRK20 Sepolia access unavailable');
   const proofBlockWaitMs = config.proofBlockWaitMs ?? 180_000;
   const proofBlockPollMs = config.proofBlockPollMs ?? 15_000;
@@ -40,7 +40,7 @@ export async function createStrk20SavingsRuntime(config) {
   ]);
   const writesRefused = () => { throw new Error('STRK20 runtime is read-only'); };
   async function withViewingKey(accountAddress, use) {
-    const bytes = await viewingKey(accountAddress);
+    const bytes = await (payroll && strk20Felt(accountAddress) === strk20Felt(payroll.address) ? payroll.viewingKey() : viewingKey(accountAddress));
     if (!(bytes instanceof Uint8Array) || bytes.length !== 32) throw new Error('STRK20 viewing key unavailable');
     try {
       return await use(bytes);
@@ -105,12 +105,20 @@ export async function createStrk20SavingsRuntime(config) {
   }
 
   const executing = new Set();
+  const payer = (userId) => {
+    if (userId !== STRK20_PAYROLL_UID) return null;
+    if (!payroll) throw new Error('STRK20 payroll payer unavailable');
+    return payroll;
+  };
   async function runOperation(operationId, userId) {
-    const { intent, account } = await operations.openExecution(operationId, userId, accountClassHash);
+    const paying = payer(userId);
+    const classHash = paying ? paying.classHash : accountClassHash;
+    const { intent, account } = await operations.openExecution(operationId, userId, classHash);
+    if (paying && strk20Felt(account.address) !== strk20Felt(paying.address)) throw new Error('STRK20 payroll payer unavailable');
     const block = await proofBlock(intent.accountId, intent.maxPoolFee);
-    const result = await withViewingKey(account.address, (viewingKeyBytes) => execute({ operationId, userId, accountClassHash,
+    const result = await withViewingKey(account.address, (viewingKeyBytes) => execute({ operationId, userId, accountClassHash: classHash,
       viewingKeyBytes, proofBlock: block, discovery, poolStartBlock, chain, prover, operations, privateCompiler, submission, pool,
-      screener, fundGas, authorize: (challenge) => passkeyApproval(userId, challenge),
+      screener, fundGas: paying ? null : fundGas, authorize: (challenge) => paying ? paying.sign(challenge) : passkeyApproval(userId, challenge),
     }));
     if (result?.transactionHash) {
       void settleSubmission({ operationId, accountId: intent.accountId, uid: intent.uid,

@@ -36,7 +36,8 @@ export async function loadStrk20Execution(sdkDirectory) {
       const amount = intent.amountUnits;
       const notes = operation.notes.map((note) => strk20Felt(note));
       if (operation.state !== 'PREPARED' || operation.expiresAt.getTime() <= Date.now() ||
-          intent.accountId !== account.id || intent.uid !== account.uid || account.accountClass !== 'PERSONAL' ||
+          intent.accountId !== account.id || intent.uid !== account.uid || !['PERSONAL', 'PAYROLL'].includes(account.accountClass) ||
+          (account.accountClass === 'PAYROLL' && intent.direction === 'WITHDRAW') ||
           sendingAccount === '0x0' || sendingAccount === pool || typeof amount !== 'bigint' || amount <= 0n ||
           (intent.direction === 'TRANSFER' && (!recipientAddress || recipientAddress === sendingAccount ||
             recipientAddress === pool || recipientAddress === '0x0' || recipient.id !== intent.recipientId || recipient.accountClass !== 'PERSONAL')) ||
@@ -45,6 +46,9 @@ export async function loadStrk20Execution(sdkDirectory) {
           !(viewingKeyBytes instanceof Uint8Array) || viewingKeyBytes.length !== 32) throw new Error('Invalid STRK20 operation');
       const key = BigInt('0x' + Buffer.from(viewingKeyBytes.buffer, viewingKeyBytes.byteOffset, viewingKeyBytes.byteLength).toString('hex'));
       if (key <= 0n || key >= STRK20_VIEWING_KEY_LIMIT) throw new Error('Invalid STRK20 viewing key');
+      const verify = (blockHash) => (message, words) => account.accountClass === 'PAYROLL'
+        ? chain.verifyKey(sendingAccount, account.classHash, blockHash, message, words)
+        : chain.verifyPasskey(sendingAccount, account.classHash, blockHash, message, words);
       const binding = (stage) => ({ operationId: operation.id, accountId: account.id, uid: account.uid, stage,
         chainId: STARKNET_SEPOLIA_CHAIN_ID, poolAddress: pool, accountAddress: sendingAccount, asset,
         direction: intent.direction, amountUnits: amount, recipientAddress: recipientAddress,
@@ -81,8 +85,7 @@ export async function loadStrk20Execution(sdkDirectory) {
             account: sendingAccount, recipient: recipientAddress, asset, direction: intent.direction, amountUnits: amount.toString(),
             maxGasFee: intent.maxGasFee.toString(), maxPoolFee: intent.maxPoolFee.toString(), sessionExpiresAt: sessionEnds,
             transaction: preimage(tx) });
-          return (await authorizeStrk20Invoke(tx, digest, signature,
-            (message, words) => chain.verifyPasskey(sendingAccount, account.classHash, block.hash, message, words))).signature;
+          return (await authorizeStrk20Invoke(tx, digest, signature, verify(block.hash))).signature;
         },
       };
       const { provider: discoveryProvider, reader: discoveryReader } = await discovery.providerAt(block);
@@ -146,8 +149,7 @@ export async function loadStrk20Execution(sdkDirectory) {
       const signature = await authorize({ operationId: operation.id, stage: 'SUBMIT', digest, sessionExpiresAt,
         account: sendingAccount, recipient: recipientAddress, asset, direction: intent.direction, amountUnits: amount.toString(),
         maxGasFee: intent.maxGasFee.toString(), maxPoolFee: intent.maxPoolFee.toString(), transaction: preimage(tx) });
-      const signed = await authorizeStrk20Invoke(tx, digest, signature,
-        (message, words) => chain.verifyPasskey(sendingAccount, account.classHash, live.blockHash, message, words));
+      const signed = await authorizeStrk20Invoke(tx, digest, signature, verify(live.blockHash));
       await chain.verifyProofBlock(block.number, block.hash, intent.maxPoolFee);
       await operations.recordSubmission(operation.id, account.id, digest, felt(funding.nonce), block);
       await operations.requireAuthorization(digest, binding('SUBMIT'));

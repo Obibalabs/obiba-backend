@@ -45,7 +45,7 @@ const MOVES = `
   SELECT r.id::text, 'payroll', r.period,
          CASE WHEN i.state = 'settled' THEN -div(i.units, 10) ELSE 0 END,
          coalesce(i.fee_units, 0),
-         CASE WHEN i.closed_at IS NULL AND i.recipient_kind = 'external_wallet' THEN coalesce(i.fee_ceiling_units, div(i.units, 10)) ELSE 0 END,
+         CASE WHEN i.closed_at IS NULL THEN coalesce(i.fee_ceiling_units, CASE WHEN i.recipient_kind = 'external_wallet' THEN div(i.units, 10) ELSE 0 END) ELSE 0 END,
          coalesce(i.closed_at, r.finished_at, 'infinity')
     FROM payroll_items i JOIN payroll_runs r ON r.id = i.run_id
    WHERE r.business_id = $1 AND r.funding = 'treasury'

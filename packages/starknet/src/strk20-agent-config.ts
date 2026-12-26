@@ -46,6 +46,7 @@ export type Strk20AgentConfig = {
   proofBlockWaitMs: number;
   proofBlockPollMs: number;
   gasSponsor: { address: string; keyFile: string; limits: Strk20SponsorLimits } | null;
+  payroll: { address: string; classHash: string; keyFile: string; viewingKeyFile: string } | null;
 };
 
 function invalid(name: string): never {
@@ -125,6 +126,15 @@ function gasSponsor(env: Strk20AgentEnvironment): Strk20AgentConfig['gasSponsor'
       reserveFri: strk(env, 'STRK20_GAS_SPONSOR_RESERVE_STRK', 20),
     },
   };
+}
+
+function payrollPayer(env: Strk20AgentEnvironment): Strk20AgentConfig['payroll'] {
+  const names = ['STRK20_PAYROLL_ADDRESS', 'STRK20_PAYROLL_CLASS_HASH', 'STRK20_PAYROLL_KEY_FILE', 'STRK20_PAYROLL_VIEWING_KEY_FILE'];
+  if (names.every((name) => !env[name]?.trim())) return null;
+  const keyFile = credentialsPath(env, names[2]!) ?? invalid(names[2]!);
+  const viewingKeyFile = credentialsPath(env, names[3]!) ?? invalid(names[3]!);
+  if (keyFile === viewingKeyFile) invalid(names[3]!);
+  return { address: felt(env, names[0]!, ADDRESS_LIMIT), classHash: felt(env, names[1]!, FELT_LIMIT), keyFile, viewingKeyFile };
 }
 
 function endpoint(env: Strk20AgentEnvironment, name: string, value = text(env, name)): string {
@@ -213,6 +223,7 @@ export function readStrk20AgentConfig(env: Strk20AgentEnvironment = process.env)
     proofBlockWaitMs: integer(env, 'STRK20_PROOF_BLOCK_WAIT_MS', 30_000, 900_000, 180_000),
     proofBlockPollMs: integer(env, 'STRK20_PROOF_BLOCK_POLL_MS', 5_000, 60_000, 15_000),
     gasSponsor: gasSponsor(env),
+    payroll: agentRole(env) === 'full' ? payrollPayer(env) : null,
   };
 }
 
@@ -231,7 +242,7 @@ export function createStrk20ScreeningBackend(db: Pool): Strk20ScreeningBackend {
       const { rows } = await db.query<{ ok: boolean }>(
         `select (gateway_admitted and can_shielded_fund and not frozen) as ok
            from starknet.accounts
-          where smart_account_address = $1 and account_class = 'PERSONAL' and asset_contract = $2`,
+          where smart_account_address = $1 and account_class in ('PERSONAL', 'PAYROLL') and asset_contract = $2`,
         [normalizeHex(request.depositor), normalizeHex(request.asset)],
       );
       return rows.length === 1 && rows[0].ok === true;

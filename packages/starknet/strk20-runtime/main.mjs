@@ -1,6 +1,7 @@
 import pg from 'pg';
 import service from '../dist/index.js';
 import { startStrk20Agent } from './agent.mjs';
+import { loadPayrollPayer } from './payroll.mjs';
 
 const { createStrk20ScreeningBackend, readStrk20AgentConfig, strk20AgentPinMismatches, RpcStarknetClient,
   Strk20CompatibilityMonitor, Strk20Screener, strk20LocalScreeningSigner, strk20Pool,
@@ -138,6 +139,7 @@ async function main() {
     proofBlockWaitMs: config.proofBlockWaitMs,
     proofBlockPollMs: config.proofBlockPollMs,
     screener,
+    payroll: config.payroll === null ? null : await loadPayrollPayer(config.payroll),
     ...makeGasFunder(config, db),
   });
   logger.info({ event: 'started', port: agent.port, pool: pool.address, poolStartBlock: config.poolStartBlock }, 'strk20-agent');

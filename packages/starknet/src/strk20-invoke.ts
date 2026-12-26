@@ -135,6 +135,13 @@ export function strk20SignatureRevealsAmount(signature: readonly string[]): bool
     BigInt(signature[3]!) === transferOperation && BigInt(signature[6]!) !== 0n;
 }
 
+export function strk20Signature(elements: string[]): string[] {
+  if (elements.length !== 2) return savingsOperationSignature(elements);
+  const signature = elements.map((element) => strk20Felt(element));
+  if (signature.includes('0x0')) throw new Error('Invalid STRK20 signature');
+  return signature;
+}
+
 export async function authorizeStrk20Invoke(
   tx: Strk20Invoke,
   expectedDigest: string,
@@ -145,7 +152,7 @@ export async function authorizeStrk20Invoke(
   if (snapshot.signature.length || strk20InvokeDigest(snapshot) !== strk20Felt(expectedDigest)) {
     throw new Error('STRK20 authorization changed');
   }
-  const validated = savingsOperationSignature(signature);
+  const validated = strk20Signature(signature);
   if (strk20SignatureRevealsAmount(validated)) throw new Error('STRK20 authorization reveals the amount');
   if (!(await verifyPasskey(expectedDigest, [...validated]))) throw new Error('STRK20 authorization rejected');
   return { ...snapshot, signature: validated };

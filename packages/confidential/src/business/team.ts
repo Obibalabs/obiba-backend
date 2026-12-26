@@ -65,7 +65,7 @@ export class Team {
 
   membersOf(canonicalId: string) { return this.live.members(canonicalId); }
 
-  get funding(): Pick<LiveDirectory, 'access' | 'beginTreasuryFunding' | 'completeTreasuryFunding' | 'failTreasuryFunding' | 'pendingTreasuryFundings' | 'treasuryPayout' | 'openTreasuryExternalPayout' | 'treasuryExternalPayoutStatus' | 'openPayrollPayout' | 'payoutFeeNeeded' | 'setPayrollPayoutProvider' | 'payrollPayoutStates' | 'cancelPayrollPayout'> { return this.live; }
+  get funding(): Pick<LiveDirectory, 'access' | 'beginTreasuryFunding' | 'completeTreasuryFunding' | 'failTreasuryFunding' | 'pendingTreasuryFundings' | 'treasuryPayout' | 'openTreasuryExternalPayout' | 'treasuryExternalPayoutStatus' | 'openPayrollPayout' | 'payoutFeeNeeded' | 'privateFeeNeeded' | 'setPayrollPayoutProvider' | 'payrollPayoutStates' | 'cancelPayrollPayout'> { return this.live; }
 
   async tx<T>(fn: (c: PoolClient) => Promise<T>): Promise<T> {
     const client = await this.db.connect();

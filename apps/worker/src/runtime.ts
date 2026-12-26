@@ -31,8 +31,10 @@ import {
   AccountRelayerSubmitter,
   RpcStarknetClient,
   STARKNET_SEPOLIA_CHAIN_ID,
+  Strk20SepoliaPool,
   loadStarknetRelayerKey,
   starknetNetworkForChainId,
+  strk20Pool,
 } from '@obiba/starknet-service';
 import { StarknetWorkerLoop, type SettledDraw } from './starknet-loop';
 import type { DetectedDeposit, SettledDeposit, SettledSavingsAdd } from '@obiba/starknet-service';
@@ -43,6 +45,7 @@ import { WithdrawalOrderWorker } from './withdrawal-orders';
 import { RpcConsolidationSource } from './consolidation-chain';
 import { WithdrawalConsolidations } from './consolidations';
 import { ReturnMoves } from './return-moves';
+import { PrivatePayouts } from './private-payouts';
 import { ForwardedPayouts } from './forwarded-payouts';
 
 const STARKNET_ASSET_DECIMALS = 6;
@@ -138,6 +141,9 @@ export class WorkerRuntime {
   private withdrawalOrderTimer: NodeJS.Timeout | null = null;
   private readonly consolidations: WithdrawalConsolidations | null;
   private returnMoves: ReturnMoves | null = null;
+  private readonly privatePayouts: PrivatePayouts | null;
+  private privatePayoutTimer: NodeJS.Timeout | null = null;
+  private privatePayoutBusy = false;
   private forwardedPayouts: ForwardedPayouts | null = null;
   private consolidationTimer: NodeJS.Timeout | null = null;
   private starknetPayoutTimer: NodeJS.Timeout | null = null;
@@ -506,6 +512,7 @@ export class WorkerRuntime {
       },
     });
     this.consolidations = this.buildConsolidations(oneclick);
+    this.privatePayouts = this.buildPrivatePayouts();
     this.payrollIntentsQuoter = cfg.STELLAR_ROUTING_USDC_ASSET
       ? new PayrollIntentsQuoter(this.pool, oneclick, this.log, {
           originAsset: cfg.STELLAR_ROUTING_USDC_ASSET,
@@ -520,6 +527,32 @@ export class WorkerRuntime {
           },
         })
       : null;
+  }
+
+  private buildPrivatePayouts(): PrivatePayouts | null {
+    const cfg = this.cfg;
+    if (!cfg.STRK20_PAYROLL_ADDRESS || !cfg.STRK20_PAYROLL_PUBLIC_KEY || !this.strk20Loop || !this.starknetSubmitter || !cfg.STARKNET_FUNDER_ADDRESS ||
+        !cfg.STARKNET_RPC_URL || !cfg.STRK20_WITNESS_RPC_URL || !cfg.STRK20_POOL_CONTRACT || !cfg.STRK20_POOL_CLASS_HASH) return null;
+    if (BigInt(this.starknetSubmitter.address) !== BigInt(cfg.STARKNET_FUNDER_ADDRESS)) return null;
+    const readers = [new RpcStarknetClient(cfg.STARKNET_RPC_URL), new RpcStarknetClient(cfg.STRK20_WITNESS_RPC_URL)] as const;
+    return new PrivatePayouts(this.pool, this.log, {
+      payer: { address: cfg.STRK20_PAYROLL_ADDRESS, publicKey: cfg.STRK20_PAYROLL_PUBLIC_KEY },
+      funder: cfg.STARKNET_FUNDER_ADDRESS,
+      asset: cfg.STARKNET_USDC_CONTRACT ?? DEFAULT_SEPOLIA_USDC,
+      agent: this.strk20Loop.agent,
+      chain: new Strk20SepoliaPool(readers[0], readers[1], strk20Pool(cfg.STRK20_POOL_CONTRACT, cfg.STRK20_POOL_CLASS_HASH)),
+      readers: [...readers],
+      rpc: readers[0],
+      submitter: this.starknetSubmitter,
+      publisher: this.redis,
+      paused: async () => {
+        try {
+          return (await this.redis.exists(killSwitchKey('withdrawals'))) > 0;
+        } catch {
+          return true;
+        }
+      },
+    });
   }
 
   private buildConsolidations(oneclick: OneClickClient): WithdrawalConsolidations | null {
@@ -967,6 +1000,23 @@ export class WorkerRuntime {
         this.log.error({ err: (err as Error).message.slice(0, 120) }, 'strk20 loop failed');
       }
     };
+    const privatePayoutTick = async () => {
+      if (this.privatePayoutBusy) return;
+      this.privatePayoutBusy = true;
+      try {
+        if ((await this.redis.set('lock:private-payouts', process.pid.toString(), 'PX', 900_000, 'NX')) !== 'OK') return;
+        try {
+          await this.privatePayouts!.run();
+        } finally {
+          await this.redis.del('lock:private-payouts');
+        }
+      } catch (err) {
+        this.log.error({ err: (err as Error).message.slice(0, 120) }, 'private payouts failed');
+      } finally {
+        this.privatePayoutBusy = false;
+      }
+    };
+    if (this.privatePayouts) this.privatePayoutTimer = setInterval(() => void privatePayoutTick(), 5_000);
     if (this.strk20Loop) this.strk20Timer = setInterval(() => void strk20Tick(), this.cfg.STRK20_INTERVAL_MS);
   }
 
@@ -986,6 +1036,7 @@ export class WorkerRuntime {
     if (this.depositRouteTimer) clearInterval(this.depositRouteTimer);
     if (this.starknetTimer) clearInterval(this.starknetTimer);
     if (this.strk20Timer) clearInterval(this.strk20Timer);
+    if (this.privatePayoutTimer) clearInterval(this.privatePayoutTimer);
     if (this.starknetDepositTimer) clearInterval(this.starknetDepositTimer);
     if (this.starknetDepositScanTimer) clearInterval(this.starknetDepositScanTimer);
     if (this.starknetBusinessScanTimer) clearInterval(this.starknetBusinessScanTimer);

@@ -435,7 +435,7 @@ export class PgStarknetStore implements StarknetStore {
   }
 
   async listActiveAccounts(): Promise<StarknetAccountRecord[]> {
-    const res = await this.pool.query("select * from starknet.accounts where status <> 'ARCHIVED'");
+    const res = await this.pool.query("select * from starknet.accounts where status <> 'ARCHIVED' and account_class <> 'PAYROLL'");
     return res.rows.map((r) => this.mapAccount(r));
   }
 

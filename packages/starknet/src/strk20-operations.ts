@@ -49,6 +49,8 @@ type Discovery = (account: string, block: Strk20ProofBlock) => Promise<{
 }>;
 type NoteRow = { note_id: string; nullifier: string; amount_units: string };
 
+export const STRK20_PAYROLL_UID = 'payroll:payer';
+const SENDER = "((a.account_class = 'PERSONAL' and a.passkey_enabled) or a.account_class = 'PAYROLL')";
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const u128 = 1n << 128n;
 const addressLimit = (1n << 251n) - 256n;
@@ -109,11 +111,12 @@ export class Strk20Operations {
     if (direction !== 'SHIELD' && (!proofBlock || !Number.isSafeInteger(proofBlock.number) || proofBlock.number < 10 ||
         strk20Felt(proofBlock.hash) === '0x0')) throw new Error('STRK20 proof block unavailable');
     return this.transaction(async (client) => {
-      const [account] = (await client.query<{ asset_contract: string; public_balance_units: string; smart_account_address: string }>(
-        `select asset_contract, public_balance_units, smart_account_address from starknet.accounts where id = $1 and owner_uid = $2
-         and account_class = 'PERSONAL' and status = 'ACTIVE' and passkey_enabled and not frozen for update`, [accountId, uid],
+      const [account] = (await client.query<{ asset_contract: string; public_balance_units: string; smart_account_address: string; account_class: string }>(
+        `select a.asset_contract, a.public_balance_units, a.smart_account_address, a.account_class from starknet.accounts a where a.id = $1 and a.owner_uid = $2
+         and ${SENDER} and a.status = 'ACTIVE' and not a.frozen for update`, [accountId, uid],
       )).rows;
-      if (!account || !hexEquals(account.asset_contract, CIRCLE_SEPOLIA_USDC.address)) throw new Error('STRK20 account unavailable');
+      if (!account || !hexEquals(account.asset_contract, CIRCLE_SEPOLIA_USDC.address) ||
+          (account.account_class === 'PAYROLL' && direction === 'WITHDRAW')) throw new Error('STRK20 account unavailable');
       const destination = requested !== null && !hexEquals(requested, account.smart_account_address) ? requested : null;
       if (recipientId) {
         const [recipient] = (await client.query<{ asset_contract: string }>(
@@ -194,13 +197,14 @@ export class Strk20Operations {
     return this.transaction(async (client) => {
       const [row] = (await client.query<OperationRow & {
         account_id: string; request_key: string; owner_uid: string; source: string; recipient: string | null;
+        account_class: 'PERSONAL' | 'PAYROLL';
       }>(
-        `select o.*, a.owner_uid, a.smart_account_address as source, r.smart_account_address as recipient
+        `select o.*, a.owner_uid, a.account_class, a.smart_account_address as source, r.smart_account_address as recipient
          from starknet.strk20_operations o join starknet.accounts a on a.id = o.account_id
          left join starknet.accounts r on r.id = o.recipient_id and r.account_class = 'PERSONAL'
            and r.status = 'ACTIVE' and r.can_receive and not r.frozen and r.passkey_enabled
-         where o.id = $1 and a.owner_uid = $2 and a.account_class = 'PERSONAL' and a.status = 'ACTIVE' and not a.frozen
-           and a.passkey_enabled and o.state = 'PREPARED' and o.reservation_expires_at > now()`, [operationId, uid],
+         where o.id = $1 and a.owner_uid = $2 and ${SENDER} and a.status = 'ACTIVE' and not a.frozen
+           and o.state = 'PREPARED' and o.reservation_expires_at > now()`, [operationId, uid],
       )).rows;
       if (!row || (row.direction === 'TRANSFER' && !row.recipient)) throw new Error('STRK20 operation unavailable');
       return {
@@ -208,7 +212,7 @@ export class Strk20Operations {
           maxGasFee: BigInt(row.max_gas_fee), maxPoolFee: BigInt(row.max_pool_fee), recipientId: row.recipient_id ?? undefined,
           destinationAddress: row.destination_address ?? undefined },
         operation: await this.view(client, row),
-        account: { id: row.account_id, address: row.source, uid: row.owner_uid, classHash: strk20Felt(accountClassHash), accountClass: 'PERSONAL' },
+        account: { id: row.account_id, address: row.source, uid: row.owner_uid, classHash: strk20Felt(accountClassHash), accountClass: row.account_class },
         recipient: row.recipient ? { id: row.recipient_id, address: row.recipient, accountClass: 'PERSONAL' } : null,
       };
     });
@@ -339,7 +343,7 @@ export class Strk20Operations {
   async recoverSubmission(operationId: string, recovery: Strk20Recovery) {
     const [operation] = (await this.db.query<OperationRow & AnchorRow & { account_id: string; source: string }>(
       `select o.*, a.smart_account_address as source from starknet.strk20_operations o
-       join starknet.accounts a on a.id = o.account_id and a.account_class = 'PERSONAL'
+       join starknet.accounts a on a.id = o.account_id and a.account_class in ('PERSONAL', 'PAYROLL')
        where o.id = $1`, [operationId],
     )).rows;
     if (!operation || operation.state !== 'SUBMISSION_UNKNOWN' || !operation.transaction_hash ||
@@ -414,7 +418,7 @@ export class Strk20Operations {
 
   async refreshNotes(accountId: string, uid: string, block: Strk20ProofBlock, discover: Discovery) {
     const [account] = (await this.db.query<{ smart_account_address: string }>(
-      `select smart_account_address from starknet.accounts where id = $1 and owner_uid = $2 and account_class = 'PERSONAL'
+      `select smart_account_address from starknet.accounts where id = $1 and owner_uid = $2 and account_class in ('PERSONAL', 'PAYROLL')
        and asset_contract = $3 and status = 'ACTIVE' and not frozen`,
       [accountId, uid, '0x' + BigInt(CIRCLE_SEPOLIA_USDC.address).toString(16)],
     )).rows;
@@ -424,7 +428,7 @@ export class Strk20Operations {
     await this.transaction(async (client) => {
       const locked = await client.query(
         `select id from starknet.accounts where id = $1 and owner_uid = $2 and smart_account_address = $3
-         and account_class = 'PERSONAL' and status = 'ACTIVE' and not frozen for update`, [accountId, uid, account.smart_account_address],
+         and account_class in ('PERSONAL', 'PAYROLL') and status = 'ACTIVE' and not frozen for update`, [accountId, uid, account.smart_account_address],
       );
       if (!locked.rowCount) throw new Error('STRK20 account unavailable');
       for (const note of snapshot.notes) await this.saveObservedNote(client, accountId, block, note);
@@ -461,7 +465,7 @@ export class Strk20Operations {
   }
 
   async runReconciliationBatch(
-    chain: Pick<Strk20SepoliaPool, 'finalizedOperation' | 'verifySettlement'> & Partial<Pick<Strk20SepoliaPool, 'acceptedOperation'>>,
+    chain: Pick<Strk20SepoliaPool, 'finalizedOperation' | 'verifySettlement'> & Partial<Pick<Strk20SepoliaPool, 'acceptedOperation' | 'revertedOperation' | 'submissionLapsed'>>,
     discover: Discovery,
     recovery?: Strk20Recovery,
   ) {
@@ -495,26 +499,31 @@ export class Strk20Operations {
   }
 
   async reconcile(operationId: string,
-    chain: Pick<Strk20SepoliaPool, 'finalizedOperation' | 'verifySettlement'> & Partial<Pick<Strk20SepoliaPool, 'acceptedOperation'>>,
+    chain: Pick<Strk20SepoliaPool, 'finalizedOperation' | 'verifySettlement'> & Partial<Pick<Strk20SepoliaPool, 'acceptedOperation' | 'revertedOperation' | 'submissionLapsed'>>,
     discover: Discovery) {
-    const [operation] = (await this.db.query<OperationRow & { account_id: string; source: string; recipient: string | null }>(
-      `select o.*, a.smart_account_address as source, r.smart_account_address as recipient from starknet.strk20_operations o
-       join starknet.accounts a on a.id = o.account_id and a.account_class = 'PERSONAL'
+    const [operation] = (await this.db.query<OperationRow & AnchorRow & { account_id: string; source: string; account_class: string; recipient: string | null }>(
+      `select o.*, a.smart_account_address as source, a.account_class, r.smart_account_address as recipient from starknet.strk20_operations o
+       join starknet.accounts a on a.id = o.account_id and a.account_class in ('PERSONAL', 'PAYROLL')
        left join starknet.accounts r on r.id = o.recipient_id and r.account_class = 'PERSONAL'
        where o.id = $1`, [operationId],
     )).rows;
     if (!operation?.transaction_hash || !['SUBMISSION_UNKNOWN', 'SUBMITTED'].includes(operation.state)) return operation?.state;
     const tx = operation.transaction_hash;
-    const finalized = await chain.finalizedOperation(tx);
+    const finalized = await chain.finalizedOperation(tx) ??
+      (operation.account_class === 'PAYROLL' && !operation.l2_confirmed_at && chain.revertedOperation ? await chain.revertedOperation(tx) : null);
     if (!finalized) {
-      if (operation.state === 'SUBMITTED' && !operation.l2_confirmed_at && chain.acceptedOperation) {
+      const payroll = operation.account_class === 'PAYROLL';
+      if ((operation.state === 'SUBMITTED' || payroll) && !operation.l2_confirmed_at && chain.acceptedOperation) {
         const accepted = await chain.acceptedOperation(tx).catch(() => null);
         if (accepted) {
           await this.db.query(
-            `update starknet.strk20_operations set l2_confirmed_at = now(), l2_confirmed_block = $3
-             where id = $1 and transaction_hash = $2 and state = 'SUBMITTED' and l2_confirmed_at is null`,
-            [operationId, tx, accepted.block.number],
+            `update starknet.strk20_operations set state = 'SUBMITTED', l2_confirmed_at = now(), l2_confirmed_block = $3
+             where id = $1 and transaction_hash = $2 and (state = 'SUBMITTED' or ($4 and state = 'SUBMISSION_UNKNOWN')) and l2_confirmed_at is null`,
+            [operationId, tx, accepted.block.number, payroll],
           );
+        } else if (payroll && operation.state === 'SUBMISSION_UNKNOWN' && operation.proof_block_number !== null && chain.submissionLapsed &&
+            await chain.submissionLapsed(tx, Number(operation.proof_block_number))) {
+          return await this.releaseRefused(operationId, tx) ? 'EXPIRED' : operation.state;
         }
       }
       return operation.state;

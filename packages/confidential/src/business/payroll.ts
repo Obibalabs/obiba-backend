@@ -8,7 +8,7 @@ import type { InvocationRequest } from '../soroban';
 import { BusinessError, suspicious } from './errors';
 import { queueEmail, type Queryable } from './handoff';
 import type { PayrollPayoutState, PayrollRail, VerifiedCaller } from './identity';
-import { externalNetworkSpec, maxFeeUnits6For, moveFeeCeilingUnits6, validateExternalPayout } from './payout-networks';
+import { externalNetworkSpec, maxFeeUnits6For, moveFeeCeilingUnits6, privateFeeCeilingUnits6, validateExternalPayout } from './payout-networks';
 import { addDays, isDate, isOccurrence, MAX_LEAD_DAYS, todayIn } from './schedule';
 import { activeRule } from './schedules';
 import type { Team } from './team';
@@ -915,7 +915,12 @@ export class Payroll {
     const account = await c.query('SELECT available_units::text AS available FROM business_treasury_accounts WHERE business_id = $1 FOR UPDATE', [businessId]);
     const coversMoves = BigInt(account.rows[0]?.available ?? '0') >= needed + moves;
     if (!coversMoves) await this.requireMoveFees(lines.filter((l) => l.move > 0n));
-    const total = coversMoves ? needed + moves : needed;
+    const base = coversMoves ? needed + moves : needed;
+    const moved = items.filter((i) => i.recipient_kind !== 'external_wallet' && i.provider_id === 'stellar-confidential');
+    const movedUnits = moved.reduce((sum, i) => sum + toTreasuryUnits(i.units), 0n);
+    const privateFee = movedUnits > 0n ? await this.team.funding.privateFeeNeeded?.(movedUnits.toString()).catch(() => null) : null;
+    const privateLines = privateFee && BigInt(privateFee) > 0n ? moved.map((i) => ({ id: i.employee_id, fee: privateFeeCeilingUnits6(toTreasuryUnits(i.units)) })) : [];
+    const total = base + privateLines.reduce((sum, l) => sum + l.fee, 0n);
     const held = await c.query(
       'UPDATE business_treasury_accounts SET available_units = available_units - $2, reserved_units = reserved_units + $2, updated_at = to_timestamp($3) WHERE business_id = $1 AND available_units >= $2',
       [businessId, total.toString(), this.opts.now()],
@@ -924,6 +929,9 @@ export class Payroll {
     await c.query('UPDATE payroll_runs SET reserved_units = $2 WHERE id = $1', [runId, total.toString()]);
     for (const l of lines.filter((x) => x.external)) {
       await c.query('UPDATE payroll_items SET fee_ceiling_units = $3 WHERE run_id = $1 AND employee_id = $2', [runId, l.id, (l.routed + (coversMoves ? l.move : 0n)).toString()]);
+    }
+    for (const l of privateLines) {
+      await c.query('UPDATE payroll_items SET fee_ceiling_units = $3 WHERE run_id = $1 AND employee_id = $2', [runId, l.id, l.fee.toString()]);
     }
   }
 
@@ -1028,23 +1036,19 @@ export class Payroll {
         const external = rail === 'EXTERNAL_WALLET';
         let status: string;
         const salaryUnits6 = toTreasuryUnits(item.units);
-        const maxFeeUnits = !external ? 0n : item.fee_ceiling_units !== null ? BigInt(item.fee_ceiling_units) : maxFeeUnits6For(salaryUnits6, item.network);
+        const maxFeeUnits = item.fee_ceiling_units !== null ? BigInt(item.fee_ceiling_units) : !external ? 0n : maxFeeUnits6For(salaryUnits6, item.network);
         try {
           status = await this.team.funding.openPayrollPayout({
             payoutId: item.payout_id, businessId: run.canonical_id, runId: run.id, employeeId: item.employee_id,
             recipientUid: external ? null : item.uid, rail, units: salaryUnits6.toString(),
             destination: external ? item.account : null, network: external ? item.network : null,
             maxFeeUnits: maxFeeUnits.toString(),
+            providerId: rail === 'CONFIDENTIAL' ? item.provider_id ?? null : null,
           });
         } catch {
           return;
         }
         if (status === 'OK') {
-          if (item.provider_id) {
-            await this.team.funding
-              .setPayrollPayoutProvider(String(item.payout_id), String(item.provider_id))
-              .catch(() => undefined);
-          }
           await c.query("UPDATE payroll_items SET state = 'submitted', stage = $3 WHERE run_id = $1 AND employee_id = $2", [run.id, item.employee_id, FIRST_STAGE[rail]]);
           return;
         }
@@ -1116,8 +1120,8 @@ export class Payroll {
     const item = rows[0];
     if (!item) return;
     const baseUnits = toTreasuryUnits(item.units);
-    const feeBuf = item.recipient_kind !== 'external_wallet' ? 0n : item.fee_ceiling_units !== null ? BigInt(item.fee_ceiling_units) : maxFeeUnits6For(baseUnits, item.network);
-    const movable = item.recipient_kind === 'external_wallet' && moveFeeCeilingUnits6(baseUnits, item.network) > 0n;
+    const feeBuf = item.fee_ceiling_units !== null ? BigInt(item.fee_ceiling_units) : item.recipient_kind !== 'external_wallet' ? 0n : maxFeeUnits6For(baseUnits, item.network);
+    const movable = item.recipient_kind === 'external_wallet' ? moveFeeCeilingUnits6(baseUnits, item.network) > 0n : feeBuf > 0n;
     const moveFee = actualFeeUnits !== null && actualFeeUnits > 0n ? (actualFeeUnits > feeBuf ? feeBuf : actualFeeUnits) : 0n;
     const reservedForItem = baseUnits + feeBuf;
     let returnUnits = reservedForItem;

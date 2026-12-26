@@ -147,6 +147,10 @@ export function moveFeeCeilingUnits6(units6: bigint, network: string | null | un
   return spec?.route === 'stellar_withdrawal' && units6 > 0n ? (units6 * MOVE_FEE_CEILING_BPS + 9_999n) / 10_000n : 0n;
 }
 
+export function privateFeeCeilingUnits6(units6: bigint): bigint {
+  return units6 > 0n ? (units6 * MOVE_FEE_CEILING_BPS + 9_999n) / 10_000n : 0n;
+}
+
 export function feeCeilingTotal(items: Array<{ units: string | null; recipient_kind: string | null; network: string | null }>): string {
   return items.reduce((sum, i) => {
     if (i.recipient_kind !== 'external_wallet' || !i.units) return sum;
