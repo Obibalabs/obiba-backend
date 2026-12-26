@@ -68,6 +68,11 @@ import { StarknetResolver } from './modules/starknet.resolver';
 import { NetworkDrawsResolver } from './modules/network-draws.resolver';
 import { SavingsProviders, SavingsResolver } from './modules/savings.resolver';
 import { ConfidentialPayoutRouting } from './modules/savings/routing';
+import { FinancialProofsResolver } from './modules/financial-proofs.resolver';
+import { StatementsResolver } from './modules/statements.resolver';
+import { CredentialIssuer } from './modules/financial-proofs/credential';
+import { SalaryEvidence } from './modules/financial-proofs/evidence';
+import { FinancialProofs } from './modules/financial-proofs/service';
 import { OffRampSimulationResolver } from './modules/offramp-simulation.resolver';
 
 export interface AppOptions {
@@ -165,6 +170,11 @@ export class AppModule {
       },
       PrivateBalanceResolver,
       PayrollResolver,
+      SalaryEvidence,
+      CredentialIssuer,
+      FinancialProofs,
+      FinancialProofsResolver,
+      StatementsResolver,
       StarknetBackendService,
       SavingsPasskeyResolver,
       StarknetResolver,

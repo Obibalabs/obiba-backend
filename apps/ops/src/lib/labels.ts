@@ -89,6 +89,8 @@ export const CAPABILITY_LABEL: Record<string, string> = {
   'accounts.restrict': 'Freeze and unfreeze accounts',
   'pilot.approve': 'Approve pilot access',
   'staff.read': 'View staff and access',
+  'employers.read': 'View businesses that run payroll',
+  'employers.review': 'Confirm or withdraw an employer',
 };
 
 export function explorerTx(network: string | null | undefined, hash: string): string {

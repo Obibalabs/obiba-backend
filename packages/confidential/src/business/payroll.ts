@@ -85,6 +85,8 @@ ALTER TABLE payroll_runs ADD CONSTRAINT payroll_runs_state_check
 ALTER TABLE payroll_items ADD COLUMN IF NOT EXISTS payout_id UUID UNIQUE;
 ALTER TABLE payroll_items ADD COLUMN IF NOT EXISTS stage TEXT;
 ALTER TABLE payroll_items ADD COLUMN IF NOT EXISTS fee_ceiling_units NUMERIC(39, 0) CHECK (fee_ceiling_units >= 0);
+ALTER TABLE payroll_items ADD COLUMN IF NOT EXISTS fee_units NUMERIC(39, 0) CHECK (fee_units >= 0);
+ALTER TABLE payroll_items ADD COLUMN IF NOT EXISTS closed_at TIMESTAMPTZ;
 ALTER TABLE payroll_items ADD COLUMN IF NOT EXISTS failure TEXT CHECK (failure IS NULL OR failure ~ '^[a-z_]{2,48}$');
 ALTER TABLE payroll_items ADD COLUMN IF NOT EXISTS provider_id TEXT CHECK (provider_id IS NULL OR provider_id ~ '^[a-z0-9][a-z0-9-]{2,40}$');
 ALTER TABLE payroll_items DROP CONSTRAINT IF EXISTS payroll_items_state_check;
@@ -119,7 +121,7 @@ const RAILS: Record<string, PayrollRail> = {
 };
 const FIRST_STAGE: Record<PayrollRail, string> = { CONFIDENTIAL: 'shielding', PUBLIC_ACCOUNT: 'sending', EXTERNAL_WALLET: 'sending' };
 const treasuryRef = (businessId: string) => `treasury:${businessId}`;
-const toTreasuryUnits = (units: string | bigint) => BigInt(units) / 10n;
+export const toTreasuryUnits = (units: string | bigint) => BigInt(units) / 10n;
 
 export const payrollFunding = (value = process.env.CONFIDENTIAL_PAYROLL_FUNDING): PayrollFunding => (value === 'account' ? 'account' : 'treasury');
 export const routeFor = (privacy: string): string | null => (privacy === 'confidential' || privacy === 'public' ? ROUTES[privacy] : null);
@@ -129,7 +131,7 @@ export const TOKEN_DECIMALS = 7;
 
 const PERIOD = /^\d{4}-(0[1-9]|1[0-2])$/;
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
-const periodLabel = (p: string) => (p.length === 10 ? `${Number(p.slice(8))} ${MONTHS[Number(p.slice(5, 7)) - 1]} ${p.slice(0, 4)}` : `${MONTHS[Number(p.slice(5)) - 1]} ${p.slice(0, 4)}`);
+export const periodLabel = (p: string) => (p.length === 10 ? `${Number(p.slice(8))} ${MONTHS[Number(p.slice(5, 7)) - 1]} ${p.slice(0, 4)}` : `${MONTHS[Number(p.slice(5)) - 1]} ${p.slice(0, 4)}`);
 const UNITS = /^[1-9]\d{0,38}$/;
 
 export interface PayrollLine {
@@ -273,6 +275,17 @@ export class Payroll {
   private async items(c: PoolClient, runId: string): Promise<Item[]> {
     const { rows } = await c.query('SELECT employee_id, uid, account, units::text AS units, privacy, route, asset, recipient_kind, network, provider_id FROM payroll_items WHERE run_id = $1 ORDER BY employee_id', [runId]);
     return rows;
+  }
+
+  async recordIntact(runId: string): Promise<boolean> {
+    return this.team.tx(async (c) => {
+      const { rows } = await c.query('SELECT r.business_id, r.period, r.privacy, r.funding, r.instruction_hash, b.treasury_account FROM payroll_runs r JOIN businesses b ON b.id = r.business_id WHERE r.id = $1', [runId]);
+      const run = rows[0];
+      if (!run) return false;
+      const treasury = run.funding === 'treasury' ? treasuryRef(run.business_id) : run.treasury_account;
+      const recomputed = instructionHash({ businessId: run.business_id, period: run.period, token: this.opts.token, treasury, privacy: run.privacy }, await this.items(c, runId));
+      return recomputed === run.instruction_hash;
+    });
   }
 
   private checkInput(period: string, lines: PayrollLine[] | null): string | null {
@@ -1117,6 +1130,8 @@ export class Payroll {
       returnUnits = refundedUnits > reservedForItem ? reservedForItem : refundedUnits < 0n ? 0n : refundedUnits;
     }
     await this.release(c, run, reservedForItem, returnUnits);
+    const spent = reservedForItem - returnUnits - (state === 'settled' ? baseUnits : 0n);
+    await c.query('UPDATE payroll_items SET fee_units = $3, closed_at = to_timestamp($4) WHERE run_id = $1 AND employee_id = $2', [run.id, employeeId, (spent > 0n ? spent : 0n).toString(), this.opts.now()]);
     const facts = { businessName: run.name, runId: run.id, period: periodLabel(run.period) };
     if (state === 'settled') {
       if (item.uid) await queueEmail(c, emailJob('PAYROLL_PAID', { uid: item.uid }, `confidential:payroll:${run.id}:paid:${employeeId}`, facts), this.opts.now());

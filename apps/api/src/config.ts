@@ -28,6 +28,11 @@ const Schema = z
     INVOICE_KMS_KEY: z.string().optional(),
     INVOICE_LOCAL_SEED_HEX: z.string().regex(/^[0-9a-f]{64}$/).optional(),
     INVOICE_PUBLIC_KEY: z.string().regex(/^ed25519:[1-9A-HJ-NP-Za-km-z]{43,44}$/),
+    FINANCIAL_PROOF_SIGNER: z.enum(['off', 'kms', 'local']).default('off'),
+    FINANCIAL_PROOF_KMS_KEY: z.string().optional(),
+    FINANCIAL_PROOF_LOCAL_SEED_HEX: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+    FINANCIAL_PROOF_PUBLIC_KEY: z.string().regex(/^ed25519:[1-9A-HJ-NP-Za-km-z]{43,44}$/).optional(),
+    FINANCIAL_PROOF_RETIRED_KEYS: csv.pipe(z.array(z.string().regex(/^ed25519:[1-9A-HJ-NP-Za-km-z]{43,44}$/)).max(5)).default([]),
     ONECLICK_BASE_URL: z.string().url().default('https://1click.chaindefuser.com'),
     ONECLICK_API_KEY: z.string().min(10).optional(),
     ONECLICK_QUOTE_PUBLIC_KEY: z.string().regex(/^ed25519:[1-9A-HJ-NP-Za-km-z]{43,44}$/).default('ed25519:reYaWhvwu8Jzo3WUM3zhn6VrhuMEF4eADL17qtRVifc'),
@@ -122,6 +127,7 @@ const Schema = z
       if (c.GRAPHQL_ALLOW_ARBITRARY) fail('production must only accept persisted GraphQL operations');
       if (!c.PERSISTED_OPERATIONS_FILE) fail('production requires PERSISTED_OPERATIONS_FILE');
       if (c.INVOICE_SIGNER !== 'kms') fail('production must sign invoices with Cloud KMS');
+      if (c.FINANCIAL_PROOF_SIGNER === 'local') fail('production must sign financial proofs with Cloud KMS');
       if (c.CORS_ORIGINS.some((o) => !o.startsWith('https://'))) fail('production CORS origins must be https');
       if (c.NEAR_NETWORK === 'sandbox') fail('production cannot run against the sandbox network');
       if (c.LOG_LEVEL === 'debug') fail('debug logging is not allowed in production');
@@ -142,6 +148,12 @@ const Schema = z
     if (c.ONECLICK_APP_FEE_BPS > 0 && !c.ONECLICK_FEE_RECIPIENT) fail('ONECLICK_FEE_RECIPIENT is required when charging an app fee');
     if (c.INVOICE_SIGNER === 'kms' && !c.INVOICE_KMS_KEY) fail('INVOICE_KMS_KEY is required for kms signer');
     if (c.INVOICE_SIGNER === 'local' && !c.INVOICE_LOCAL_SEED_HEX) fail('INVOICE_LOCAL_SEED_HEX is required for local signer');
+    if (c.FINANCIAL_PROOF_SIGNER !== 'off') {
+      if (!c.FINANCIAL_PROOF_PUBLIC_KEY) fail('FINANCIAL_PROOF_PUBLIC_KEY is required to sign financial proofs');
+      if (c.FINANCIAL_PROOF_PUBLIC_KEY === c.INVOICE_PUBLIC_KEY) fail('financial proofs need their own signing key');
+      if (c.FINANCIAL_PROOF_SIGNER === 'kms' && !c.FINANCIAL_PROOF_KMS_KEY) fail('FINANCIAL_PROOF_KMS_KEY is required for the kms signer');
+      if (c.FINANCIAL_PROOF_SIGNER === 'local' && !c.FINANCIAL_PROOF_LOCAL_SEED_HEX) fail('FINANCIAL_PROOF_LOCAL_SEED_HEX is required for the local signer');
+    }
     const set = c.DEPOSIT_NETWORKS ?? defaultNetworkSet(c.NEAR_NETWORK);
     const depositProblem = depositNetworkProblem(set, {
       production: c.NODE_ENV === 'production',

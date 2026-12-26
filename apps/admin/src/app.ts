@@ -231,6 +231,19 @@ class AdminController {
   setMerchant(@Req() req: StaffRequest, @Param('uid') uid: string, @Body() body: { merchant?: unknown; note?: unknown }) {
     return run(() => this.admin.setMerchant(req.staff!.email, uid, body?.merchant, body?.note));
   }
+
+  @Get('employers')
+  @Role('operator')
+  employers() {
+    return this.admin.employers();
+  }
+
+  @Post('employers/:businessId')
+  @Role('admin')
+  @HttpCode(200)
+  reviewEmployer(@Req() req: StaffRequest, @Param('businessId') businessId: string, @Body() body: { verified?: unknown; note?: unknown }) {
+    return run(() => this.admin.reviewEmployer(req.staff!.email, businessId, body?.verified, body?.note));
+  }
 }
 
 @Controller('v1/ops')

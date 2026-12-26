@@ -31,6 +31,24 @@ type AccountNameAvailability {
   suggestions: [String!]!
 }
 
+type AccountStatement {
+  closingUnits: String
+  confidential: Boolean!
+  decimals: Int!
+  name: String!
+  needsDevice: Boolean!
+  openingUnits: String
+  rows: [AccountStatementRow!]!
+}
+
+type AccountStatementRow {
+  at: String!
+  id: ID!
+  kind: String!
+  label: String
+  units: String!
+}
+
 type AccountView {
   accountId: String
   asset: String!
@@ -666,6 +684,57 @@ type Employee {
   wallet: String
 }
 
+type FinancialClaim {
+  description: String!
+  detailed: Boolean!
+  months: [Int!]!
+  needsMinimum: Boolean!
+  title: String!
+  type: String!
+}
+
+input FinancialProofInput {
+  claim: String!
+  employers: [ID!]
+  minimum: Int
+  months: Int
+  preparedFor: String!
+  validDays: Int!
+}
+
+type FinancialProofOptions {
+  claims: [FinancialClaim!]!
+  enabled: Boolean!
+  validDays: [Int!]!
+}
+
+type FinancialProofReview {
+  basis: String
+  detail: IncomeStatementDetail
+  name: String!
+  period: String
+  preparedFor: String!
+  reason: String
+  reviewHash: String
+  statement: String
+  tag: String
+  validDays: Int!
+  verified: Boolean!
+}
+
+type FinancialProofSummary {
+  detailed: Boolean!
+  expiresAt: String!
+  issuedAt: String!
+  period: String!
+  preparedFor: String!
+  proofId: ID!
+  recentViews: [String!]!
+  state: String!
+  statement: String!
+  views: Int!
+}
+
 input FinishPasskeyRegistrationInput {
   approvalJson: String
   devicePublicKey: String!
@@ -680,6 +749,28 @@ type HandleAvailability {
   handle: String!
   reason: String
   suggestions: [String!]!
+}
+
+type IncomeEmployer {
+  legalName: String!
+  name: String!
+}
+
+type IncomePayment {
+  amount: String!
+  date: String!
+  employer: Int!
+}
+
+type IncomeStatementDetail {
+  average: String!
+  currency: String!
+  employers: [IncomeEmployer!]!
+  months: Int!
+  monthsPaid: Int!
+  partial: Boolean!
+  payments: [IncomePayment!]!
+  total: String!
 }
 
 type IncomingDepositView {
@@ -767,6 +858,12 @@ type InvoiceView {
   token: String!
 }
 
+type IssuedFinancialProof {
+  expiresAt: String!
+  proofId: ID!
+  url: String!
+}
+
 type Me {
   accountId: String
   accountName: String
@@ -833,6 +930,7 @@ type Mutation {
   authorizeSavingsReturn(input: AuthorizeSavingsReturnInput!): Boolean!
   beginCheckoutApproval(checkoutId: String!, sourceAccountId: String!): PaymentApproval!
   beginCommercePayoutApproval(businessId: String!, units: String!): PaymentApproval!
+  beginFinancialProofApproval(reviewHash: String!): PaymentApproval!
   beginPasskeyApproval(publicKey: String, purpose: String!): PasskeySignInOptions!
   beginPasskeyRegistration: PasskeyRegistrationOptions!
   beginPasskeySignIn(newPublicKey: String!): PasskeySignInOptions!
@@ -898,6 +996,7 @@ type Mutation {
   fundBusinessTreasury(approvalJson: String, businessId: ID!, clientId: String!, note: String, sourceAccountId: ID, units: String!): TreasuryTransfer!
   initiatePersonalAccountTransfer(input: InitiatePersonalTransferInput!): PersonalAccountTransfer!
   inviteEmployee(businessId: ID!, email: String!, name: String!): InvitationIssued!
+  issueFinancialProof(approvalJson: String, input: FinancialProofInput!, reviewHash: String!): IssuedFinancialProof!
   markNotificationRead(id: ID!): Boolean!
   markNotificationsRead(upToId: String!): Int!
   mergePrivateBalance(clientId: String!, invocation: InvocationInput!): PrivatePayment!
@@ -956,6 +1055,7 @@ type Mutation {
   retryBusinessPrivacyTransition(businessId: ID!, transitionId: ID!): BusinessPrivacyTransitionView!
   retryDepositShielding(depositId: ID!): DepositInstructions!
   retryPersonalAccountTransfer(transferId: ID!): PersonalAccountTransfer!
+  revokeFinancialProof(proofId: ID!): Boolean!
   revokeRequestPermission(id: String!): Boolean!
   sandboxSubmit(input: SandboxRequestInput!): SandboxReceiptView!
   saveBusinessContact(businessId: ID!, input: BusinessContactInput!): BusinessContact!
@@ -1845,10 +1945,18 @@ type PublicCheckoutView {
   payment: CheckoutPaymentView
 }
 
+type PublicFinancialProof {
+  payload: String
+  publicKey: String
+  signature: String
+  state: String!
+}
+
 type Query {
   account: AccountView!
   accountCall(callId: String!): AccountCall
   accountNameAvailability(name: String!): AccountNameAvailability!
+  accountStatement(from: String!, to: String!): [AccountStatement!]!
   activity(before: String, first: Int! = 20): [ActivityItem!]!
   assembleSignedDelegate(delegateBase64: String!, signatureBase64: String!): String!
   auditLog(before: ID, businessId: ID!): [AuditEntry!]!
@@ -1857,6 +1965,7 @@ type Query {
   businessContacts(businessId: ID!): [BusinessContact!]!
   businessMembers(businessId: String!): [BusinessMemberView!]!
   businessPrivacyStatus(businessId: ID!): BusinessPrivacyStatusView!
+  businessStatement(businessId: ID!, from: String!, to: String!): AccountStatement!
   businessTreasury(businessId: ID!): BusinessTreasury!
   cancelRecoveryCall: CancelRecoveryCall!
   checkoutPaymentAssets: [DepositOption!]!
@@ -1874,6 +1983,10 @@ type Query {
   devices: [DeviceView!]!
   directDeposit: DirectDeposit!
   dismissedTips: [String!]!
+  financialProofEmployers: [SalaryEmployer!]!
+  financialProofOptions: FinancialProofOptions!
+  financialProofReview(input: FinancialProofInput!): FinancialProofReview!
+  financialProofs: [FinancialProofSummary!]!
   handleAvailability(handle: String!): HandleAvailability!
   incomingDeposits(businessId: String, personalAccountId: ID): IncomingDeposits!
   indicativeRate(currency: String): IndicativeRate
@@ -1964,6 +2077,7 @@ type Query {
   tokensToEnable: [String!]!
   transaction(id: String!): TransactionView
   unreadNotificationCount: Int!
+  verifyFinancialProof(key: String!): PublicFinancialProof!
   withdrawal(id: String!): WithdrawalView
   withdrawalCatalog: WithdrawalCatalogView!
   withdrawalLimits(assetKey: String!): [WithdrawalSourceView!]!
@@ -2194,6 +2308,12 @@ input RequestPersonalAccountDeletionInput {
   activeAccountId: ID
   confirmationText: String!
   finalizeImmediately: Boolean! = true
+}
+
+type SalaryEmployer {
+  id: ID!
+  legalName: String!
+  name: String!
 }
 
 type SandboxCatalog {

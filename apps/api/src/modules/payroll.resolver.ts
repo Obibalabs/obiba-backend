@@ -32,6 +32,7 @@ import { Approvals } from '../security/approvals';
 import { RateLimit, RequireFreshSession } from '../security/decorators';
 import { identityOf, type ObibaRequest } from '../security/request';
 import { ONECLICK } from './deposits.resolver';
+import { AccountStatement, STATEMENT_ROWS, statementRange } from './statements.resolver';
 import type { PrivateBalances } from './private-balance.resolver';
 
 const BUSINESS_ID_RE = /^[0-9a-f]{24}$/;
@@ -93,6 +94,20 @@ export class PayrollResolver {
   @Query(() => BusinessTreasury)
   async businessTreasury(@Context('req') req: ObibaRequest, @Args('businessId', { type: () => ID }) businessId: string): Promise<BusinessTreasury> {
     return this.run(req, 'treasury_summary', (d, c) => d.businessTreasury(c, businessId));
+  }
+
+  @Query(() => AccountStatement)
+  @RateLimit('account_statement')
+  async businessStatement(
+    @Context('req') req: ObibaRequest,
+    @Args('businessId', { type: () => ID }) businessId: string,
+    @Args('from') from: string,
+    @Args('to') to: string,
+  ): Promise<AccountStatement> {
+    if (!BUSINESS_ID_RE.test(businessId)) throw appError('BAD_INPUT', 'businessId');
+    const range = statementRange(from, to);
+    const found = await this.run(req, 'statement', (d, c) => d.businessStatement(c, businessId, range.from, range.to, STATEMENT_ROWS));
+    return { ...found, confidential: false, needsDevice: false };
   }
 
   @Query(() => BusinessPayoutQuote)

@@ -5,8 +5,9 @@ import { PgLiveDirectory, type VerifiedCaller } from '../src/business/identity';
 import { NO_PROVER, Payroll } from '../src/business/payroll';
 import { Recipients } from '../src/business/recipients';
 import { Team, TEAM_DEFAULTS } from '../src/business/team';
+import { TreasuryStatements } from '../src/business/statement';
 import { BusinessTreasuryService } from '../src/business/treasury';
-import { canonicalBusiness } from './canonical';
+import { canonicalBusiness, setRole } from './canonical';
 import { startTwoDatabases, type TwoDatabases } from './live-db';
 
 const OWNER = 'uid-move-owner';
@@ -39,6 +40,12 @@ async function setUp(units: string, stellar = '0') {
   await dbs.confidential.query(`insert into business_treasury_accounts (business_id, available_units, reserved_units, updated_at) values ($1, $2, 0, to_timestamp($3))
     on conflict (business_id) do update set available_units = excluded.available_units`, [business, units, clock]);
   await live("select ops.record_stellar_funder_status($1, $2, $3, 1000000000, null, 0)", [FUNDER, 'USDC:' + FUNDER, stellar]);
+}
+
+const statement = (from = new Date((clock - 60) * 1000), to = new Date((clock + 60) * 1000), who = owner) => new TreasuryStatements(team, 6).read(who, canonical, from, to, 100);
+async function started(units: string) {
+  await dbs.confidential.query(`insert into business_treasury_transfers (id, business_id, kind, direction, asset, instruction_hash, units, client_id, state, source_label, destination_label, created_by, created_at, completed_at)
+    values ($1, $2, 'personal_to_business', 'in', 'USDC', repeat('a', 64), $3, $4, 'completed', 'Personal', 'Treasury', $5, to_timestamp($6), to_timestamp($6))`, [randomUUID(), business, units, 'seed-' + randomUUID().slice(0, 12), OWNER, clock - 3600]);
 }
 
 async function approvedRun(salary: string) {
@@ -202,4 +209,70 @@ it('keeps both ledgers equal when Base is paid from Starknet', async () => {
   const fee = BigInt((await live('select actual_fee_units::text as f from ops.payroll_payouts where payout_id = $1', [payout])).rows[0].f);
   expect(fee > 0n && fee < 200_000n).toBe(true);
   await agrees((15_000_000n - fee).toString());
+});
+
+it('writes a statement that adds up, with the fee on its own line and nobody named for payroll', async () => {
+  await setUp('20000000');
+  await started('20000000');
+  const payout = (await start(await approvedRun('5000000')))!;
+  await arrive(payout, '7000');
+  await pay(payout);
+  await payroll.reconcile();
+  const read = await statement();
+  expect(read).toMatchObject({ openingUnits: '20000000', closingUnits: '14993000', decimals: 6 });
+  expect(read.rows.map((r) => [r.kind, r.units, r.label])).toEqual([['payroll', '-5000000', 'March 2030'], ['fee', '-7000', 'March 2030']]);
+  expect(JSON.stringify(read)).not.toContain('Contractor');
+  expect(await statement(new Date((clock + 1) * 1000), new Date((clock + 60) * 1000))).toMatchObject({ openingUnits: '14993000', closingUnits: '14993000', rows: [] });
+});
+
+it('counts a fee that was spent on a payroll payment that failed', async () => {
+  await setUp('20000000');
+  await started('20000000');
+  const payout = (await start(await approvedRun('5000000')))!;
+  await arrive(payout, '7000');
+  await live("select ops.fail_stellar_withdrawal($1, 'no_trustline')", [payout]);
+  await payroll.reconcile();
+  const read = await statement();
+  expect(read).toMatchObject({ openingUnits: '20000000', closingUnits: '19993000' });
+  expect(read.rows.map((r) => [r.kind, r.units])).toEqual([['fee', '-7000']]);
+});
+
+it('counts a fee that was spent on a transfer that failed', async () => {
+  await setUp('20000000');
+  await started('20000000');
+  const sent = await treasury.createTransfer(owner, canonical, { kind: 'business_to_external', units: '5000000', clientId: 'move-fee-0009', network: 'stellar-testnet', destinationAddress: Keypair.random().publicKey() });
+  await arrive(sent.id, '7000');
+  await live("select ops.fail_stellar_withdrawal($1, 'no_trustline')", [sent.id]);
+  await treasury.settleProcessingTransfers(20, 0);
+  const read = await statement();
+  expect(read).toMatchObject({ openingUnits: '20000000', closingUnits: '19993000' });
+  expect(read.rows.map((r) => [r.kind, r.units])).toEqual([['fee', '-7000']]);
+});
+
+it('leaves balances out when an old payment has no recorded fee, and keeps them once it is before the period', async () => {
+  await setUp('20000000');
+  await started('20000000');
+  const payout = (await start(await approvedRun('5000000')))!;
+  await arrive(payout, '7000');
+  await pay(payout);
+  await payroll.reconcile();
+  await dbs.confidential.query('update payroll_items set fee_units = null, closed_at = null');
+  expect(await statement()).toMatchObject({ openingUnits: null, closingUnits: null });
+  expect(await statement(new Date((clock + 1) * 1000), new Date((clock + 60) * 1000))).toMatchObject({ openingUnits: '14993000', closingUnits: '14993000' });
+});
+
+it('leaves balances out when money is unexplained', async () => {
+  await setUp('20000000');
+  expect(await statement()).toMatchObject({ openingUnits: null, closingUnits: null, rows: [] });
+});
+
+it('refuses people who cannot see pay and records each download', async () => {
+  await setUp('20000000');
+  const viewer: VerifiedCaller = { ...owner, uid: 'uid-move-viewer' };
+  await live("insert into identity.users(uid, display_name, handle, email, phone_e164) values ($1, 'Viewer', 'moveviewer', 'moveviewer@example.com', '+233249990002')", [viewer.uid]);
+  await setRole(dbs.liveAdmin, canonical, viewer.uid, 'viewer');
+  await expect(statement(undefined, undefined, viewer)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+  await statement();
+  const { rows } = await dbs.confidential.query("select action from business_audit where business_id = $1 and action like '%treasury.statement' order by at, action", [business]);
+  expect(rows.map((r) => r.action).sort()).toEqual(['denied:treasury.statement', 'treasury.statement']);
 });

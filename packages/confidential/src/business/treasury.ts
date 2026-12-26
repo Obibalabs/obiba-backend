@@ -102,6 +102,7 @@ ALTER TABLE business_treasury_transfers ADD COLUMN IF NOT EXISTS execution_route
 ALTER TABLE business_treasury_transfers ADD COLUMN IF NOT EXISTS max_fee_units NUMERIC(39, 0) NOT NULL DEFAULT 0 CHECK (max_fee_units >= 0);
 ALTER TABLE business_treasury_transfers ADD COLUMN IF NOT EXISTS fee_units NUMERIC(39, 0);
 ALTER TABLE business_treasury_transfers ADD COLUMN IF NOT EXISTS tx_hash TEXT;
+ALTER TABLE business_treasury_transfers ADD COLUMN IF NOT EXISTS closed_at TIMESTAMPTZ;
 `;
 
 const UNITS = /^[1-9]\d{0,38}$/;
@@ -238,7 +239,7 @@ export class BusinessTreasuryService {
     return this.team.tx(async (c) => {
       const account = await this.ensureAccount(c, ctx.id);
       const { rows } = await c.query(
-        'SELECT * FROM business_treasury_transfers WHERE business_id = $1 ORDER BY created_at DESC LIMIT 50',
+        'SELECT * FROM business_treasury_transfers WHERE business_id = $1 ORDER BY created_at DESC LIMIT 200',
         [ctx.id],
       );
       const transfers = rows.map(toView);
@@ -828,9 +829,10 @@ export class BusinessTreasuryService {
         );
         const updated = await c.query(
           `UPDATE business_treasury_transfers
-              SET state = 'failed', failure_reason = $2, execution_route = coalesce($3, execution_route)
+              SET state = 'failed', failure_reason = $2, execution_route = coalesce($3, execution_route),
+                  fee_units = $4, closed_at = to_timestamp($5)
             WHERE id = $1 RETURNING *`,
-          [transferId, outcome.failureReason, outcome.executionRoute ?? null],
+          [transferId, outcome.failureReason, outcome.executionRoute ?? null, (reserved - creditBack).toString(), now],
         );
         await this.team.audit(c, row.business_id, String(row.created_by), 'treasury.transfer.failed', transferId);
         return toView(updated.rows[0]);

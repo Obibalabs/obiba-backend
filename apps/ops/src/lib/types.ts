@@ -325,3 +325,23 @@ export interface ReportResult {
   csv: string;
   sha256: string;
 }
+
+export interface Employer {
+  businessId: string;
+  name: string;
+  legalName: string;
+  category: string | null;
+  city: string | null;
+  supportEmail: string | null;
+  ownerUid: string;
+  ownerName: string;
+  createdAt: string;
+  people: number;
+  payments: number;
+  lastPaidAt: string | null;
+  verified: boolean;
+  decision: 'VERIFIED' | 'WITHDRAWN' | null;
+  decidedBy: string | null;
+  decidedAt: string | null;
+  note: string | null;
+}

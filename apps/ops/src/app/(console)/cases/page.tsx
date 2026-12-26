@@ -9,10 +9,11 @@ import { useSession } from '@/components/shell';
 import { DataTable, type Column } from '@/components/table';
 import { Amount, Banner, Button, Copyable, cx, Empty, Field, Freshness, KeyValues, LoadError, PageHeader, Select, Skeleton, Status, Tabs, TextArea, TextInput, Time, useTab } from '@/components/ui';
 import { api, ApiError, useResource } from '@/lib/api';
+import { EmployerReviews } from '@/features/employer-reviews';
 import { shortId } from '@/lib/format';
 import { HEALTH, SEVERITY, statusLabel } from '@/lib/labels';
 import { age } from '@/lib/time';
-import type { Incident, IncidentDetail, Overview, ReviewItem } from '@/lib/types';
+import type { Employer, Incident, IncidentDetail, Overview, ReviewItem } from '@/lib/types';
 
 const REVIEW_LABEL: Record<ReviewItem['type'], string> = {
   deposit: 'Deposit review',
@@ -77,11 +78,14 @@ const CHECKS: Record<string, [string, string]> = {
 };
 
 export default function CasesPage() {
-  const tab = useTab(['review', 'restores', 'incidents']);
+  const { can } = useSession();
+  const seesEmployers = can('employers.read');
+  const tab = useTab(seesEmployers ? ['review', 'restores', 'employers', 'incidents'] : ['review', 'restores', 'incidents']);
   const review = useResource<ReviewItem[]>('/v1/review-queue');
   const restores = useResource<SupportCase[]>('/v1/support-cases?status=open');
+  const employers = useResource<Employer[]>(seesEmployers ? '/v1/employers' : null);
   const incidents = useResource<{ observedAt: string; rows: Incident[] }>('/v1/ops/incidents?status=open');
-  const current = tab === 'review' ? review : tab === 'restores' ? restores : incidents;
+  const current = tab === 'review' ? review : tab === 'restores' ? restores : tab === 'employers' ? employers : incidents;
   return (
     <>
       <PageHeader title="Cases & incidents" description="Work that needs a person: reviews where automation stopped, account restores under the two-person rule, and incidents from acknowledgement to an evidenced resolution." actions={<Freshness observedAt={incidents.data?.observedAt} refreshing={current.refreshing} onRefresh={current.refresh} />} />
@@ -89,11 +93,13 @@ export default function CasesPage() {
         tabs={[
           { key: 'review', label: 'Review queue', count: review.data?.length ?? null },
           { key: 'restores', label: 'Account restores', count: restores.data?.length ?? null },
+          ...(seesEmployers ? [{ key: 'employers', label: 'Employers', count: employers.data?.filter((e) => !e.decision).length ?? null }] : []),
           { key: 'incidents', label: 'Incidents', count: incidents.data?.rows.length ?? null },
         ]}
       />
       {tab === 'review' && <ReviewQueue res={review} />}
       {tab === 'restores' && <Restores res={restores} />}
+      {tab === 'employers' && <EmployerReviews res={employers} />}
       {tab === 'incidents' && <Incidents res={incidents} />}
     </>
   );

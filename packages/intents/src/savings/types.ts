@@ -113,6 +113,27 @@ export interface SavingsHistoryEntry {
   requested: boolean;
 }
 
+export interface SavingsStatementRow {
+  id: string;
+  verb: SavingsVerb | 'RECEIVE' | 'PAYOUT';
+  units: string;
+  label: string | null;
+  at: string;
+}
+
+export interface SavingsStatement {
+  decimals: number;
+  complete: boolean;
+  openingUnits: string;
+  closingUnits: string;
+  rows: SavingsStatementRow[];
+}
+
+export interface SavingsStatements {
+  statements: SavingsStatement[];
+  needsDevice: boolean;
+}
+
 export interface SavingsRecipientResolution {
   providerId: string;
   accountRef: string | null;
@@ -241,6 +262,7 @@ export interface ConfidentialSavingsProvider {
   provisionAccount?(ctx: SavingsContext): Promise<SavingsAccountDescriptor>;
   readBalance(ctx: SavingsContext, account: SavingsAccountDescriptor): Promise<SavingsBalance>;
   readHistory(ctx: SavingsContext, account: SavingsAccountDescriptor, limit: number): Promise<SavingsHistoryEntry[]>;
+  readStatement?(ctx: SavingsContext, account: SavingsAccountDescriptor, from: Date, to: Date, limit: number): Promise<SavingsStatement>;
   resolveRecipient?(ctx: SavingsContext, query: string): Promise<SavingsRecipientResolution>;
   resolvePayoutRoute?(ctx: SavingsContext, recipient: SavingsPayoutRecipient): Promise<SavingsPayoutRoute>;
   prepareOperation(

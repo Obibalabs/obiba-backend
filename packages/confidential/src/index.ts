@@ -17,7 +17,7 @@ import { BOUND_FUNCTIONS, DEFAULT_OPTIONS, Relayer } from './relayer';
 import { RpcPool } from './rpc';
 import { SorobanRpcProvider, type TxFactory } from './soroban';
 
-export { PayrollDesk } from './business/desk';
+export { PayrollDesk, type SalaryRecord } from './business/desk';
 export { CONTACTS_SCHEMA, ContactsService } from './business/contacts';
 export type { BusinessContactCategory, BusinessContactInput, BusinessContactView, ContactKind, PersonalContactInput, PersonalContactView } from './business/contacts';
 export { BusinessTreasuryService, TREASURY_SCHEMA } from './business/treasury';

@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { isDate, todayIn, upcoming, type Frequency, type IntervalUnit } from './schedule';
 import { ContactsService, type BusinessContactInput, type PersonalContactInput } from './contacts';
 import { Recipients, type RecipientInput } from './recipients';
-import { BusinessTreasuryService } from './treasury';
+import { TreasuryStatements } from './statement';
+import { BusinessTreasuryService, TREASURY_DECIMALS } from './treasury';
 import { feeCeilingTotal, payoutFeeRules } from './payout-networks';
 import type { Relayer } from '../relayer';
 import type { InvocationRequest } from '../soroban';
@@ -10,9 +11,21 @@ import { parseInvocation } from '../submit';
 import type { Action } from './access';
 import { BusinessError } from './errors';
 import { normalizeEmail, type VerifiedCaller } from './identity';
-import { PAYROLL_APPROVERS, summarize, type PaymentPrivacy, type Payroll, type PayrollApprovalConfig, type PayrollLine, type PayrollSummary } from './payroll';
+import { PAYROLL_APPROVERS, summarize, toTreasuryUnits, type PaymentPrivacy, type Payroll, type PayrollApprovalConfig, type PayrollLine, type PayrollSummary } from './payroll';
 import type { PayrollSchedules, ScheduleInput, ScheduleView } from './schedules';
 import type { BusinessContext, Team } from './team';
+
+export interface SalaryRecord {
+  payoutId: string;
+  businessId: string;
+  recipient: string;
+  units: string;
+  period: string;
+  settled: boolean;
+  approved: boolean;
+  intact: boolean;
+  ownDecision: boolean;
+}
 
 export interface MyPayrollEmployer {
   businessId: string;
@@ -214,6 +227,10 @@ export class PayrollDesk {
     return new BusinessTreasuryService(this.team).summary(caller, businessId);
   }
 
+  async businessStatement(caller: VerifiedCaller, businessId: string, from: Date, to: Date, limit: number) {
+    return new TreasuryStatements(this.team, TREASURY_DECIMALS).read(caller, businessId, from, to, limit);
+  }
+
   async fundBusinessTreasury(caller: VerifiedCaller, businessId: string, units: string, clientId: string, note?: string | null, sourceAccountId?: string | null) {
     return new BusinessTreasuryService(this.team).fund(caller, businessId, { units, clientId, note, sourceAccountId });
   }
@@ -382,6 +399,38 @@ export class PayrollDesk {
   async schedule(caller: VerifiedCaller, businessId: string): Promise<ScheduleView | null> {
     const view = await this.schedules.get(caller, await this.inside(businessId, caller));
     return view ? this.masked(caller, businessId, view) : null;
+  }
+
+  async ownWallets(caller: VerifiedCaller): Promise<string[]> {
+    const { rows } = await this.db.query<{ account: string }>("SELECT account FROM personal_accounts WHERE uid = $1 AND state = 'active'", [caller.uid]);
+    return rows.map((r) => r.account);
+  }
+
+  async salaryRecords(caller: VerifiedCaller, payoutIds: string[]): Promise<SalaryRecord[]> {
+    if (payoutIds.length > 2_000 || payoutIds.some((value) => !UUID.test(value))) throw new BusinessError('INVALID_INPUT', 'Review the selected payments');
+    if (payoutIds.length === 0) return [];
+    const { rows } = await this.db.query(
+      `SELECT i.payout_id, r.id AS run_id, b.canonical_id, coalesce(i.uid, i.account) AS recipient, i.units::text AS units, i.state, r.state AS run_state, r.period, r.decided_by,
+              (r.prepared_by = $1 OR r.decided_by = $1 OR EXISTS (SELECT 1 FROM payroll_run_approvals a WHERE a.run_id = r.id AND a.approver_uid = $1)) AS own_decision
+         FROM payroll_items i
+         JOIN payroll_runs r ON r.id = i.run_id
+         JOIN businesses b ON b.id = r.business_id
+        WHERE i.payout_id = ANY($2::uuid[])`,
+      [caller.uid, payoutIds],
+    );
+    const intact = new Map<string, boolean>();
+    for (const runId of new Set(rows.map((r) => r.run_id as string))) intact.set(runId, await this.payroll.recordIntact(runId));
+    return rows.map((r) => ({
+      payoutId: r.payout_id as string,
+      businessId: r.canonical_id as string,
+      recipient: r.recipient as string,
+      units: toTreasuryUnits(r.units as string).toString(),
+      period: r.period as string,
+      settled: r.state === 'settled',
+      approved: r.decided_by !== null && ['executing', 'settled', 'partially_failed'].includes(r.run_state as string),
+      intact: intact.get(r.run_id as string) === true,
+      ownDecision: r.own_decision === true,
+    }));
   }
 
   async myPayroll(caller: VerifiedCaller): Promise<MyPayroll> {

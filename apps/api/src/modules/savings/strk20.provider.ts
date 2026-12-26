@@ -15,11 +15,14 @@ import type {
   SavingsPayoutRoute,
   SavingsProviderCapabilities,
   SavingsRecipientResolution,
+  SavingsStatement,
+  SavingsStatementRow,
   SavingsReconciliation,
   SavingsVerb,
   SavingsViewingKeyCustody,
   SavingsViewingKeyEnvelope,
 } from '@obiba/intents';
+import { SavingsError } from '@obiba/intents';
 import { STARKNET_SEPOLIA_CHAIN_ID, Strk20AgentClient, hexEquals } from '@obiba/starknet-service';
 import { withUserTx } from '@obiba/db';
 import type { AppConfig } from '../../config';
@@ -263,6 +266,16 @@ export class Strk20SavingsProvider implements ConfidentialSavingsProvider {
       person: row.person,
       requested: row.requested,
     }));
+  }
+
+  async readStatement(ctx: SavingsContext, account: SavingsAccountDescriptor, from: Date, to: Date, limit: number): Promise<SavingsStatement> {
+    if (ctx.scope === 'BUSINESS' || !account.accountRef || !UUID.test(account.accountRef)) throw new SavingsError('ACCOUNT_NOT_READY', 'no account');
+    const found = await withUserTx(this.pool, ctx.uid, async (client) =>
+      (await client.query<{ s: { opening: string; closing: string; complete: boolean; rows: SavingsStatementRow[] } | null }>(
+        'select starknet.savings_statement($1, $2, $3, $4) as s', [account.accountRef, from, to, limit])).rows[0]?.s,
+    );
+    if (!found) throw new SavingsError('BALANCE_UNAVAILABLE', 'statement unavailable');
+    return { decimals: account.asset.decimals, complete: found.complete, openingUnits: found.opening, closingUnits: found.closing, rows: found.rows };
   }
 
   async resolveRecipient(ctx: SavingsContext, query: string): Promise<SavingsRecipientResolution> {

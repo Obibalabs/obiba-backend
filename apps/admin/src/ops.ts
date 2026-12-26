@@ -1462,8 +1462,8 @@ export class OpsService {
 
 export function capabilitiesFor(role: StaffRole): string[] {
   const viewer = ['overview.read', 'transactions.read', 'customers.read.masked', 'ledger.read', 'treasury.read', 'providers.read', 'jobs.read', 'cases.read'];
-  const operator = [...viewer, 'customers.search.contact', 'customers.reveal', 'cases.verify', 'review.resolve', 'incidents.manage', 'controls.pause', 'audit.read', 'reports.export'];
-  const admin = [...operator, 'cases.approve', 'accounts.restrict', 'pilot.approve', 'staff.read'];
+  const operator = [...viewer, 'customers.search.contact', 'customers.reveal', 'cases.verify', 'review.resolve', 'incidents.manage', 'controls.pause', 'audit.read', 'reports.export', 'employers.read'];
+  const admin = [...operator, 'cases.approve', 'accounts.restrict', 'pilot.approve', 'staff.read', 'employers.review'];
   return role === 'admin' ? admin : role === 'operator' ? operator : viewer;
 }
 

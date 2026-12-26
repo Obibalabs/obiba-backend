@@ -12,6 +12,7 @@ import {
   type SavingsPayoutRecipient,
   type SavingsPayoutRoute,
   type SavingsRecipientResolution,
+  type SavingsStatements,
   type SavingsVerb,
 } from './types';
 
@@ -105,6 +106,21 @@ export class ConfidentialSavingsRegistry {
         }),
     );
     return mergeSavingsHistory(batches, limit);
+  }
+
+  async readStatements(ctx: SavingsContext, from: Date, to: Date, limit: number): Promise<SavingsStatements> {
+    const { accounts } = await this.describeAccounts(ctx);
+    if (accounts.some((a) => a.status === 'FAILED' || a.status === 'SUSPENDED')) throw new SavingsError('BALANCE_UNAVAILABLE', 'a savings provider cannot be read');
+    const active = accounts.filter((a) => a.status === 'ACTIVE');
+    const onServer = active.filter((a) => a.balanceSource !== 'DEVICE');
+    const statements = await Promise.all(
+      onServer.map((account) => {
+        const provider = this.get(account.providerId);
+        if (!provider.readStatement) throw new SavingsError('BALANCE_UNAVAILABLE', `savings provider ${provider.id} has no statement`);
+        return provider.readStatement(ctx, account, from, to, limit);
+      }),
+    );
+    return { statements, needsDevice: onServer.length < active.length };
   }
 
   async resolveRecipient(ctx: SavingsContext, query: string): Promise<SavingsRecipientResolution[]> {

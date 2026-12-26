@@ -240,4 +240,43 @@ export class AdminService {
       return { uid, internalTester: enabled };
     });
   }
+
+  async employers() {
+    const r = await this.pool.query('select * from ops.employers_for_review()');
+    return r.rows.map((e) => ({
+      businessId: e.business_id,
+      name: e.name,
+      legalName: e.legal_name,
+      category: e.category,
+      city: e.city,
+      supportEmail: e.support_email,
+      ownerUid: e.owner_uid,
+      ownerName: e.owner_name,
+      createdAt: e.created_at,
+      people: Number(e.people),
+      payments: Number(e.payments),
+      lastPaidAt: e.last_paid_at,
+      verified: e.verified,
+      decision: e.decision,
+      decidedBy: e.decided_by,
+      decidedAt: e.decided_at,
+      note: e.note,
+    }));
+  }
+
+  async reviewEmployer(actor: string, businessId: string, verified: unknown, rawNote: unknown) {
+    const why = note(rawNote);
+    if (why.trim().length < 8 || /[<>]/.test(why)) throw new AdminError(400, 'explain the decision in at least 8 characters, without < or >');
+    if (typeof verified !== 'boolean') throw new AdminError(400, 'verified must be a boolean');
+    if (!/^[0-9a-f]{24}$/.test(businessId)) throw new AdminError(400, 'invalid business');
+    return withTx(this.pool, async (c) => {
+      const r = await c.query<{ s: string }>('select ops.review_employer($1, $2, $3, $4) as s', [businessId, verified ? 'VERIFIED' : 'WITHDRAWN', why, actor]);
+      const status = r.rows[0]?.s;
+      if (status === 'NOT_FOUND') throw new AdminError(404, 'unknown business');
+      if (status === 'UNCHANGED') throw new AdminError(409, 'this business already has that decision');
+      if (status !== 'OK') throw new AdminError(400, 'invalid decision');
+      await this.audit(actor, 'employer.review', businessId, { verified, note: why }, c);
+      return { businessId, verified };
+    });
+  }
 }

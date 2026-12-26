@@ -34,11 +34,15 @@ import { ReceiveResolver } from '../src/modules/receive.resolver';
 import { SavingsResolver } from '../src/modules/savings.resolver';
 import { WithdrawalOrdersResolver } from '../src/modules/withdrawal-orders.resolver';
 import { SavingsPasskeyResolver } from '../src/modules/savings-passkey.resolver';
+import { FinancialProofsResolver } from '../src/modules/financial-proofs.resolver';
+import { StatementsResolver } from '../src/modules/statements.resolver';
 import { StarknetResolver } from '../src/modules/starknet.resolver';
 
 const SCHEMA_FILE = join(__dirname, '..', 'schema.graphql');
 
 const RESOLVERS = [
+  FinancialProofsResolver,
+  StatementsResolver,
   AccountResolver,
   ActivityResolver,
   CommerceResolver,

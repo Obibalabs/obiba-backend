@@ -15,6 +15,16 @@ function checked(signature: Buffer, digest: Buffer, publicKey: string): Buffer {
   return signature;
 }
 
+export async function kmsEd25519(client: KeyManagementServiceClient, name: string, data: Buffer): Promise<Buffer> {
+  const [res] = await client.asymmetricSign({ name, data }, { timeout: 10_000 });
+  return Buffer.from(res.signature as Uint8Array);
+}
+
+export function localEd25519(seedHex: string, data: Buffer): Buffer {
+  const der = Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), Buffer.from(seedHex, 'hex')]);
+  return nodeSign(null, data, createPrivateKey({ key: der, format: 'der', type: 'pkcs8' }));
+}
+
 @Injectable()
 export class KmsInvoiceSigner extends InvoiceSigner {
   private readonly client = new KeyManagementServiceClient();
@@ -24,9 +34,7 @@ export class KmsInvoiceSigner extends InvoiceSigner {
   }
 
   async sign(digest: Buffer): Promise<Buffer> {
-    const [res] = await this.client.asymmetricSign({ name: this.config.INVOICE_KMS_KEY, data: digest }, { timeout: 10_000 });
-    const sig = Buffer.from(res.signature as Uint8Array);
-    return checked(sig, digest, this.config.INVOICE_PUBLIC_KEY);
+    return checked(await kmsEd25519(this.client, this.config.INVOICE_KMS_KEY!, digest), digest, this.config.INVOICE_PUBLIC_KEY);
   }
 }
 
@@ -38,9 +46,6 @@ export class LocalInvoiceSigner extends InvoiceSigner {
   }
 
   async sign(digest: Buffer): Promise<Buffer> {
-    const seed = Buffer.from(this.config.INVOICE_LOCAL_SEED_HEX ?? '', 'hex');
-    const der = Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), seed]);
-    const key = createPrivateKey({ key: der, format: 'der', type: 'pkcs8' });
-    return checked(nodeSign(null, digest, key), digest, this.config.INVOICE_PUBLIC_KEY);
+    return checked(localEd25519(this.config.INVOICE_LOCAL_SEED_HEX ?? '', digest), digest, this.config.INVOICE_PUBLIC_KEY);
   }
 }
