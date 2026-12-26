@@ -117,6 +117,7 @@ describe('paying on a date', () => {
     expect(first).toMatchObject({ payees: 1, scheduled: false, alreadyPaid: [] });
     const items = await dbs.confidential.query('select employee_id, units::text from payroll_items where run_id = $1', [first.runId]);
     expect(items.rows).toEqual([{ employee_id: employees[AMA], units: '750000000' }]);
+    await expect(payroll.prepare(caller(MAKER), business, '2027-01-20', [{ employeeId: employees[AMA]!, units: '10000000' }])).rejects.toMatchObject({ code: 'ALREADY_PAID', field: employees[AMA] });
     const second = await payroll.prepare(caller(MAKER), business, '2027-01-20');
     expect(second).toMatchObject({ payees: 1, alreadyPaid: [employees[AMA]] });
     await expect(payroll.prepare(caller(MAKER), business, '2027-01-20')).rejects.toMatchObject({ code: 'ALREADY_PAID' });

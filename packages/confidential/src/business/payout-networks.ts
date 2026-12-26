@@ -139,3 +139,24 @@ export function maxFeeUnits6For(salaryUnits6: bigint, network: string | null | u
   const pct = (salaryUnits6 * BigInt(spec.maxFeeBps) + 9_999n) / 10_000n;
   return pct > spec.minFeeBufferUnits6 ? pct : spec.minFeeBufferUnits6;
 }
+
+const MOVE_FEE_CEILING_BPS = 30n;
+
+export function moveFeeCeilingUnits6(units6: bigint, network: string | null | undefined, env: PayoutEnvironment = activePayoutEnvironment()): bigint {
+  const spec = externalNetworkSpec(network, env);
+  return spec?.route === 'stellar_withdrawal' && units6 > 0n ? (units6 * MOVE_FEE_CEILING_BPS + 9_999n) / 10_000n : 0n;
+}
+
+export function feeCeilingTotal(items: Array<{ units: string | null; recipient_kind: string | null; network: string | null }>): string {
+  return items.reduce((sum, i) => {
+    if (i.recipient_kind !== 'external_wallet' || !i.units) return sum;
+    const units6 = BigInt(i.units) / 10n;
+    return sum + (maxFeeUnits6For(units6, i.network) + moveFeeCeilingUnits6(units6, i.network)) * 10n;
+  }, 0n).toString();
+}
+
+export function payoutFeeRules(env: PayoutEnvironment = activePayoutEnvironment()): Array<{ network: string; feeBps: number; minFeeUnits: string; required: boolean }> {
+  return listExternalNetworks(env).map((n) => n.route === 'intents_withdrawal'
+    ? { network: n.network, feeBps: n.maxFeeBps, minFeeUnits: (n.minFeeBufferUnits6 * 10n).toString(), required: true }
+    : { network: n.network, feeBps: n.route === 'stellar_withdrawal' ? Number(MOVE_FEE_CEILING_BPS) : 0, minFeeUnits: '0', required: false });
+}

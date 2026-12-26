@@ -9,6 +9,7 @@ import {
   BusinessError,
   RelayRejected,
   maxFeeUnits6For,
+  moveFeeCeilingUnits6,
   validateExternalPayout,
   type PayrollDesk,
   type VerifiedCaller,
@@ -135,40 +136,28 @@ export class PayrollResolver {
       };
     }
     const { uid } = identityOf(req);
-    if (spec.route === 'starknet_withdrawal') {
-      const room = await withUserTx(this.pool, uid, async (c) =>
-        (await c.query<{ enabled: boolean; daily_left: string; liquidity_left: string }>('select enabled, daily_left, liquidity_left from ops.starknet_withdrawal_room()')).rows[0],
+    if (spec.route === 'starknet_withdrawal' || spec.route === 'stellar_withdrawal') {
+      const toStellar = spec.route === 'stellar_withdrawal';
+      const move = await withUserTx(this.pool, uid, async (c) =>
+        (await c.query<{ moved: string | null; fee: string | null }>(toStellar
+          ? 'select units::text as moved, fee_units::text as fee from ops.payout_return_move($1::numeric, $2)'
+          : "select ops.payout_move_units($1::numeric, $2)::text as moved, '0' as fee", [units.toString(), spec.network])).rows[0],
       ).catch(() => null);
-      const ok = Boolean(room?.enabled && BigInt(room.daily_left) >= units && BigInt(room.liquidity_left) >= units);
+      const moved = move?.moved ? BigInt(move.moved) : 0n;
+      const fee = move?.fee ? BigInt(move.fee) : 0n;
+      const ceiling = moveFeeCeilingUnits6(units, spec.network);
+      const ok = move?.moved != null && fee <= ceiling;
       return {
         ...base,
         available: ok,
-        unavailableReason: ok ? null : 'Starknet payout rail is temporarily unavailable for this amount.',
-        routeType: 'direct',
-        provider: 'starknet_direct',
-        feeUnits: '0',
-        maxFeeUnits: '0',
-        totalDebitUnits: units.toString(),
+        unavailableReason: ok ? null : `${spec.networkName} payouts are not available for this amount right now.`,
+        routeType: moved > 0n ? 'routed' : 'direct',
+        provider: moved > 0n ? 'circle' : toStellar ? 'stellar_direct' : 'starknet_direct',
+        feeUnits: fee.toString(),
+        maxFeeUnits: ceiling.toString(),
+        totalDebitUnits: (units + fee).toString(),
         expectedOutUnits: units.toString(),
-        estimatedSeconds: 20,
-      };
-    }
-    if (spec.route === 'stellar_withdrawal') {
-      const room = await withUserTx(this.pool, uid, async (c) =>
-        (await c.query<{ enabled: boolean; daily_left: string; liquidity_left: string }>("select enabled, daily_left, liquidity_left from ops.stellar_withdrawal_room('direct')")).rows[0],
-      ).catch(() => null);
-      const ok = Boolean(room?.enabled && BigInt(room.daily_left) >= units && BigInt(room.liquidity_left) >= units);
-      return {
-        ...base,
-        available: ok,
-        unavailableReason: ok ? null : 'Stellar payout rail is temporarily unavailable for this amount.',
-        routeType: 'direct',
-        provider: 'stellar_direct',
-        feeUnits: '0',
-        maxFeeUnits: '0',
-        totalDebitUnits: units.toString(),
-        expectedOutUnits: units.toString(),
-        estimatedSeconds: 10,
+        estimatedSeconds: (toStellar ? 10 : 20) + (moved > 0n ? (toStellar ? 35 : 90) : 0),
       };
     }
     const maxFeeUnits = maxFeeUnits6For(units, spec.network);
@@ -179,6 +168,26 @@ export class PayrollResolver {
       const f = (await c.query<{ account: string; route_asset: string | null }>('select account, route_asset from ops.stellar_funder_status where id = 1')).rows[0];
       return { r, f };
     }).catch(() => null);
+    const roomy = room?.r?.enabled && BigInt(room.r.daily_left) >= totalMax && BigInt(room.r.liquidity_left) >= totalMax;
+    if (!roomy) {
+      const forward = await withUserTx(this.pool, uid, async (c) =>
+        (await c.query<{ fee: string | null }>('select ops.payout_forward_fee($1::numeric, $2)::text as fee', [units.toString(), spec.network])).rows[0]?.fee ?? null,
+      ).catch(() => null);
+      if (forward && BigInt(forward) <= maxFeeUnits) {
+        return {
+          ...base,
+          available: true,
+          unavailableReason: null,
+          routeType: 'routed',
+          provider: 'circle',
+          feeUnits: forward,
+          maxFeeUnits: maxFeeUnits.toString(),
+          totalDebitUnits: (units + BigInt(forward)).toString(),
+          expectedOutUnits: units.toString(),
+          estimatedSeconds: 45,
+        };
+      }
+    }
     if (!room?.r?.enabled || BigInt(room.r.daily_left) < totalMax || BigInt(room.r.liquidity_left) < totalMax || !room.f?.account || !this.oneclick || !this.catalog) {
       return {
         ...base,

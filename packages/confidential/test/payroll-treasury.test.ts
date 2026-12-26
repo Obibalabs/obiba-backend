@@ -248,7 +248,7 @@ describe('confidential payroll from the Business Treasury', () => {
     const start = await funded();
     const startUnits = await treasuryUnits();
     const run = await approved([['ama', '1000000000'], ['kofi', '500000000'], ['esi', '300000000'], ['wally', '200000000']], 'confidential', true);
-    expect(await treasuryUnits()).toEqual({ available: startUnits.available - 200_000_000n, reserved: startUnits.reserved + 200_000_000n });
+    expect(await treasuryUnits()).toEqual({ available: startUnits.available - 200_060_000n, reserved: startUnits.reserved + 200_060_000n });
 
     expect(await payroll.execute(run.runId)).toBe('executing');
     expect(await payroll.execute(run.runId)).toBe('skipped');
@@ -315,6 +315,18 @@ describe('confidential payroll from the Business Treasury', () => {
     expect(await funded()).toBe(start - 40_000_000n);
     expect((await conf('SELECT state FROM payroll_runs WHERE id = $1', [run.runId]))[0].state).toBe('settled');
     expect(await conf("SELECT 1 FROM shield_credits WHERE deposit_id = $1", [(await payoutOf(run.runId, 'esi')).payout_id])).toHaveLength(0);
+  });
+
+  test('a chosen list that includes someone already paid on that date is refused whole', async () => {
+    await funded();
+    const date = period();
+    const line = (who: string) => ({ employeeId: employees[who]!, units: '10000000', expectedAccount: null });
+    await payroll.prepare(caller('owner'), business, date, [line('esi')], false, undefined, 'public');
+    const runs = async () => Number((await conf('SELECT count(*) AS n FROM payroll_runs WHERE business_id = $1', [business]))[0].n);
+    const before = await runs();
+    await expect(payroll.prepare(caller('owner'), business, date, [line('ama'), line('esi')], false, undefined, 'public')).rejects.toMatchObject({ code: 'ALREADY_PAID', field: employees.esi });
+    expect(await runs()).toBe(before);
+    expect(await payroll.prepare(caller('owner'), business, date, [line('ama')], false, undefined, 'public')).toMatchObject({ payees: 1, alreadyPaid: [] });
   });
 
   test('a failed public send returns the money to the Treasury and asks for action', async () => {

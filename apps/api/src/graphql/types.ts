@@ -721,6 +721,14 @@ export class PayrollApprovalRecord {
 }
 
 @ObjectType()
+export class PayoutFeeRule {
+  @Field() network!: string;
+  @Field(() => Int) feeBps!: number;
+  @Field() minFeeUnits!: string;
+  @Field() required!: boolean;
+}
+
+@ObjectType()
 export class PayrollTerms {
   @Field() privacy!: string;
   @Field(() => String, { nullable: true }) route!: string | null;
@@ -734,6 +742,7 @@ export class PayrollTerms {
   @Field(() => Int) approvalsRequired!: number;
   @Field() selfApprove!: boolean;
   @Field(() => [PayrollApprover]) eligibleApprovers!: PayrollApprover[];
+  @Field(() => [PayoutFeeRule]) feeRules!: PayoutFeeRule[];
 }
 
 @ObjectType()
@@ -815,6 +824,7 @@ export class PayrollSchedule {
   @Field() publicConfirmed!: boolean;
   @Field(() => [PayrollScheduleLine]) lines!: PayrollScheduleLine[];
   @Field(() => String, { nullable: true }) total!: string | null;
+  @Field(() => String, { nullable: true }) maxFees!: string | null;
   @Field(() => String, { nullable: true }) scheduleHash!: string | null;
   @Field() approved!: boolean;
   @Field(() => ID, { nullable: true }) approvedBy!: string | null;
@@ -938,6 +948,7 @@ export class PayrollRun {
   @Field(() => String, { nullable: true }) payDate!: string | null;
   @Field() scheduled!: boolean;
   @Field(() => String, { nullable: true }) total!: string | null;
+  @Field(() => String, { nullable: true }) maxFees!: string | null;
   @Field(() => [PayrollItem], { nullable: true }) items!: PayrollItem[] | null;
   @Field() paymentPrivacy!: string;
   @Field() funding!: string;

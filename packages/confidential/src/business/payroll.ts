@@ -8,7 +8,7 @@ import type { InvocationRequest } from '../soroban';
 import { BusinessError, suspicious } from './errors';
 import { queueEmail, type Queryable } from './handoff';
 import type { PayrollPayoutState, PayrollRail, VerifiedCaller } from './identity';
-import { externalNetworkSpec, maxFeeUnits6For, validateExternalPayout } from './payout-networks';
+import { externalNetworkSpec, maxFeeUnits6For, moveFeeCeilingUnits6, validateExternalPayout } from './payout-networks';
 import { addDays, isDate, isOccurrence, MAX_LEAD_DAYS, todayIn } from './schedule';
 import { activeRule } from './schedules';
 import type { Team } from './team';
@@ -84,6 +84,7 @@ ALTER TABLE payroll_runs ADD CONSTRAINT payroll_runs_state_check
   CHECK (state IN ('pending_approval', 'rejected', 'approved', 'executing', 'blocked', 'settled', 'partially_failed', 'failed', 'cancelled'));
 ALTER TABLE payroll_items ADD COLUMN IF NOT EXISTS payout_id UUID UNIQUE;
 ALTER TABLE payroll_items ADD COLUMN IF NOT EXISTS stage TEXT;
+ALTER TABLE payroll_items ADD COLUMN IF NOT EXISTS fee_ceiling_units NUMERIC(39, 0) CHECK (fee_ceiling_units >= 0);
 ALTER TABLE payroll_items ADD COLUMN IF NOT EXISTS failure TEXT CHECK (failure IS NULL OR failure ~ '^[a-z_]{2,48}$');
 ALTER TABLE payroll_items ADD COLUMN IF NOT EXISTS provider_id TEXT CHECK (provider_id IS NULL OR provider_id ~ '^[a-z0-9][a-z0-9-]{2,40}$');
 ALTER TABLE payroll_items DROP CONSTRAINT IF EXISTS payroll_items_state_check;
@@ -400,8 +401,9 @@ export class Payroll {
       }
       const alreadyPaid = candidates.filter((i) => entitled.has(i.employee_id)).map((i) => i.employee_id);
       const ready = candidates.filter((i) => !entitled.has(i.employee_id));
+      if (lines && !autoApprove && alreadyPaid.length) throw new BusinessError('ALREADY_PAID', 'Someone here is already on a payroll for this date', alreadyPaid[0]!);
       if (ready.length === 0) {
-        if (alreadyPaid.length) throw new BusinessError('ALREADY_PAID', 'Everyone on this payroll is already paid for this date');
+        if (alreadyPaid.length) throw new BusinessError('ALREADY_PAID', 'Everyone here is already on a payroll for this date');
         throw new BusinessError('NO_PAYEES', 'Nobody on this payroll is ready to be paid');
       }
       if (ready.some((i) => i.recipient_kind === 'external_wallet') && (!publicConfirmed || !lines)) throw new BusinessError('INVALID_INPUT', 'Confirm the public payroll payouts');
@@ -419,7 +421,7 @@ export class Payroll {
           'INSERT INTO payroll_entitlements (business_id, employee_id, period, run_id) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING',
           [businessId, item.employee_id, period, runId],
         );
-        if (!claimed.rowCount) throw new BusinessError('ALREADY_PAID', 'Someone on this payroll is already paid for this date');
+        if (!claimed.rowCount) throw new BusinessError('ALREADY_PAID', 'Someone here is already on a payroll for this date');
         await c.query(
           `INSERT INTO payroll_items (run_id, employee_id, uid, account, units, state, privacy, route, asset, verified_at, recipient_kind, network)
            VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7, $8, to_timestamp($9), $10, $11)`,
@@ -566,8 +568,9 @@ export class Payroll {
       const entitled = new Set((await c.query('SELECT employee_id FROM payroll_entitlements WHERE business_id = $1 AND period = $2', [businessId, period])).rows.map((r) => r.employee_id as string));
       const alreadyPaid = candidates.filter((i) => entitled.has(i.employee_id)).map((i) => i.employee_id);
       const ready = candidates.filter((i) => !entitled.has(i.employee_id));
+      if (lines && !autoApprove && alreadyPaid.length) throw new BusinessError('ALREADY_PAID', 'Someone here is already on a payroll for this date', alreadyPaid[0]!);
       if (ready.length === 0) {
-        if (alreadyPaid.length) throw new BusinessError('ALREADY_PAID', 'Everyone on this payroll is already paid for this date');
+        if (alreadyPaid.length) throw new BusinessError('ALREADY_PAID', 'Everyone here is already on a payroll for this date');
         throw new BusinessError('NO_PAYEES', 'Nobody on this payroll is ready to be paid');
       }
       if (ready.some((i) => i.recipient_kind === 'external_wallet') && (!publicConfirmed || !lines)) throw new BusinessError('INVALID_INPUT', 'Confirm the public payroll payouts');
@@ -586,7 +589,7 @@ export class Payroll {
           'INSERT INTO payroll_entitlements (business_id, employee_id, period, run_id) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING',
           [businessId, item.employee_id, period, runId],
         );
-        if (!claimed.rowCount) throw new BusinessError('ALREADY_PAID', 'Someone on this payroll is already paid for this date');
+        if (!claimed.rowCount) throw new BusinessError('ALREADY_PAID', 'Someone here is already on a payroll for this date');
         await c.query(
           `INSERT INTO payroll_items (run_id, employee_id, uid, account, units, state, privacy, route, asset, verified_at, recipient_kind, network, payout_id, stage, provider_id)
            VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7, $8, to_timestamp($9), $10, $11, $12, 'preparing', $13)`,
@@ -889,17 +892,35 @@ export class Payroll {
   private async reserve(c: PoolClient, businessId: string, runId: string, items: Item[]): Promise<void> {
     const existing = await c.query('SELECT reserved_units::text AS reserved FROM payroll_runs WHERE id = $1 FOR UPDATE', [runId]);
     if (BigInt(existing.rows[0]?.reserved ?? '0') > 0n) throw new BusinessError('ALREADY_RESERVED', 'Funds are already reserved for this payroll');
-    const total = items.reduce((sum, i) => {
+    const lines = items.map((i) => {
       const base = toTreasuryUnits(i.units);
-      const feeBuf = i.recipient_kind === 'external_wallet' ? maxFeeUnits6For(base, i.network) : 0n;
-      return sum + base + feeBuf;
-    }, 0n);
+      const external = i.recipient_kind === 'external_wallet';
+      return { id: i.employee_id, external, base, routed: external ? maxFeeUnits6For(base, i.network) : 0n, move: external ? moveFeeCeilingUnits6(base, i.network) : 0n, network: i.network };
+    });
+    const needed = lines.reduce((sum, l) => sum + l.base + l.routed, 0n);
+    const moves = lines.reduce((sum, l) => sum + l.move, 0n);
+    const account = await c.query('SELECT available_units::text AS available FROM business_treasury_accounts WHERE business_id = $1 FOR UPDATE', [businessId]);
+    const coversMoves = BigInt(account.rows[0]?.available ?? '0') >= needed + moves;
+    if (!coversMoves) await this.requireMoveFees(lines.filter((l) => l.move > 0n));
+    const total = coversMoves ? needed + moves : needed;
     const held = await c.query(
       'UPDATE business_treasury_accounts SET available_units = available_units - $2, reserved_units = reserved_units + $2, updated_at = to_timestamp($3) WHERE business_id = $1 AND available_units >= $2',
       [businessId, total.toString(), this.opts.now()],
     );
     if (!held.rowCount) throw new BusinessError('INSUFFICIENT_FUNDS', 'The Business Treasury does not have enough for this payroll');
     await c.query('UPDATE payroll_runs SET reserved_units = $2 WHERE id = $1', [runId, total.toString()]);
+    for (const l of lines.filter((x) => x.external)) {
+      await c.query('UPDATE payroll_items SET fee_ceiling_units = $3 WHERE run_id = $1 AND employee_id = $2', [runId, l.id, (l.routed + (coversMoves ? l.move : 0n)).toString()]);
+    }
+  }
+
+  private async requireMoveFees(lines: Array<{ base: bigint; network?: string | null }>): Promise<void> {
+    const byNetwork = new Map<string, bigint>();
+    for (const l of lines) if (l.network) byNetwork.set(l.network, (byNetwork.get(l.network) ?? 0n) + l.base);
+    for (const [network, units] of byNetwork) {
+      const fee = await this.team.funding.payoutFeeNeeded?.(network, units.toString()).catch(() => null);
+      if (fee && BigInt(fee) > 0n) throw new BusinessError('INSUFFICIENT_FUNDS', 'The Business Treasury does not have enough to cover the fees for this payroll');
+    }
   }
 
   private async release(c: PoolClient, run: Record<string, any>, units: bigint, returnUnits: bigint): Promise<void> {
@@ -984,7 +1005,7 @@ export class Payroll {
     for (const { employee_id: employeeId } of rows) {
       await this.team.tx(async (c) => {
         const found = await c.query(
-          "SELECT employee_id, uid, account, units::text AS units, route, network, payout_id, provider_id FROM payroll_items WHERE run_id = $1 AND employee_id = $2 AND state = 'pending' FOR UPDATE",
+          "SELECT employee_id, uid, account, units::text AS units, route, network, payout_id, provider_id, fee_ceiling_units::text AS fee_ceiling_units FROM payroll_items WHERE run_id = $1 AND employee_id = $2 AND state = 'pending' FOR UPDATE",
           [run.id, employeeId],
         );
         const item = found.rows[0];
@@ -994,7 +1015,7 @@ export class Payroll {
         const external = rail === 'EXTERNAL_WALLET';
         let status: string;
         const salaryUnits6 = toTreasuryUnits(item.units);
-        const maxFeeUnits = external ? maxFeeUnits6For(salaryUnits6, item.network) : 0n;
+        const maxFeeUnits = !external ? 0n : item.fee_ceiling_units !== null ? BigInt(item.fee_ceiling_units) : maxFeeUnits6For(salaryUnits6, item.network);
         try {
           status = await this.team.funding.openPayrollPayout({
             payoutId: item.payout_id, businessId: run.canonical_id, runId: run.id, employeeId: item.employee_id,
@@ -1076,16 +1097,20 @@ export class Payroll {
     const stage = state === 'settled' ? 'completed' : state === 'cancelled' ? 'cancelled' : 'action_required';
     const reason = failure && /^[a-z_]{2,48}$/.test(failure) ? failure : state === 'failed' ? 'failed' : null;
     const { rows } = await c.query(
-      "UPDATE payroll_items SET state = $3, tx_hash = $4, failure = $5, stage = $6 WHERE run_id = $1 AND employee_id = $2 AND state IN ('pending', 'submitted') RETURNING uid, units::text AS units, recipient_kind, network",
+      "UPDATE payroll_items SET state = $3, tx_hash = $4, failure = $5, stage = $6 WHERE run_id = $1 AND employee_id = $2 AND state IN ('pending', 'submitted') RETURNING uid, fee_ceiling_units::text AS fee_ceiling_units, units::text AS units, recipient_kind, network",
       [run.id, employeeId, state, txHash, reason, stage],
     );
     const item = rows[0];
     if (!item) return;
     const baseUnits = toTreasuryUnits(item.units);
-    const feeBuf = item.recipient_kind === 'external_wallet' ? maxFeeUnits6For(baseUnits, item.network) : 0n;
+    const feeBuf = item.recipient_kind !== 'external_wallet' ? 0n : item.fee_ceiling_units !== null ? BigInt(item.fee_ceiling_units) : maxFeeUnits6For(baseUnits, item.network);
+    const movable = item.recipient_kind === 'external_wallet' && moveFeeCeilingUnits6(baseUnits, item.network) > 0n;
+    const moveFee = actualFeeUnits !== null && actualFeeUnits > 0n ? (actualFeeUnits > feeBuf ? feeBuf : actualFeeUnits) : 0n;
     const reservedForItem = baseUnits + feeBuf;
     let returnUnits = reservedForItem;
-    if (state === 'settled') {
+    if (movable) {
+      returnUnits = state === 'settled' ? feeBuf - moveFee : reservedForItem - moveFee;
+    } else if (state === 'settled') {
       const spentFee = actualFeeUnits !== null && actualFeeUnits >= 0n && actualFeeUnits <= feeBuf ? actualFeeUnits : feeBuf;
       returnUnits = feeBuf - spentFee;
     } else if (state === 'failed' && refundedUnits !== null) {

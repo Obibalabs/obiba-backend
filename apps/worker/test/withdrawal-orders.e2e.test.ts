@@ -9,6 +9,7 @@ import { StarknetWithdrawalWorker, submissionRefused } from '../src/starknet-wit
 import { StellarWithdrawals } from '../src/stellar-withdrawals';
 import { WithdrawalOrderWorker } from '../src/withdrawal-orders';
 import { ApprovalMissing } from '../src/consolidation-chain';
+import { realBusiness } from '../../../packages/starknet/test/business-fixture';
 import { WithdrawalConsolidations } from '../src/consolidations';
 
 const PG_URL = process.env.STARKNET_PG_TEST_URL;
@@ -28,6 +29,7 @@ describePg('Withdrawal orders', () => {
   const admin = new Pool({ connectionString: PG_URL });
   const app = new Pool({ connectionString: PG_URL, options: '-c role=obiba_app' });
   const work = new Pool({ connectionString: PG_URL, options: '-c role=obiba_worker' });
+  const payroll = new Pool({ connectionString: PG_URL, options: '-c role=obiba_confidential_bridge' });
   let uid: string;
   let main: string;
   let ledgerRef: string;
@@ -131,8 +133,8 @@ describePg('Withdrawal orders', () => {
     accountAddress = '0x1' + randomUUID().replace(/-/g, '');
     receipts.clear();
     await admin.query('update ops.withdrawal_orders set withdrawal_id = null');
-    await admin.query('delete from ops.personal_withdrawals');
     await admin.query('delete from ops.withdrawal_consolidations');
+    await admin.query('delete from ops.personal_withdrawals');
     await admin.query('delete from ops.withdrawal_orders');
     await admin.query('delete from ops.consolidation_status');
     await admin.query('update ops.consolidation_policy set enabled = true, daily_units = 5000000000');
@@ -156,7 +158,7 @@ describePg('Withdrawal orders', () => {
   });
 
   afterAll(async () => {
-    await Promise.all([admin.end(), app.end(), work.end()]);
+    await Promise.all([admin.end(), app.end(), work.end(), payroll.end()]);
   });
 
   test('a public same-network withdrawal leaves the account once and completes only on a matching receipt', async () => {
@@ -632,7 +634,7 @@ describePg('Withdrawal orders', () => {
       await strk20Confirmed(operation, tx);
       return confirm(strk, tx);
     };
-    const job = async (id: unknown) => (await admin.query('select * from ops.withdrawal_consolidations where order_id = $1', [id])).rows[0];
+    const job = async (id: unknown) => (await admin.query('select * from ops.withdrawal_consolidations where order_id = $1 or withdrawal_id = $1', [id])).rows[0];
     const message = (units: bigint) => REAL_MESSAGE.slice(0, 2 + 184 * 2) + BigInt(CUSTODY).toString(16).padStart(64, '0') + units.toString(16).padStart(64, '0') + REAL_MESSAGE.slice(2 + 248 * 2);
 
     const rig = (over: Record<string, any> = {}) => {
@@ -862,6 +864,218 @@ describePg('Withdrawal orders', () => {
       await r.until(row.order.order_id, (j) => j.state !== 'MOVING');
       expect(await payouts()).toEqual([{ order_id: row.order.order_id, amount: '6000000', destination: RECIPIENT }]);
       expect(await wallet()).toEqual({ posted: '9000000', held: '6000000' });
+    });
+
+    describe('for a business payout', () => {
+      let business: string;
+      const treasury = async () => (await admin.query<{ v: string }>(`select coalesce(sum(b.posted - b.held), 0)::text as v from ledger.accounts a join ledger.balances b on b.account_id = a.id
+        where a.domain = 'REAL' and a.currency = 'USDC' and a.ref in ('business_treasury:' || $1, 'business_treasury_personal:' || $1)`, [business])).rows[0]!.v;
+      const salary = async (units: string, over: { id?: string; run?: string; employee?: string; to?: string; network?: string } = {}) => {
+        const id = over.id ?? randomUUID();
+        const { rows } = await payroll.query<{ s: string }>('select bridge.open_payroll_payout($1, $2, $3, $4, null, $5, $6::numeric, $7, $8, 0) as s',
+          [id, business, over.run ?? randomUUID(), over.employee ?? randomUUID(), 'EXTERNAL_WALLET', units, over.to ?? RECIPIENT, over.network ?? 'starknet-sepolia']);
+        return { id, status: rows[0]!.s };
+      };
+      const transfer = async (units: string) => {
+        const id = randomUUID();
+        const { rows } = await payroll.query<{ s: string }>('select bridge.open_treasury_external_payout($1, $2, $3::numeric, $4, $5, 0) as s', [id, business, units, RECIPIENT, 'starknet-sepolia']);
+        return { id, status: rows[0]!.s };
+      };
+      const due = async () => (await work.query<{ withdrawal_id: string }>('select withdrawal_id from ops.starknet_withdrawals_due(50)')).rows.map((x) => x.withdrawal_id);
+      const paidOut = async (id: string) => (await admin.query('select status, failure, refunded_units::text as refunded from ops.payroll_payouts where payout_id = $1', [id])).rows[0];
+      const liquid = async () => (await admin.query<{ v: string }>('select liquidity_left as v from ops.starknet_withdrawal_room()')).rows[0]!.v;
+
+      beforeEach(async () => {
+        business = await realBusiness(admin);
+        const id = async (kind: string, ref: string) => (await admin.query<{ id: string }>("select ledger.ensure_account('REAL', $1, $2, 'USDC') as id", [kind, ref])).rows[0]!.id;
+        await admin.query("select ledger.post_real_journal($1, 'DEPOSIT', $2::jsonb, '{}'::jsonb)", ['test_fund:' + randomUUID(), JSON.stringify([
+          { account_id: await id('EXTERNAL', 'external:test'), amount: '-20000000', currency: 'USDC' },
+          { account_id: await id('TREASURY', 'business_treasury_personal:' + business), amount: '20000000', currency: 'USDC' },
+        ])]);
+        await live();
+      });
+
+      test('a salary larger than the network holds moves the shortfall and is paid once, after it arrives', async () => {
+        await float(2_000_000n);
+        const s = await salary('5000000');
+        expect(s.status).toBe('OK');
+        expect(await job(s.id)).toMatchObject({ units: '3000000', state: 'MOVING', order_id: null });
+        expect(await treasury()).toBe('15000000');
+        expect(await due()).toEqual([]);
+        expect((await work.query('select ops.mark_starknet_withdrawal_submitted($1, $2) as s', [s.id, hex()])).rows[0].s).toBe('CONFLICT');
+        const r = rig({ units: 3_000_000n, swaps: false });
+        await r.until(s.id, (j) => j.step === 'MINT');
+        expect(await due()).toEqual([]);
+        await r.until(s.id, (j) => j.state !== 'MOVING');
+        expect(await job(s.id)).toMatchObject({ state: 'SETTLED', step: 'DONE' });
+        expect(await due()).toEqual([s.id]);
+        expect(r.submit).toHaveBeenCalledTimes(1);
+        expect((await admin.query('select count(*)::int as n from ops.personal_withdrawals where payroll_payout_id = $1', [s.id])).rows[0].n).toBe(1);
+        expect(await treasury()).toBe('15000000');
+      });
+
+      test('a salary the network already covers moves nothing', async () => {
+        await float(5_000_000n);
+        const s = await salary('5000000');
+        expect(s.status).toBe('OK');
+        expect(await job(s.id)).toBeUndefined();
+        expect(await due()).toEqual([s.id]);
+      });
+
+      test('a move that cannot start returns the salary to the Treasury once', async () => {
+        await float(0n);
+        const s = await salary('5000000');
+        const { id } = await job(s.id);
+        const stop = async () => (await work.query("select ops.stop_consolidation($1, 'route_unavailable', false) as s", [id])).rows[0].s;
+        expect(await stop()).toBe('OK');
+        expect(await stop()).toBe('FAILED');
+        expect(await paidOut(s.id)).toEqual({ status: 'FAILED', failure: 'route_unavailable', refunded: '5000000' });
+        expect(await treasury()).toBe('20000000');
+        expect(await due()).toEqual([]);
+        expect((await work.query('select ops.settle_consolidation($1, $2) as s', [id, hex()])).rows[0].s).toBe('CONFLICT');
+      });
+
+      test('once the money has left, the salary is never refunded and still arrives', async () => {
+        await float(0n);
+        const s = await salary('5000000');
+        const r = rig({ units: 5_000_000n, swaps: false, submit: jest.fn(async () => { throw new Error('node down'); }), now: () => Date.now() + 86_400_000 });
+        await r.until(s.id, (j) => j.step === 'MINT');
+        await r.runner.run();
+        const { id } = await job(s.id);
+        expect((await work.query("select ops.stop_consolidation($1, 'route_unavailable', false) as s", [id])).rows[0].s).toBe('CONFLICT');
+        expect(await treasury()).toBe('15000000');
+        r.used.value = true;
+        await r.runner.run();
+        expect((await job(s.id)).state).toBe('SETTLED');
+        expect(await due()).toEqual([s.id]);
+      });
+
+      test('a move needing review keeps the salary reserved and unpaid', async () => {
+        await float(0n);
+        const s = await salary('5000000');
+        const { id } = await job(s.id);
+        expect((await work.query("select ops.stop_consolidation($1, 'delivery_unverified', true) as s", [id])).rows[0].s).toBe('OK');
+        expect(await due()).toEqual([]);
+        expect(await paidOut(s.id)).toMatchObject({ status: 'SENDING', refunded: null });
+        expect(await treasury()).toBe('15000000');
+      });
+
+      test('salaries opened at the same time never promise the same money', async () => {
+        await float(3_000_000n);
+        await admin.query('update ops.stellar_funder_status set usdc_units = 6000000, checked_at = now()');
+        const opened = await Promise.all([0, 1, 2, 3].map(() => salary('4000000')));
+        expect(opened.map((o) => o.status).sort()).toEqual(['OK', 'OK', 'RAIL_BUSY', 'RAIL_BUSY']);
+        const moved = await Promise.all(opened.map(async (o) => Number((await job(o.id))?.units ?? 0)));
+        expect(moved.reduce((a, b) => a + b, 0)).toBe(5_000_000);
+        expect(await treasury()).toBe('12000000');
+        expect(await liquid()).toBe('0');
+      });
+
+      test('the same salary requested twice opens one payment and one move', async () => {
+        await float(0n);
+        const same = { id: randomUUID(), run: randomUUID(), employee: randomUUID() };
+        const both = await Promise.all([salary('5000000', same), salary('5000000', same)]);
+        expect(both.map((b) => b.status)).toEqual(['OK', 'OK']);
+        expect((await admin.query('select count(*)::int as n from ops.withdrawal_consolidations')).rows[0].n).toBe(1);
+        expect(await treasury()).toBe('15000000');
+      });
+
+      test('a salary nothing can cover is refused with the Treasury untouched', async () => {
+        await float(0n);
+        await admin.query('update ops.stellar_funder_status set usdc_units = 1000000, checked_at = now()');
+        expect((await salary('5000000')).status).toBe('RAIL_BUSY');
+        await admin.query('update ops.stellar_funder_status set usdc_units = 1000000000, checked_at = now()');
+        await admin.query('update ops.consolidation_policy set enabled = false');
+        expect((await salary('5000000')).status).toBe('RAIL_BUSY');
+        expect(await treasury()).toBe('20000000');
+      });
+
+      describe('when Stellar is short and Starknet holds the money', () => {
+        const G = 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5';
+        const stellarFloat = (units: bigint) => admin.query('update ops.stellar_funder_status set usdc_units = $1, checked_at = now()', [units.toString()]);
+        const back = (fee = 14, whole = true) => work.query('select ops.record_return_move_status($1, $2, $3, $4, $5)', ['starknet-sepolia', 'stellar-testnet', CUSTODY, fee, whole]);
+        const pay = async (units: string, fee: string) => {
+          const id = randomUUID();
+          const { rows } = await payroll.query<{ s: string }>('select bridge.open_payroll_payout($1, $2, $3, $4, null, $5, $6::numeric, $7, $8, $9::numeric) as s',
+            [id, business, randomUUID(), randomUUID(), 'EXTERNAL_WALLET', units, G, 'stellar-testnet', fee]);
+          return { id, status: rows[0]!.s };
+        };
+        const stellarDue = async () => (await work.query<{ withdrawal_id: string }>('select withdrawal_id from ops.stellar_withdrawals_due(50)')).rows.map((x) => x.withdrawal_id);
+        const step = async (id: string, from: string, to: string, evidence: object = {}) =>
+          expect((await work.query('select ops.advance_consolidation($1, $2, null, $3, null, $4::jsonb) as ok', [id, from, to, JSON.stringify(evidence)])).rows[0].ok).toBe(true);
+        const arrive = async (payoutId: string, fee: string) => {
+          const { id } = await job(payoutId);
+          await step(id, 'START', 'BURN');
+          await step(id, 'BURN', 'ATTEST', { burnTx: hex() });
+          await step(id, 'ATTEST', 'MINT', { fee });
+          return (await work.query('select ops.settle_consolidation($1, $2) as s', [id, plain()])).rows[0].s;
+        };
+
+        beforeEach(async () => { await stellarFloat(0n); await float(50_000_000n); await back(); });
+
+        test('the approved fee is reserved, the exact fee is charged and the rest returns', async () => {
+          const s = await pay('5000000', '10000');
+          expect(s.status).toBe('OK');
+          expect(await job(s.id)).toMatchObject({ units: '5000000', fee_units: '7010', source_network: 'starknet-sepolia' });
+          expect(await treasury()).toBe('14992990');
+          expect(await stellarDue()).toEqual([]);
+          expect((await work.query("select ops.sign_stellar_withdrawal($1, $2, 'e', now()) as s", [s.id, plain()])).rows[0].s).toBe('CONFLICT');
+          expect(await arrive(s.id, '7000')).toBe('OK');
+          expect(await treasury()).toBe('14993000');
+          expect(await stellarDue()).toEqual([s.id]);
+          expect((await work.query("select ops.fail_stellar_withdrawal($1, 'no_trustline') as s", [s.id])).rows[0].s).toBe('OK');
+          expect(await treasury()).toBe('19993000');
+        });
+
+        test('without an approved fee nothing is opened', async () => {
+          expect((await pay('5000000', '7009')).status).toBe('RAIL_BUSY');
+          expect(await treasury()).toBe('20000000');
+        });
+
+        test('a fee above what was reserved is never settled', async () => {
+          const s = await pay('5000000', '7010');
+          expect(await arrive(s.id, '7011')).toBe('CONFLICT');
+          expect(await stellarDue()).toEqual([]);
+        });
+
+        test('a move that never left returns the salary and its fee', async () => {
+          const s = await pay('5000000', '7010');
+          expect((await work.query("select ops.stop_consolidation($1, 'no_trustline', false) as s", [(await job(s.id)).id])).rows[0].s).toBe('OK');
+          expect(await treasury()).toBe('20000000');
+        });
+
+        test('only the shortfall moves when both networks hold the same coin', async () => {
+          await stellarFloat(3_000_000n);
+          await back(14, false);
+          const s = await pay('5000000', '10000');
+          expect(await job(s.id)).toMatchObject({ units: '2000000', fee_units: '2804' });
+          expect((await admin.query("select liquidity_left as v from ops.stellar_withdrawal_room('direct')")).rows[0].v).toBe('0');
+        });
+
+        test('money leaving Starknet is not promised to a Starknet salary', async () => {
+          await float(6_000_000n);
+          await admin.query('update ops.consolidation_policy set enabled = false where id = 1');
+          expect((await pay('5000000', '10000')).status).toBe('OK');
+          expect(await liquid()).toBe('992990');
+          expect((await salary('2000000')).status).toBe('RAIL_BUSY');
+        });
+
+        test('the two directions never pick up each other\'s moves', async () => {
+          const s = await pay('5000000', '10000');
+          expect((await work.query('select id from ops.consolidations_due(20)')).rows).toEqual([]);
+          expect((await work.query('select withdrawal_id from ops.return_moves_due(20)')).rows).toEqual([{ withdrawal_id: s.id }]);
+        });
+      });
+
+      test('a Treasury transfer is topped up and refunded the same way', async () => {
+        await float(1_000_000n);
+        const t = await transfer('4000000');
+        expect(t.status).toBe('OK');
+        expect(await job(t.id)).toMatchObject({ units: '3000000', state: 'MOVING' });
+        expect(await due()).toEqual([]);
+        expect((await work.query("select ops.stop_consolidation($1, 'route_unavailable', false) as s", [(await job(t.id)).id])).rows[0].s).toBe('OK');
+        expect(await treasury()).toBe('20000000');
+      });
     });
   });
 });

@@ -12,7 +12,7 @@ import { FastNearTxIndex, KmsSigner, LocalSigner, NearRpc, RedisNonceSource, Sto
 import { base58 } from '@scure/base';
 import type { WorkerConfig } from './config';
 import { DepositPoller, OutboxDispatcher, Provisioner, Reconciler, Relayer, type Budget } from './core';
-import { CONSOLIDATION_NETWORKS, ConsolidationQuoter, DepositRouteRegistry, EvmRpc, MAINNET_DESTINATIONS, OneClickClient, OneClickRoutingProvider, SettlementVerifiers, exchangeBudget, STELLAR_PASSPHRASES, StellarMemoDepositAdapter, TIDEPOOL_NEAR_USDC, TidepoolCatalog, originsFor, parseDestinations, walletOrigins, TESTNET_SETTLEMENT_URLS, payoutNetwork, routedPayoutNetwork, settlementVerifierFor, stellarVerifier } from '@obiba/intents';
+import { CONSOLIDATION_NETWORKS, ConsolidationQuoter, FORWARD_DESTINATIONS, RETURN_NETWORKS, returnFeeBps, DepositRouteRegistry, EvmRpc, MAINNET_DESTINATIONS, OneClickClient, OneClickRoutingProvider, SettlementVerifiers, exchangeBudget, STELLAR_PASSPHRASES, StellarMemoDepositAdapter, TIDEPOOL_NEAR_USDC, TidepoolCatalog, originsFor, parseDestinations, walletOrigins, TESTNET_SETTLEMENT_URLS, payoutNetwork, routedPayoutNetwork, settlementVerifierFor, stellarVerifier } from '@obiba/intents';
 import { EvmSourceWatcher, JsonRpcEvm, type WatchedNetwork } from './evm-watcher';
 import { InvoicePaymentTracker, SandboxSettler, WithdrawalTracker } from './tracking';
 import { RecoveryRunner } from './recovery';
@@ -42,6 +42,8 @@ import { PayrollIntentsQuoter } from './payroll-intents';
 import { WithdrawalOrderWorker } from './withdrawal-orders';
 import { RpcConsolidationSource } from './consolidation-chain';
 import { WithdrawalConsolidations } from './consolidations';
+import { ReturnMoves } from './return-moves';
+import { ForwardedPayouts } from './forwarded-payouts';
 
 const STARKNET_ASSET_DECIMALS = 6;
 const STARKNET_DEPOSIT_METHOD = 'Direct transfer on Starknet';
@@ -135,6 +137,8 @@ export class WorkerRuntime {
   private readonly withdrawalOrders: WithdrawalOrderWorker;
   private withdrawalOrderTimer: NodeJS.Timeout | null = null;
   private readonly consolidations: WithdrawalConsolidations | null;
+  private returnMoves: ReturnMoves | null = null;
+  private forwardedPayouts: ForwardedPayouts | null = null;
   private consolidationTimer: NodeJS.Timeout | null = null;
   private starknetPayoutTimer: NodeJS.Timeout | null = null;
   private readonly pruner: PayPruner;
@@ -531,9 +535,29 @@ export class WorkerRuntime {
     const horizonUrl = cfg.STELLAR_HORIZON_URL ?? (network === 'mainnet' ? 'https://horizon.stellar.org' : 'https://horizon-testnet.stellar.org');
     const verifier = stellarVerifier(net.sourceNetwork, horizonUrl);
     const starknet = new RpcStarknetClient(cfg.STARKNET_RPC_URL);
+    const back = RETURN_NETWORKS[network];
+    const stellar = new RpcConsolidationSource(new stellarRpc.Server(cfg.STELLAR_WITHDRAW_RPC_URL, { allowHttp: cfg.STELLAR_WITHDRAW_RPC_URL.startsWith('http://') }), network, net, heldIssuer, signer, back);
+    const paused = async () => {
+      try {
+        return (await this.redis.exists(killSwitchKey('withdrawals'), killSwitchKey('stellar_withdrawals'))) > 0;
+      } catch {
+        return true;
+      }
+    };
+    const usdc = cfg.STARKNET_USDC_CONTRACT ?? DEFAULT_SEPOLIA_USDC;
+    if (BigInt(this.starknetSubmitter.address) === BigInt(cfg.STARKNET_FUNDER_ADDRESS)) {
+      this.returnMoves = new ReturnMoves(this.pool, stellar, this.log, {
+        net: { ...back, usdc }, sender: cfg.STARKNET_FUNDER_ADDRESS, wholeAmount: heldIssuer !== back.issuer, starknet, submitter: this.starknetSubmitter,
+        feeBps: () => returnFeeBps(back), paused,
+      });
+      this.forwardedPayouts = new ForwardedPayouts(this.pool, this.log, {
+        environment: network, destinations: FORWARD_DESTINATIONS[network], usdc, sender: cfg.STARKNET_FUNDER_ADDRESS, starknet, submitter: this.starknetSubmitter,
+        verifiers: this.settlementVerifiers, paused,
+      });
+    }
     return new WithdrawalConsolidations(
       this.pool,
-      new RpcConsolidationSource(new stellarRpc.Server(cfg.STELLAR_WITHDRAW_RPC_URL, { allowHttp: cfg.STELLAR_WITHDRAW_RPC_URL.startsWith('http://') }), network, net, heldIssuer, signer),
+      stellar,
       this.log,
       {
         net, horizonUrl, starknet, readers: [starknet], route: oneclick, submitter: this.starknetSubmitter, publisher: this.redis,
@@ -543,14 +567,8 @@ export class WorkerRuntime {
         deliveredNative: (hashes, minimum) => verifier.verify({
           hashes, network: net.sourceNetwork, token: null, issuer: null, symbol: 'XLM', native: true, recipient: signer.publicKey(), minAmount: minimum, confirmations: 1,
         }),
-        token: cfg.STARKNET_USDC_CONTRACT ?? DEFAULT_SEPOLIA_USDC, recipient: cfg.STARKNET_FUNDER_ADDRESS,
-        paused: async () => {
-          try {
-            return (await this.redis.exists(killSwitchKey('withdrawals'), killSwitchKey('stellar_withdrawals'))) > 0;
-          } catch {
-            return true;
-          }
-        },
+        token: usdc, recipient: cfg.STARKNET_FUNDER_ADDRESS,
+        paused,
       },
     );
   }
@@ -914,7 +932,7 @@ export class WorkerRuntime {
         const leader = await this.redis.set('lock:withdrawal-consolidations', process.pid.toString(), 'PX', 120_000, 'NX');
         if (leader !== 'OK') return;
         try {
-          for (let step = 0; step < 12 && (await this.consolidations!.run()) > 0; step += 1);
+          for (let step = 0; step < 12 && (await this.consolidations!.run()) + ((await this.returnMoves?.run()) ?? 0) + ((await this.forwardedPayouts?.run()) ?? 0) > 0; step += 1);
         } finally {
           await this.redis.del('lock:withdrawal-consolidations');
         }

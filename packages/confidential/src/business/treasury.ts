@@ -4,7 +4,7 @@ import { emailJob } from '@obiba/domain';
 import { BusinessError, forbidden } from './errors';
 import { queueEmail } from './handoff';
 import type { LiveDirectory, VerifiedCaller } from './identity';
-import { maxFeeUnits6For, validateExternalPayout } from './payout-networks';
+import { maxFeeUnits6For, moveFeeCeilingUnits6, validateExternalPayout } from './payout-networks';
 import { defaultTreasuryAccount, type Team } from './team';
 
 export type TreasuryTransferKind = 'personal_to_business' | 'business_to_personal' | 'business_to_recipient' | 'business_to_external' | 'commerce_to_business' | 'deposit_to_business' | 'checkout_refund';
@@ -486,7 +486,8 @@ export class BusinessTreasuryService {
     const otherApprover = otherApprovers.length > 0;
     const needsApproval = otherApprover || !isOwner;
     const sourceLabel = `${ctx.name} Treasury`;
-    const reserveUnits = units + maxFeeUnits;
+    let reserveUnits = units + maxFeeUnits;
+    const moveCeiling = moveFeeCeilingUnits6(units, network);
 
     const view = await this.team.tx(async (c) => {
       const account = await this.ensureAccount(c, ctx.id);
@@ -508,6 +509,13 @@ export class BusinessTreasuryService {
         return toView(prior);
       }
 
+      if (moveCeiling > 0n && account.available >= reserveUnits + moveCeiling) {
+        maxFeeUnits = moveCeiling;
+        reserveUnits += moveCeiling;
+      } else if (moveCeiling > 0n && network) {
+        const fee = await this.team.funding.payoutFeeNeeded?.(network, units.toString()).catch(() => null);
+        if (fee && BigInt(fee) > 0n) throw new BusinessError('INSUFFICIENT_FUNDS', 'Not enough available balance to cover the fee');
+      }
       if (account.available < reserveUnits) {
         throw new BusinessError('INSUFFICIENT_FUNDS', 'Not enough available balance in the business treasury');
       }
@@ -740,6 +748,7 @@ export class BusinessTreasuryService {
       state: 'failed',
       failureReason: PAYOUT_FAILURES[status.failure ?? ''] ?? status.failure ?? PAYOUT_FAILURES.FAILED!,
       refundedUnits: status.refundedUnits !== null ? BigInt(status.refundedUnits) : null,
+      spentFeeUnits: status.actualFeeUnits !== null ? BigInt(status.actualFeeUnits) : 0n,
       executionRoute: status.executionRoute,
     });
   }
@@ -794,7 +803,7 @@ export class BusinessTreasuryService {
     transferId: string,
     outcome:
       | { state: 'completed'; txHash: string | null; actualFeeUnits: bigint; executionRoute?: string }
-      | { state: 'failed'; failureReason: string; refundedUnits: bigint | null; executionRoute?: string },
+      | { state: 'failed'; failureReason: string; refundedUnits: bigint | null; spentFeeUnits?: bigint; executionRoute?: string },
   ): Promise<TreasuryTransferView> {
     return this.team.tx(async (c) => {
       const { rows } = await c.query(
@@ -808,7 +817,9 @@ export class BusinessTreasuryService {
       const maxFee = BigInt(row.max_fee_units ?? '0');
       const reserved = baseUnits + maxFee;
       if (outcome.state === 'failed') {
-        const creditBack = outcome.refundedUnits !== null
+        const creditBack = moveFeeCeilingUnits6(baseUnits, row.network) > 0n
+          ? reserved - (outcome.spentFeeUnits ?? 0n)
+          : outcome.refundedUnits !== null
           ? (outcome.refundedUnits > reserved ? reserved : outcome.refundedUnits < 0n ? 0n : outcome.refundedUnits)
           : reserved;
         await c.query(

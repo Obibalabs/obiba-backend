@@ -31,6 +31,7 @@ export interface BuildInput {
   ttlSeconds: number;
   route: WithdrawalRoute;
   maxNative?: bigint;
+  delivered?: boolean;
 }
 
 export interface PayoutAlternate {
@@ -119,7 +120,7 @@ export class RpcWithdrawalChain implements WithdrawalChain {
             source: this.funder, sendAsset: Asset.native(), sendMax: stroopsToAmount(input.maxNative), destination: input.destination,
             destAsset: new Asset('USDC', this.alternate.issuer), destAmount: stroopsToAmount(input.stroops), path: [],
           })
-        : Operation.payment({ source: this.funder, destination: input.destination, asset: this.asset(input.route), amount: stroopsToAmount(input.stroops) }))
+        : Operation.payment({ source: this.funder, destination: input.destination, asset: input.delivered && this.alternate ? new Asset('USDC', this.alternate.issuer) : this.asset(input.route), amount: stroopsToAmount(input.stroops) }))
       .setTimeout(input.ttlSeconds);
     if (input.memo) builder.addMemo(input.memo.type === 'id' ? Memo.id(input.memo.value) : Memo.text(input.memo.value));
     const tx = builder.build();
@@ -162,6 +163,7 @@ interface DueRow {
   route: WithdrawalRoute;
   memo_id: string | null;
   order_id?: string | null;
+  delivered_by_move?: boolean;
   target: {
     decimals?: number; network?: string; recipient?: string; token?: string | null; issuer?: string | null; symbol?: string;
     native?: boolean; minAmountOut?: string; confirmations?: number; deadline?: string;
@@ -245,7 +247,7 @@ export class StellarWithdrawals {
           const stroops = BigInt(row.amount) * 10n;
           const result = await this.start(row, stroops, float[row.route]);
           if (result === 'started') {
-            float[row.route] -= stroops;
+            if (!row.delivered_by_move) float[row.route] -= stroops;
             inFlight = true;
           }
           if (result !== 'waiting') moved++;
@@ -365,20 +367,26 @@ export class StellarWithdrawals {
     if (row.route === 'intents' && (!row.memo_id || !this.opts.intents)) return this.fail(row, 'route_unavailable');
     const deadlineBufferMs = row.order_id ? 600_000 : 120_000;
     if (row.route === 'intents' && row.target?.deadline && !(Date.parse(row.target.deadline) > Date.now() + deadlineBufferMs)) return this.fail(row, 'quote_expired');
-    const dest = await this.chain.holder(row.destination, row.route);
+    const delivered = row.delivered_by_move === true;
+    if (delivered && !this.chain.alternateHolder) return this.fail(row, 'route_unavailable');
+    const dest = delivered ? (await this.chain.alternateHolder!(row.destination)) : await this.chain.holder(row.destination, row.route);
+    if (!dest) return this.fail(row, 'route_unavailable');
     if (!dest.exists) return this.fail(row, 'destination_missing');
     let maxNative: bigint | undefined;
     if (!dest.trustline || !dest.authorized) {
-      const other = row.route === 'direct' && row.order_id ? await this.chain.alternateHolder?.(row.destination) : null;
+      const other = !delivered && row.route === 'direct' && row.order_id ? await this.chain.alternateHolder?.(row.destination) : null;
       if (!other?.trustline || !other.authorized) return this.fail(row, 'no_trustline');
       const budget = await this.chain.alternateBudget!(stroops / 10n);
       if (budget === null) return this.fail(row, 'route_unavailable');
       if ((await this.chain.holder(this.chain.funder, 'direct')).native < budget + NATIVE_RESERVE) return this.fail(row, 'funder_unavailable');
       maxNative = budget;
     }
-    if (float < stroops) return this.fail(row, 'funder_unavailable');
+    if (delivered) {
+      const held = await this.chain.alternateHolder!(this.chain.funder);
+      if (!held?.authorized || held.usdc < stroops) return 'waiting';
+    } else if (float < stroops) return this.fail(row, 'funder_unavailable');
     const memo = row.route === 'intents' ? { type: 'id' as const, value: row.memo_id! } : row.memo ? { type: 'text' as const, value: row.memo } : null;
-    const built = await this.chain.build({ destination: row.destination, memo, stroops, ttlSeconds: this.opts.ttlSeconds, route: row.route, ...(maxNative === undefined ? {} : { maxNative }) });
+    const built = await this.chain.build({ destination: row.destination, memo, stroops, ttlSeconds: this.opts.ttlSeconds, route: row.route, ...(delivered ? { delivered } : {}), ...(maxNative === undefined ? {} : { maxNative }) });
     const signed = await this.pool.query<{ s: string }>('select ops.sign_stellar_withdrawal($1, $2, $3, to_timestamp($4)) as s', [
       row.withdrawal_id,
       built.hash,

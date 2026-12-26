@@ -1169,6 +1169,13 @@ type PaymentApproval {
   optionsJson: String
 }
 
+type PayoutFeeRule {
+  feeBps: Int!
+  minFeeUnits: String!
+  network: String!
+  required: Boolean!
+}
+
 type PayoutNetworkView {
   available: Boolean!
   chain: String!
@@ -1252,6 +1259,7 @@ type PayrollRun {
   id: ID!
   instructionHash: String!
   items: [PayrollItem!]
+  maxFees: String
   payDate: String
   payees: Int!
   paymentPrivacy: String!
@@ -1281,6 +1289,7 @@ type PayrollSchedule {
   intervalCount: Int
   intervalUnit: String
   lines: [PayrollScheduleLine!]!
+  maxFees: String
   maxPayments: Int
   monthLast: Boolean!
   prepareDays: Int!
@@ -1336,6 +1345,7 @@ type PayrollTerms {
   choosePrivacy: Boolean!
   decimals: Int!
   eligibleApprovers: [PayrollApprover!]!
+  feeRules: [PayoutFeeRule!]!
   maxUnits: String!
   privacy: String!
   route: String

@@ -3,6 +3,7 @@ import { isDate, todayIn, upcoming, type Frequency, type IntervalUnit } from './
 import { ContactsService, type BusinessContactInput, type PersonalContactInput } from './contacts';
 import { Recipients, type RecipientInput } from './recipients';
 import { BusinessTreasuryService } from './treasury';
+import { feeCeilingTotal, payoutFeeRules } from './payout-networks';
 import type { Relayer } from '../relayer';
 import type { InvocationRequest } from '../soroban';
 import { parseInvocation } from '../submit';
@@ -76,7 +77,7 @@ function runView(r: Record<string, any>) {
   return {
     id: r.id, period: r.period, state: r.state, privacy: Number(r.public_payees ?? 0) > 0 ? Number(r.public_payees) === r.payees ? 'public' : 'mixed' : r.privacy, instructionHash: r.instruction_hash, payees: r.payees,
     preparedBy: r.prepared_by, preparedAt: seconds(r.prepared_at)!, payDate: r.pay_day ?? null, scheduled: r.scheduled === true, decidedBy: r.decided_by, decidedAt: seconds(r.decided_at), finishedAt: seconds(r.finished_at), blockedReason: r.blocked_reason, total: null as string | null, items: null as unknown[] | null,
-    paymentPrivacy: r.privacy, funding: r.funding ?? 'account', summary: null as PayrollSummary | null,
+    paymentPrivacy: r.privacy, funding: r.funding ?? 'account', summary: null as PayrollSummary | null, maxFees: null as string | null,
     requiredApprovals: Number(r.required_approvals ?? 1),
     approverUids: Array.isArray(r.approver_uids) ? (r.approver_uids as string[]) : [],
     prepareOn: (r.prepare_day as string | null) ?? null,
@@ -319,6 +320,7 @@ export class PayrollDesk {
       approvalsRequired: policy.approvalsRequired, selfApprove: policy.selfApprove,
       privacy: rows[0].privacy_mode, route: this.payroll.routeFor(rows[0].privacy_mode), asset: terms.asset, decimals: terms.decimals, maxUnits: terms.maxUnits.toString(),
       treasuryReady: rows[0].treasury_ready, timezone: rows[0].timezone, today: this.payroll.today(rows[0].timezone), choosePrivacy: terms.choosePrivacy,
+      feeRules: terms.choosePrivacy ? payoutFeeRules() : [],
       eligibleApprovers,
     };
   }
@@ -369,7 +371,7 @@ export class PayrollDesk {
     const approvals = (await this.runApprovals([runId])).get(runId) ?? [];
     const total = items.rows.reduce((sum, i) => sum + BigInt(i.units), 0n).toString();
     const visible = seesAmounts(business);
-    return { ...runView({ ...rows[0], public_payees: items.rows.filter((i) => i.privacy === 'public').length }), approvals, total: visible ? total : null, summary: visible ? summarize(items.rows) : null, items: visible ? items.rows.map((i) => ({ employeeId: i.employee_id, name: i.name, account: i.account, recipientKind: i.recipient_kind, network: i.network, handle: i.handle, units: i.units, asset: i.asset, state: i.state, privacy: i.privacy, route: i.route, txHash: i.tx_hash, stage: i.stage ?? null, failure: i.failure ?? null })) : null };
+    return { ...runView({ ...rows[0], public_payees: items.rows.filter((i) => i.privacy === 'public').length }), approvals, total: visible ? total : null, maxFees: visible && rows[0].funding === 'treasury' ? feeCeilingTotal(items.rows) : null, summary: visible ? summarize(items.rows) : null, items: visible ? items.rows.map((i) => ({ employeeId: i.employee_id, name: i.name, account: i.account, recipientKind: i.recipient_kind, network: i.network, handle: i.handle, units: i.units, asset: i.asset, state: i.state, privacy: i.privacy, route: i.route, txHash: i.tx_hash, stage: i.stage ?? null, failure: i.failure ?? null })) : null };
   }
 
   private async masked(caller: VerifiedCaller, businessId: string, view: ScheduleView): Promise<ScheduleView> {

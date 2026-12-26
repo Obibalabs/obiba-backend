@@ -1,3 +1,4 @@
+import { feeCeilingTotal } from './payout-networks';
 import { createHash } from 'node:crypto';
 import { emailJob, type BusinessRole } from '@obiba/domain';
 import type { Pool, PoolClient } from 'pg';
@@ -70,6 +71,7 @@ export interface ScheduleView extends ScheduleRule {
   publicConfirmed: boolean;
   lines: ScheduleLine[];
   total: string | null;
+  maxFees: string | null;
   scheduleHash: string | null;
   approved: boolean;
   approvedBy: string | null;
@@ -211,7 +213,7 @@ export class PayrollSchedules {
     const byOutcome = new Map(outcomes.map((x) => [x.pay_date as string, x.outcome as string]));
     const lines = (
       await c.query(
-        'SELECT l.employee_id, l.units::text AS units, e.name, e.handle, e.recipient_kind FROM payroll_schedule_lines l JOIN employees e ON e.id = l.employee_id WHERE l.business_id = $1 ORDER BY e.name',
+        'SELECT l.employee_id, l.units::text AS units, e.name, e.handle, e.recipient_kind, e.network FROM payroll_schedule_lines l JOIN employees e ON e.id = l.employee_id WHERE l.business_id = $1 ORDER BY e.name',
         [businessId],
       )
     ).rows;
@@ -251,6 +253,7 @@ export class PayrollSchedules {
       publicConfirmed: row.public_confirmed === true,
       lines: lines.map((l) => ({ employeeId: l.employee_id, name: l.name, handle: l.handle ?? null, recipientKind: l.recipient_kind ?? 'obiba_account', units: l.units })),
       total: lines.length ? lines.reduce((sum, l) => sum + BigInt(l.units), 0n).toString() : null,
+      maxFees: lines.length ? feeCeilingTotal(lines as never) : null,
       scheduleHash: (row.schedule_hash as string | null) ?? null,
       approved,
       approvedBy: approved ? (row.approved_by as string | null) ?? null : null,

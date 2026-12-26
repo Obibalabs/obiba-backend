@@ -1,5 +1,5 @@
 import {
-  Account, Address, Asset, Contract, Keypair, Memo, Operation, Transaction, TransactionBuilder, nativeToScVal, rpc, xdr,
+  Account, Address, Asset, Contract, Keypair, Memo, Operation, Transaction, TransactionBuilder, nativeToScVal, rpc, scValToNative, xdr,
 } from '@stellar/stellar-sdk';
 import type { ConsolidationNetwork } from '@obiba/intents';
 import { stroopsToAmount, type Sent, type TxStatus } from './stellar-withdrawals';
@@ -40,6 +40,7 @@ export class RpcConsolidationSource implements ConsolidationSource {
     private readonly net: ConsolidationNetwork,
     heldIssuer: string,
     private readonly signer: Keypair,
+    private readonly back: { messageTransmitter: string; forwarder: string } | null = null,
   ) {
     this.account = signer.publicKey();
     this.passphrase = PASSPHRASE[network];
@@ -112,6 +113,35 @@ export class RpcConsolidationSource implements ConsolidationSource {
       nativeToScVal(this.net.destinationDomain, { type: 'u32' }), bytes(BigInt(recipient)), Address.fromString(this.token).toScVal(), bytes(0n),
       nativeToScVal(0n, { type: 'i128' }), nativeToScVal(1000, { type: 'u32' }),
     ]);
+  }
+
+  async trusts(account: string): Promise<boolean> {
+    if (account === this.usdc.getIssuer()) return true;
+    const key = xdr.LedgerKey.trustline(new xdr.LedgerKeyTrustLine({ accountId: Keypair.fromPublicKey(account).xdrAccountId(), asset: this.usdc.toTrustLineXDRObject() }));
+    const entry = (await this.server.getLedgerEntries(key)).entries[0]?.val;
+    return entry?.type === 'trustline' && (entry.trustLine.flags & 1) === 1;
+  }
+
+  async trust(): Promise<SignedStep> {
+    return this.seal((await this.builder('1000')).addOperation(Operation.changeTrust({ asset: this.usdc })).setTimeout(TTL_SECONDS).build());
+  }
+
+  async claimed(nonce: string): Promise<boolean> {
+    const { messageTransmitter } = this.returns();
+    const tx = (await this.builder('100000')).addOperation(new Contract(messageTransmitter).call('is_nonce_used', xdr.ScVal.scvBytes(Buffer.from(nonce, 'hex')))).setTimeout(TTL_SECONDS).build();
+    const sim = await this.server.simulateTransaction(tx);
+    if (rpc.Api.isSimulationError(sim) || !sim.result) throw new Error('claim check refused');
+    return scValToNative(sim.result.retval) === true;
+  }
+
+  async claim(message: string, attestation: string): Promise<SignedStep> {
+    const bytes = (hex: string) => xdr.ScVal.scvBytes(Buffer.from(hex.replace(/^0x/, ''), 'hex'));
+    return this.invoke(this.returns().forwarder, 'mint_and_forward', [bytes(message), bytes(attestation)]);
+  }
+
+  private returns(): { messageTransmitter: string; forwarder: string } {
+    if (!this.back) throw new Error('return moves not configured');
+    return this.back;
   }
 
   async send(envelope: string): Promise<Sent> {
