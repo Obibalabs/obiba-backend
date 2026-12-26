@@ -1,3 +1,4 @@
+import { realBusiness } from './business-fixture';
 import { randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
 import {
@@ -67,7 +68,7 @@ describePg('Starknet public deposit lifecycle on PostgreSQL', () => {
         asset_contract, gateway_contract, ledger_contract, tongo_pub_x, tongo_pub_y)
        values ($1, 'personal-owner', null, 'PERSONAL', $3, '0x0', $5, $6, $7, null, null),
               ($2, 'business-owner', $8, 'BUSINESS', $4, '0x111', $5, $6, $7, '0x3', '0x5')`,
-      [personalId, businessId, personalAddress, businessAddress, config.asset.address, config.gatewayAddress, config.ledgerAddress, randomUUID()],
+      [personalId, businessId, personalAddress, businessAddress, config.asset.address, config.gatewayAddress, config.ledgerAddress, await realBusiness(admin)],
     );
   });
 

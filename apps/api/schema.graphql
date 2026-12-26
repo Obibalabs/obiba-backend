@@ -182,6 +182,23 @@ type BusinessMembershipView {
   role: String!
 }
 
+type BusinessPayoutQuote {
+  amountUnits: String!
+  asset: String!
+  available: Boolean!
+  destinationAddress: String!
+  estimatedSeconds: Int
+  expectedOutUnits: String!
+  feeUnits: String!
+  maxFeeUnits: String!
+  network: String!
+  networkName: String!
+  provider: String!
+  routeType: String!
+  totalDebitUnits: String!
+  unavailableReason: String
+}
+
 type BusinessPrivacyBlockerView {
   code: String!
   message: String!
@@ -512,6 +529,7 @@ type DepositEvent {
 type DepositInstructions {
   amountIn: String!
   businessId: String
+  claimTypedDataJson: String
   confidentialSettlementRef: String
   createdAt: String
   deadline: String!
@@ -827,7 +845,7 @@ type Mutation {
   beginPrivateKeyUnlock: PasskeySignInOptions!
   beginTreasuryDecisionApproval(businessId: ID!, instructionHash: String!, transferId: ID!): PaymentApproval!
   beginTreasuryFundApproval(businessId: ID!, clientId: String!, sourceAccountId: ID, units: String!): PaymentApproval!
-  beginTreasuryTransferApproval(businessId: ID!, clientId: String!, kind: TreasuryTransferKind!, recipientTag: String, units: String!): PaymentApproval!
+  beginTreasuryTransferApproval(businessId: ID!, clientId: String!, destinationAddress: String, kind: TreasuryTransferKind!, network: String, recipientTag: String, units: String!): PaymentApproval!
   beginViewOnlySession: Boolean!
   beginWithdrawal(planId: ID!): WithdrawalAuthorizationView!
   buildDelegate(input: BuildDelegateInput!): UnsignedDelegateView!
@@ -847,6 +865,7 @@ type Mutation {
   chooseReceiveAccount(personalAccountId: ID!): ReceiveRoute!
   claimPendingPrivatePayment(paymentId: String, token: String): PendingPrivateClaim!
   completePersonalAccountDeletion(accountId: ID!): PersonalAccount!
+  confirmBusinessStarknetDeposit(depositId: ID!, signature: [String!]!, txHash: String!): DepositInstructions!
   confirmPhone: Boolean!
   confirmSecurityCode(code: String!): Boolean!
   confirmSupportRecovery(newPublicKey: String!, token: String!): SupportRequestReceipt!
@@ -859,7 +878,7 @@ type Mutation {
   createPendingPrivatePayment(clientId: String!, to: String!, units: String!): PendingPrivatePayment!
   createPersonalAccount(input: CreatePersonalAccountInput!): PersonalAccount!
   createSavingsPending(clientId: String!, to: String!, units: String!): SavingsPendingView!
-  createTreasuryTransfer(approvalJson: String, businessId: ID!, clientId: String!, kind: TreasuryTransferKind!, note: String, recipientTag: String, units: String!): TreasuryTransfer!
+  createTreasuryTransfer(approvalJson: String, businessId: ID!, clientId: String!, destinationAddress: String, kind: TreasuryTransferKind!, network: String, note: String, recipientTag: String, units: String!): TreasuryTransfer!
   deactivatePersonalAccount(input: DeactivatePersonalAccountInput!): PersonalAccount!
   decidePayroll(approvalJson: String, businessId: ID!, decision: Decision!, externalApproved: Boolean! = false, instructionHash: String!, runId: ID!): Boolean!
   decideTreasuryTransfer(approvalJson: String, businessId: ID!, decision: Decision!, instructionHash: String!, transferId: ID!): TreasuryTransfer!
@@ -962,6 +981,8 @@ type Mutation {
   setupPrivateBalance(account: String!, spendingKey: String!, viewingKey: String!): PrivateSetup!
   signOutEverywhere: Boolean!
   simulateOffRamp(input: SimulateOffRampInput!): SimulatedOffRampView!
+  startBusinessAddressDeposit(amount: String!, businessId: ID!, clientRequestId: ID!): DepositInstructions!
+  startBusinessStarknetDeposit(amount: String!, businessId: ID!, clientRequestId: String, senderAddress: String!): DepositInstructions!
   startCheckoutWalletPayment(checkoutId: String!, origin: String!, refundAddress: String!): CheckoutWalletPayment!
   startDeposit(input: StartDepositInput!): DepositInstructions!
   startInvoicePayment(input: StartInvoicePaymentInput!): InvoicePayment!
@@ -1885,6 +1906,7 @@ type Query {
   privateRecipient(handle: String!): PrivateRecipient!
   privateWallet(after: String): PrivateWallet
   publicCheckout(key: String!): PublicCheckoutView
+  quoteBusinessPayout(asset: String! = "USDC", businessId: ID!, destinationAddress: String!, network: String!, units: String!): BusinessPayoutQuote!
   receiveActivity(routeId: ID!): [ReceiveActivity!]!
   receiveOptions(businessId: String, personalAccountId: ID): ReceiveOptions!
   recipient(query: String!): Recipient
@@ -2847,21 +2869,28 @@ type TreasuryTransfer {
   createdBy: ID!
   decidedAt: Float
   decidedBy: ID
+  destinationAddress: String
   destinationLabel: String!
   direction: String!
+  executionRoute: String
   failureReason: String
+  feeUnits: String
   id: ID!
   instructionHash: String!
   kind: String!
+  maxFeeUnits: String!
+  network: String
   note: String
   recipientHandle: String
   recipientName: String
   sourceLabel: String!
   state: String!
+  txHash: String
   units: String!
 }
 
 enum TreasuryTransferKind {
+  BUSINESS_TO_EXTERNAL
   BUSINESS_TO_PERSONAL
   BUSINESS_TO_RECIPIENT
 }

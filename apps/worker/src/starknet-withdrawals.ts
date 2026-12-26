@@ -17,7 +17,7 @@ export interface StarknetWithdrawalChain {
   readonly usdcContract: string;
   readonly network: 'starknet-sepolia' | 'starknet';
   funderBalances(): Promise<{ usdcUnits: bigint; strkUnits: bigint }>;
-  isRecipientContractDeployed(address: string): Promise<boolean>;
+  isRecipientContractDeployed(address: string): Promise<boolean | null>;
   sendUsdc(destination: string, amountUnits6: bigint, withdrawalId: string): Promise<{ txHash: string }>;
   txStatus(txHash: string): Promise<{ state: 'confirmed' | 'reverted' | 'pending'; blockNumber: number | null }>;
 }
@@ -47,7 +47,7 @@ export class RpcStarknetWithdrawalChain implements StarknetWithdrawalChain {
     return { usdcUnits, strkUnits };
   }
 
-  async isRecipientContractDeployed(address: string): Promise<boolean> {
+  async isRecipientContractDeployed(address: string): Promise<boolean | null> {
     try {
       const res = await fetch(this.rpcUrl, {
         method: 'POST',
@@ -60,11 +60,14 @@ export class RpcStarknetWithdrawalChain implements StarknetWithdrawalChain {
         }),
         signal: AbortSignal.timeout(10_000),
       });
-      if (!res.ok) return true;
+      if (!res.ok) return null;
       const json = (await res.json()) as { result?: string; error?: { code?: number } };
+      if (json.error) {
+        return json.error.code === 20 ? false : null;
+      }
       return Boolean(json.result && /^0x[0-9a-fA-F]{1,64}$/.test(json.result) && BigInt(json.result) !== 0n);
     } catch {
-      return true;
+      return null;
     }
   }
 
@@ -207,6 +210,10 @@ export class StarknetWithdrawalWorker {
         }
         if (this.opts.requireDeployedRecipient) {
           const deployed = await this.chain.isRecipientContractDeployed(dest);
+          if (deployed === null) {
+            this.log.warn({ withdrawalId: row.withdrawal_id }, 'starknet recipient check unavailable; deferring payout');
+            continue;
+          }
           if (!deployed) {
             await this.fail(row, 'destination_missing');
             out.failed += 1;

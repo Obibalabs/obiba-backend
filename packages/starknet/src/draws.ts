@@ -20,8 +20,9 @@ export interface NetworkDrawRequest {
   executeBefore: number;
 }
 
-export function networkDrawKey(nonce: string): string {
-  return 'network-draw:' + normalizeHex(nonce);
+export function networkDrawKey(nonce: string, scope?: string | null): string {
+  const base = 'network-draw:' + normalizeHex(nonce);
+  return scope ? `${base}:${scope}` : base;
 }
 
 export function networkDrawCalls(input: {

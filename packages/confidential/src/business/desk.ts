@@ -181,8 +181,21 @@ export class PayrollDesk {
         );
         if (conflict.rowCount) throw new BusinessError('DUPLICATE_RECIPIENT', 'Payroll ID is already assigned to another recipient');
       }
-      const result = await c.query("UPDATE employees SET department=$3, payroll_id=$4 WHERE business_id=$1 AND id=$2 AND state <> 'removed'", [business, empId, dept || null, pid || null]);
+      const result = await c.query(
+        "UPDATE employees SET department=$3, payroll_id=$4 WHERE business_id=$1 AND id=$2 AND state <> 'removed' RETURNING uid, wallet, network",
+        [business, empId, dept || null, pid || null],
+      );
       if (!result.rowCount) throw new BusinessError('NOT_FOUND', 'This person is not on your team');
+      const emp = result.rows[0];
+      if (emp?.uid || emp?.wallet) {
+        await c.query(
+          `UPDATE business_contacts
+              SET department = $4, payroll_id = $5, updated_at = to_timestamp($6)
+            WHERE business_id = $1
+              AND (($2::text IS NOT NULL AND target_uid = $2) OR ($3::text IS NOT NULL AND wallet = $3 AND lower(coalesce(network, 'stellar-testnet')) = lower(coalesce($7, 'stellar-testnet'))))`,
+          [business, emp.uid ?? null, emp.wallet ?? null, dept || null, pid || null, this.team.now(), emp.network ?? null],
+        );
+      }
       await this.team.audit(c, business, caller.uid, 'employees.details');
       return true;
     });
@@ -207,13 +220,23 @@ export class PayrollDesk {
   async createTreasuryTransfer(
     caller: VerifiedCaller,
     businessId: string,
-    kind: 'business_to_personal' | 'business_to_recipient',
+    kind: 'business_to_personal' | 'business_to_recipient' | 'business_to_external',
     units: string,
     clientId: string,
     recipientTag?: string | null,
     note?: string | null,
+    network?: string | null,
+    destinationAddress?: string | null,
   ) {
-    return new BusinessTreasuryService(this.team).createTransfer(caller, businessId, { kind, units, clientId, recipientTag, note });
+    return new BusinessTreasuryService(this.team).createTransfer(caller, businessId, {
+      kind,
+      units,
+      clientId,
+      recipientTag,
+      network,
+      destinationAddress,
+      note,
+    });
   }
 
   async decideTreasuryTransfer(

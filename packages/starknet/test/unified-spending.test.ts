@@ -85,7 +85,7 @@ describePg('Spending combines ledger and network money', () => {
          asset_contract, public_amount_units, destination_address, call_payload, status, tx_hash)
        values ($1, $2, $3, 'PERSONAL', $4, $5, 'PUBLIC_TRANSFER', '0x4001', $6, $7, '[]'::jsonb, 'CONFIRMED', $8)`,
       [operationId, starknetAccountId, uid, 'network-draw:' + operationId, '0x' + operationId.replace(/-/g, ''),
-        units.toString(), CUSTODY, '0x' + 'c'.repeat(63) + '4'],
+        units.toString(), CUSTODY, '0xc' + operationId.replace(/-/g, '')],
     );
     const opened = await asUser(async (c) =>
       (

@@ -1,3 +1,4 @@
+import { realBusiness } from './business-fixture';
 import { randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
 import {
@@ -304,7 +305,7 @@ maybeDescribe('Starknet PostgreSQL 16 runtime verification', () => {
     });
     const business = await accounts.registerAccount({
       ownerUid: 'user-p3-1',
-      businessId: randomUUID(),
+      businessId: await realBusiness(pool),
       accountClass: 'BUSINESS',
       smartAccountAddress: businessAddr,
       starkPublicKey: '0x2222',

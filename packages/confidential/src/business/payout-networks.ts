@@ -51,6 +51,37 @@ export function normalizeStarknetFelt(raw: string): string | null {
   return `0x${n.toString(16).padStart(64, '0')}`;
 }
 
+const BASE58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+const BASE58_MAP = new Map([...BASE58].map((ch, idx) => [ch, idx]));
+
+function base58Decode(value: string): Uint8Array | null {
+  if (!value) return null;
+  let zeros = 0;
+  while (zeros < value.length && value[zeros] === '1') zeros++;
+  const out: number[] = [];
+  for (let i = zeros; i < value.length; i++) {
+    const digit = BASE58_MAP.get(value[i]!);
+    if (digit === undefined) return null;
+    let carry = digit;
+    for (let j = 0; j < out.length; j++) {
+      carry += out[j]! * 58;
+      out[j] = carry & 0xff;
+      carry >>= 8;
+    }
+    while (carry > 0) {
+      out.push(carry & 0xff);
+      carry >>= 8;
+    }
+  }
+  const bytes = new Uint8Array(zeros + out.length);
+  for (let i = 0; i < out.length; i++) bytes[zeros + i] = out[out.length - 1 - i]!;
+  return bytes;
+}
+
+export function listExternalNetworks(env: PayoutEnvironment = activePayoutEnvironment()): ExternalNetworkSpec[] {
+  return NETWORKS.filter((n) => n.environment === env);
+}
+
 export function externalNetworkSpec(network: string | null | undefined, env: PayoutEnvironment = activePayoutEnvironment()): ExternalNetworkSpec | null {
   if (!network) return null;
   const spec = BY_NET.get(network.trim().toLowerCase()) ?? null;
@@ -86,13 +117,20 @@ export function validateExternalPayout(
     return { ok: true, spec: anySpec, address: addr };
   }
   if (anySpec.chain === 'solana') {
-    if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(addr)) return { ok: false, error: `Enter a valid ${anySpec.networkName} wallet address` };
+    const decoded = base58Decode(addr);
+    if (!decoded || decoded.length !== 32 || decoded.every((b) => b === 0)) {
+      return { ok: false, error: `Enter a valid ${anySpec.networkName} wallet address` };
+    }
     return { ok: true, spec: anySpec, address: addr };
   }
-  if (!/^(?=.{2,64}$)(([a-z\d]+[-_])*[a-z\d]+\.)*([a-z\d]+[-_])*[a-z\d]+$/.test(addr)) {
+  const near = addr.toLowerCase();
+  const isImplicit = /^[0-9a-f]{64}$/.test(near) && !/^0{64}$/.test(near);
+  const suffix = anySpec.environment === 'mainnet' ? '.near' : '.testnet';
+  const isNamed = near.endsWith(suffix) && /^(?=.{2,64}$)(([a-z\d]+[-_])*[a-z\d]+\.)*([a-z\d]+[-_])*[a-z\d]+$/.test(near);
+  if (!isImplicit && !isNamed) {
     return { ok: false, error: `Enter a valid ${anySpec.networkName} account` };
   }
-  return { ok: true, spec: anySpec, address: addr };
+  return { ok: true, spec: anySpec, address: near };
 }
 
 export function maxFeeUnits6For(salaryUnits6: bigint, network: string | null | undefined, env: PayoutEnvironment = activePayoutEnvironment()): bigint {

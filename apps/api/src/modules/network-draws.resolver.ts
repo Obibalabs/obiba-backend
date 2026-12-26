@@ -226,7 +226,15 @@ export class NetworkDrawsResolver {
     if (input.amountUnits !== null && input.amountUnits !== undefined && !/^[1-9]\d{0,38}$/.test(input.amountUnits)) {
       throw appError('BAD_INPUT', 'amountUnits');
     }
+    const bizId = input.businessId ?? null;
+    if (bizId !== null && !/^[0-9a-f]{24}$/.test(bizId)) {
+      throw appError('BAD_INPUT', 'businessId');
+    }
     const prepared = await withUserTx(this.pool, uid, async (c) => {
+      if (bizId !== null) {
+        const allowed = (await c.query<{ ok: boolean }>("select ops.business_can($1, $2, 'treasury.manage') as ok", [bizId, uid])).rows[0]?.ok === true;
+        if (!allowed) throw appError('FORBIDDEN', 'businessId');
+      }
       const room = (await c.query<{ enabled: boolean }>('select enabled from ops.network_draw_room()')).rows[0];
       if (room?.enabled !== true) throw appError('SERVICE_PAUSED');
       const account = await this.drawAccount(c);
@@ -243,6 +251,7 @@ export class NetworkDrawsResolver {
     });
     const expires = Math.floor(Date.now() / 1000) + PREPARE_WINDOW_SECONDS;
     const nonce = '0x' + randomBytes(16).toString('hex');
+    const drawScope = bizId ? `business:${bizId}` : null;
     try {
       const authorization = networkDrawAuthorization({
         chainId: s.config.chainId,
@@ -250,7 +259,7 @@ export class NetworkDrawsResolver {
         gatewayAddress: s.config.gatewayAddress,
         accountAddress: prepared.account.smart_account_address,
         custodyAddress: prepared.custody,
-        opId: deriveOnchainOpId(prepared.account.smart_account_address, networkDrawKey(nonce)),
+        opId: deriveOnchainOpId(prepared.account.smart_account_address, networkDrawKey(nonce, drawScope)),
         amountUnits: prepared.units,
         nonce,
         executeBefore: expires,
@@ -284,8 +293,16 @@ export class NetworkDrawsResolver {
     if (!Number.isSafeInteger(input.expires) || input.expires <= now || input.expires > now + DRAW_WINDOW_SECONDS) {
       throw appError('BAD_INPUT', 'expires');
     }
+    const bizId = input.businessId ?? null;
+    if (bizId !== null && !/^[0-9a-f]{24}$/.test(bizId)) {
+      throw appError('BAD_INPUT', 'businessId');
+    }
     const units = BigInt(input.units);
     const account = await withUserTx(this.pool, uid, async (c) => {
+      if (bizId !== null) {
+        const allowed = (await c.query<{ ok: boolean }>("select ops.business_can($1, $2, 'treasury.manage') as ok", [bizId, uid])).rows[0]?.ok === true;
+        if (!allowed) throw appError('FORBIDDEN', 'businessId');
+      }
       const row = (
         await c.query<{ smart_account_address: string }>(
           'select smart_account_address from ops.my_network_accounts() where account_id = $1',
@@ -297,6 +314,8 @@ export class NetworkDrawsResolver {
       const custody = await this.custodyAddress(c);
       return { address: row.smart_account_address, custody };
     });
+    const drawScope = bizId ? `business:${bizId}` : null;
+    const drawKey = networkDrawKey(input.nonce, drawScope);
     let authorization: ReturnType<typeof networkDrawAuthorization>;
     let signature: string[];
     try {
@@ -306,7 +325,7 @@ export class NetworkDrawsResolver {
         gatewayAddress: s.config.gatewayAddress,
         accountAddress: account.address,
         custodyAddress: account.custody,
-        opId: deriveOnchainOpId(account.address, networkDrawKey(input.nonce)),
+        opId: deriveOnchainOpId(account.address, drawKey),
         amountUnits: units,
         nonce: input.nonce,
         executeBefore: input.expires,
@@ -329,7 +348,7 @@ export class NetworkDrawsResolver {
       const operation = await s.orchestrator.enqueueOperation(
         {
           accountId: input.accountId,
-          idempotencyKey: networkDrawKey(input.nonce),
+          idempotencyKey: drawKey,
           operationType: 'PUBLIC_TRANSFER',
           publicAmountUnits: units,
           destinationAddress: account.custody,
@@ -379,7 +398,13 @@ export class NetworkDrawsResolver {
       requestId: req.requestId,
       details: { network: draw.network },
     });
-    await publishUserEvents(this.redis, [{ uid, kind: 'balance', id: draw.draw_id, status: draw.state }]);
+    const notifyUids = draw.business_id
+      ? (await withUserTx(this.pool, uid, (c) => c.query<{ uid: string }>('select uid from ops.business_member_uids($1)', [draw.business_id])).catch(() => ({ rows: [{ uid }] }))).rows.map((r) => r.uid)
+      : [uid];
+    await publishUserEvents(
+      this.redis,
+      [...new Set([uid, ...notifyUids])].map((u) => ({ uid: u, kind: 'balance' as const, id: draw.draw_id, status: draw.state })),
+    );
     return {
       drawId: draw.draw_id,
       state: draw.state,

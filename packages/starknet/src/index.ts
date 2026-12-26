@@ -39,3 +39,4 @@ export * from './strk20-kms';
 export * from './transfer-evidence';
 export * from './strk20-registrations';
 export * from './strk20-auditor';
+export * from './business-deposit';

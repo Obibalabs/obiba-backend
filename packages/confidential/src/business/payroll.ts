@@ -373,7 +373,7 @@ export class Payroll {
       if (!route) throw new BusinessError('ROUTE_UNAVAILABLE', 'Public payroll is not available yet');
       if (!treasury) throw new BusinessError('NO_TREASURY', 'Set up the business account first');
       const today = todayIn(b.rows[0].timezone, new Date(this.opts.now() * 1000));
-      if (payDate && payDate < today) throw new BusinessError('INVALID_INPUT', 'Choose a pay date from today', 'payDate');
+      if (payDate && payDate < today && !autoApprove) throw new BusinessError('INVALID_INPUT', 'Choose a pay date from today', 'payDate');
       const approvalCfg = autoApprove ? { requiredApprovals: 1, approverUids: [] as string[], prepareOn: null, approveBy: null } : await this.checkApprovalConfig(c, businessId, caller.uid, payDate, today, approvalConfig);
       const { rows } = await c.query(
         `SELECT e.id AS employee_id, e.uid, CASE WHEN e.recipient_kind = 'external_wallet' THEN e.wallet ELSE p.account END AS account, e.recipient_kind, coalesce(e.network, 'stellar-testnet') AS network, comp.units::text AS units, coalesce(comp.currency, 'USDC') AS asset
@@ -447,7 +447,7 @@ export class Payroll {
     });
   }
 
-  private async routeConfidential(items: Item[], canonicalId: string, callerUid: string): Promise<void> {
+  private async routeConfidential(c: PoolClient, items: Item[], canonicalId: string, callerUid: string): Promise<void> {
     const payees = items.filter((i) => i.recipient_kind !== 'external_wallet');
     if (payees.length === 0) return;
     const resolve = this.opts.confidentialRoutes;
@@ -459,13 +459,32 @@ export class Payroll {
     }).catch(() => null);
     if (!routes) throw new BusinessError('ROUTE_UNAVAILABLE', 'Confidential payments are unavailable right now');
     const byReference = new Map(routes.map((route) => [route.reference, route]));
+    const notReadyIds: string[] = [];
     for (const item of payees) {
       const route = byReference.get(item.employee_id);
       if (!route || !route.ready || !route.providerId) {
-        throw new BusinessError('RECIPIENT_NOT_READY', 'Someone on this payroll cannot receive a confidential payment yet');
+        notReadyIds.push(item.employee_id);
+        continue;
       }
       item.provider_id = route.providerId;
     }
+    if (notReadyIds.length > 0) {
+      const { rows } = await c.query<{ name: string }>(
+        'SELECT name FROM employees WHERE id = ANY($1::uuid[]) ORDER BY name',
+        [notReadyIds],
+      );
+      const names = rows.map((r) => r.name).filter(Boolean).slice(0, 5);
+      const label = names.length ? `: ${names.join(', ')}${notReadyIds.length > names.length ? '…' : ''}` : '';
+      throw new BusinessError('RECIPIENT_NOT_READY', `Cannot receive confidential payroll yet${label}`);
+    }
+  }
+
+  async verifyApprover(businessId: string, uid: string): Promise<boolean> {
+    const { rows } = await this.db.query<{ canonical_id: string | null }>('SELECT canonical_id FROM businesses WHERE id = $1', [businessId]);
+    const canonicalId = rows[0]?.canonical_id;
+    if (!canonicalId) return false;
+    const access = await this.team.funding.access(canonicalId, uid).catch(() => null);
+    return Boolean(access && access.actions.includes('payroll.approve'));
   }
 
   private async prepareTreasury(
@@ -493,7 +512,7 @@ export class Payroll {
       const route = TREASURY_ROUTES[privacy];
       if (!route) throw new BusinessError('INVALID_INPUT', 'Choose public or confidential payroll');
       const today = todayIn(b.rows[0].timezone, new Date(this.opts.now() * 1000));
-      if (payDate && payDate < today) throw new BusinessError('INVALID_INPUT', 'Choose a pay date from today', 'payDate');
+      if (payDate && payDate < today && !autoApprove) throw new BusinessError('INVALID_INPUT', 'Choose a pay date from today', 'payDate');
       const approvalCfg = autoApprove ? { requiredApprovals: 1, approverUids: [] as string[], prepareOn: null, approveBy: null } : await this.checkApprovalConfig(c, businessId, caller.uid, payDate, today, approvalConfig);
       const { rows } = await c.query(
         `SELECT e.id AS employee_id, e.uid, e.wallet, e.recipient_kind, coalesce(e.network, 'stellar-testnet') AS network, comp.units::text AS units, coalesce(e.asset, comp.currency, 'USDC') AS asset
@@ -552,7 +571,7 @@ export class Payroll {
         throw new BusinessError('NO_PAYEES', 'Nobody on this payroll is ready to be paid');
       }
       if (ready.some((i) => i.recipient_kind === 'external_wallet') && (!publicConfirmed || !lines)) throw new BusinessError('INVALID_INPUT', 'Confirm the public payroll payouts');
-      if (privacy === 'confidential') await this.routeConfidential(ready, String(b.rows[0].canonical_id), caller.uid);
+      if (privacy === 'confidential') await this.routeConfidential(c, ready, String(b.rows[0].canonical_id), caller.uid);
       const schedule = payDate ? await activeRule(c, businessId) : null;
       const scheduled = !!schedule && isOccurrence(schedule, payDate!);
       const runId = randomUUID();
@@ -680,6 +699,26 @@ export class Payroll {
       const to = new Set([run.prepared_by as string, ...(await this.team.recipients(c, businessId, ['admin'], [caller.uid]))]);
       for (const uid of to) await queueEmail(c, emailJob('PAYROLL_DECIDED', { uid }, `confidential:payroll:${runId}:decided:${uid}`, { ...facts, decision: 'REJECTED' }), this.opts.now());
     });
+  }
+
+  async executeDue(limit = 20): Promise<number> {
+    const { rows } = await this.db.query(
+      `SELECT r.id FROM payroll_runs r JOIN businesses b ON b.id = r.business_id
+        WHERE r.state = 'approved' AND (r.pay_date IS NULL OR r.pay_date <= (to_timestamp($1) AT TIME ZONE b.timezone)::date)
+        ORDER BY r.pay_date NULLS FIRST, r.decided_at LIMIT $2`,
+      [this.opts.now(), limit],
+    );
+    let failed = 0;
+    let sent = 0;
+    for (const row of rows) {
+      try {
+        if ((await this.execute(row.id)) === 'executing') sent += 1;
+      } catch {
+        failed += 1;
+      }
+    }
+    if (failed) await this.alerts.fire({ rule: 'payroll_execute_failed', severity: 'page', summary: 'An approved payroll could not be started', metrics: { failed }, at: this.opts.now() });
+    return sent;
   }
 
   async execute(runId: string): Promise<'executing' | 'blocked' | 'skipped'> {
@@ -1006,7 +1045,8 @@ export class Payroll {
       if (st.status === 'COMPLETED' || st.status === 'FAILED' || st.status === 'CANCELLED') {
         const state = st.status === 'COMPLETED' ? 'settled' : st.status === 'FAILED' ? 'failed' : 'cancelled';
         const actualFee = st.actualFeeUnits !== undefined && st.actualFeeUnits !== null ? BigInt(st.actualFeeUnits) : null;
-        changed += await this.closeItem(run, item.employee_id, state, st.txHash, st.failure, actualFee);
+        const refunded = st.refundedUnits !== undefined && st.refundedUnits !== null ? BigInt(st.refundedUnits) : null;
+        changed += await this.closeItem(run, item.employee_id, state, st.txHash, st.failure, actualFee, refunded);
         continue;
       }
       const stage = stageOf(st, item.credit ?? undefined);
@@ -1023,16 +1063,16 @@ export class Payroll {
     return changed;
   }
 
-  private async closeItem(run: Record<string, any>, employeeId: string, state: 'settled' | 'failed' | 'cancelled', txHash: string | null, failure: string | null, actualFeeUnits: bigint | null = null): Promise<number> {
+  private async closeItem(run: Record<string, any>, employeeId: string, state: 'settled' | 'failed' | 'cancelled', txHash: string | null, failure: string | null, actualFeeUnits: bigint | null = null, refundedUnits: bigint | null = null): Promise<number> {
     return this.team.tx(async (c) => {
       const found = await c.query("SELECT 1 FROM payroll_items WHERE run_id = $1 AND employee_id = $2 AND state IN ('pending', 'submitted') FOR UPDATE", [run.id, employeeId]);
       if (!found.rowCount) return 0;
-      await this.finishItem(c, run, employeeId, state, txHash, failure, actualFeeUnits);
+      await this.finishItem(c, run, employeeId, state, txHash, failure, actualFeeUnits, refundedUnits);
       return 1;
     });
   }
 
-  private async finishItem(c: PoolClient, run: Record<string, any>, employeeId: string, state: 'settled' | 'failed' | 'cancelled', txHash: string | null, failure: string | null, actualFeeUnits: bigint | null = null): Promise<void> {
+  private async finishItem(c: PoolClient, run: Record<string, any>, employeeId: string, state: 'settled' | 'failed' | 'cancelled', txHash: string | null, failure: string | null, actualFeeUnits: bigint | null = null, refundedUnits: bigint | null = null): Promise<void> {
     const stage = state === 'settled' ? 'completed' : state === 'cancelled' ? 'cancelled' : 'action_required';
     const reason = failure && /^[a-z_]{2,48}$/.test(failure) ? failure : state === 'failed' ? 'failed' : null;
     const { rows } = await c.query(
@@ -1048,6 +1088,8 @@ export class Payroll {
     if (state === 'settled') {
       const spentFee = actualFeeUnits !== null && actualFeeUnits >= 0n && actualFeeUnits <= feeBuf ? actualFeeUnits : feeBuf;
       returnUnits = feeBuf - spentFee;
+    } else if (state === 'failed' && refundedUnits !== null) {
+      returnUnits = refundedUnits > reservedForItem ? reservedForItem : refundedUnits < 0n ? 0n : refundedUnits;
     }
     await this.release(c, run, reservedForItem, returnUnits);
     const facts = { businessName: run.name, runId: run.id, period: periodLabel(run.period) };

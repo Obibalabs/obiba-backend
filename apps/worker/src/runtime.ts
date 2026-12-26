@@ -122,6 +122,7 @@ export class WorkerRuntime {
   private starknetDepositTimer: NodeJS.Timeout | null = null;
   private starknetDepositRecoveryTimer: NodeJS.Timeout | null = null;
   private starknetDepositScanTimer: NodeJS.Timeout | null = null;
+  private starknetBusinessScanTimer: NodeJS.Timeout | null = null;
   private starknetProvisioningTimer: NodeJS.Timeout | null = null;
   private starknetTimer: NodeJS.Timeout | null = null;
   private readonly starknetSubmitter: AccountRelayerSubmitter | null;
@@ -555,7 +556,10 @@ export class WorkerRuntime {
   }
 
   private async announceDetectedDeposit(detected: DetectedDeposit): Promise<void> {
-    await publishUserEvents(this.redis, [{ uid: detected.ownerUid, kind: 'deposit', id: detected.depositId, status: 'DETECTED' }])
+    const members = detected.businessId
+      ? (await this.pool.query<{ uid: string }>('select uid from ops.worker_business_member_uids($1)', [detected.businessId]).catch(() => ({ rows: [] as { uid: string }[] }))).rows.map((r) => r.uid)
+      : [];
+    await publishUserEvents(this.redis, [...new Set([detected.ownerUid, ...members])].map((uid) => ({ uid, kind: 'deposit' as const, id: detected.depositId, status: 'DETECTED' })))
       .catch(() => this.log.warn('Deposit detection notice failed'));
   }
 
@@ -641,10 +645,18 @@ export class WorkerRuntime {
           [settled.uid, settled.drawId, scope],
         );
       }
-      await publishUserEvents(this.redis, [
-        { uid: settled.uid, kind: 'balance', id: settled.drawId, status: settled.state },
-        { uid: settled.uid, kind: 'notification', id: settled.drawId, status: settled.state },
-      ]);
+      const memberUids = settled.businessId
+        ? (await this.pool.query<{ uid: string }>('select uid from ops.worker_business_member_uids($1)', [settled.businessId]).catch(() => ({ rows: [{ uid: settled.uid }] }))).rows.map((r) => r.uid)
+        : [settled.uid];
+      const targets = [...new Set([settled.uid, ...memberUids])];
+      await publishUserEvents(
+        this.redis,
+        targets.flatMap((uid) => [
+          { uid, kind: 'deposit' as const, id: settled.drawId, status: settled.state },
+          { uid, kind: 'balance' as const, id: settled.drawId, status: settled.state },
+          { uid, kind: 'notification' as const, id: settled.drawId, status: settled.state },
+        ]),
+      );
     } catch {
       this.log.warn({ draw: settled.drawId }, 'network draw notice failed');
     }
@@ -830,8 +842,12 @@ export class WorkerRuntime {
       const scan = () => void runDepositCheck('lock:starknet-deposit-scan', async () => {
         await deposits.scanIncoming();
       });
+      const scanBusiness = () => void runDepositCheck('lock:starknet-business-scan', async () => {
+        await this.starknetLoop!.scanExactDeposits();
+      });
       this.starknetDepositTimer = setInterval(check, 2_000);
       this.starknetDepositScanTimer = setInterval(scan, 3_000);
+      this.starknetBusinessScanTimer = setInterval(scanBusiness, 3_000);
       this.starknetDepositRecoveryTimer = setInterval(recover, 30_000);
       check();
       scan();
@@ -954,6 +970,7 @@ export class WorkerRuntime {
     if (this.strk20Timer) clearInterval(this.strk20Timer);
     if (this.starknetDepositTimer) clearInterval(this.starknetDepositTimer);
     if (this.starknetDepositScanTimer) clearInterval(this.starknetDepositScanTimer);
+    if (this.starknetBusinessScanTimer) clearInterval(this.starknetBusinessScanTimer);
     if (this.starknetDepositRecoveryTimer) clearInterval(this.starknetDepositRecoveryTimer);
     if (this.starknetProvisioningTimer) clearInterval(this.starknetProvisioningTimer);
     await Promise.allSettled([this.worker?.close(), this.mailWorker?.close()]);

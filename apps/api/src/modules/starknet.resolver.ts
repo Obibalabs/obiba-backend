@@ -549,12 +549,21 @@ export class StarknetResolver {
     const addr = normalizeStarknetAddress(input.smartAccountAddress);
     if (!addr) throw appError('BAD_INPUT', 'smartAccountAddress');
     const cls = input.accountClass === 'BUSINESS' ? 'BUSINESS' : 'PERSONAL';
+    const bizId = cls === 'BUSINESS' ? (input.businessId?.trim() ?? null) : null;
+    if (cls === 'BUSINESS') {
+      if (!bizId || !/^[0-9a-f]{24}$/.test(bizId)) throw appError('BAD_INPUT', 'businessId');
+      const allowed = await withUserTx(this.pool, uid, async (c) => {
+        const res = await c.query<{ ok: boolean }>("select ops.business_can($1, $2, 'treasury.manage') as ok", [bizId, uid]);
+        return res.rows[0]?.ok === true;
+      });
+      if (!allowed) throw appError('FORBIDDEN', 'businessId');
+    }
     let r;
     try {
       r = await s.accounts.registerAccount({
         ownerUid: uid,
         accountClass: cls,
-        businessId: input.businessId ?? null,
+        businessId: bizId,
         smartAccountAddress: addr,
         starkPublicKey: input.starkPublicKey,
         passkey: input.passkeyX && input.passkeyY ? { x: input.passkeyX, y: input.passkeyY } : undefined,

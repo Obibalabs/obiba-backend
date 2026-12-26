@@ -29,7 +29,7 @@ import { formatUsdUnits, notifyUser } from '../infra/notify';
 import { Approvals } from '../security/approvals';
 import { FxRates } from '../infra/fx';
 import { PG_POOL, REDIS } from '../infra/tokens';
-import { Public, RateLimit } from '../security/decorators';
+import { Public, RateLimit, RequireFreshSession } from '../security/decorators';
 import { identityOf, type ObibaRequest } from '../security/request';
 import { activeAccount } from './payments.resolver';
 
@@ -327,6 +327,7 @@ export class CommerceResolver {
   }
 
   @Mutation(() => [BusinessMemberView])
+  @RequireFreshSession()
   @RateLimit('commerce_write')
   async setBusinessMemberRole(
     @Context('req') req: ObibaRequest,
@@ -619,7 +620,12 @@ export class CommerceResolver {
     @Args('businessId') businessId: string,
     @Args('units') units: string,
   ): Promise<PaymentApproval> {
+    const { uid } = identityOf(req);
     payoutInput(businessId, units);
+    const allowed = await withUserTx(this.pool, uid, async (c) =>
+      (await c.query<{ ok: boolean }>("select ops.business_can($1, $2, 'treasury.manage') as ok", [businessId, uid])).rows[0]?.ok === true,
+    ).catch(() => false);
+    if (!allowed) throw appError('FORBIDDEN', 'businessId');
     return { optionsJson: await this.approvals.paymentOptions(req, payoutBinding(businessId, units)) };
   }
 

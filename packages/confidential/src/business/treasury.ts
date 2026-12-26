@@ -4,9 +4,10 @@ import { emailJob } from '@obiba/domain';
 import { BusinessError, forbidden } from './errors';
 import { queueEmail } from './handoff';
 import type { LiveDirectory, VerifiedCaller } from './identity';
+import { maxFeeUnits6For, validateExternalPayout } from './payout-networks';
 import { defaultTreasuryAccount, type Team } from './team';
 
-export type TreasuryTransferKind = 'personal_to_business' | 'business_to_personal' | 'business_to_recipient' | 'commerce_to_business' | 'deposit_to_business' | 'checkout_refund';
+export type TreasuryTransferKind = 'personal_to_business' | 'business_to_personal' | 'business_to_recipient' | 'business_to_external' | 'commerce_to_business' | 'deposit_to_business' | 'checkout_refund';
 export type TreasuryTransferDirection = 'in' | 'out';
 export type TreasuryTransferState = 'pending_approval' | 'processing' | 'completed' | 'rejected' | 'failed';
 
@@ -23,6 +24,12 @@ export interface TreasuryTransferView {
   destinationLabel: string;
   recipientHandle: string | null;
   recipientName: string | null;
+  network: string | null;
+  destinationAddress: string | null;
+  executionRoute: string | null;
+  maxFeeUnits: string;
+  feeUnits: string | null;
+  txHash: string | null;
   note: string | null;
   createdBy: string;
   createdAt: number;
@@ -87,8 +94,14 @@ CREATE INDEX IF NOT EXISTS business_treasury_transfers_recent ON business_treasu
 CREATE INDEX IF NOT EXISTS business_treasury_transfers_state ON business_treasury_transfers (business_id, state);
 ALTER TABLE business_treasury_transfers DROP CONSTRAINT IF EXISTS business_treasury_transfers_kind_check;
 ALTER TABLE business_treasury_transfers ADD CONSTRAINT business_treasury_transfers_kind_check
-  CHECK (kind IN ('personal_to_business', 'business_to_personal', 'business_to_recipient', 'commerce_to_business', 'deposit_to_business', 'checkout_refund'));
+  CHECK (kind IN ('personal_to_business', 'business_to_personal', 'business_to_recipient', 'business_to_external', 'commerce_to_business', 'deposit_to_business', 'checkout_refund'));
 ALTER TABLE business_treasury_transfers ADD COLUMN IF NOT EXISTS funding_id UUID UNIQUE;
+ALTER TABLE business_treasury_transfers ADD COLUMN IF NOT EXISTS network TEXT;
+ALTER TABLE business_treasury_transfers ADD COLUMN IF NOT EXISTS destination_address TEXT;
+ALTER TABLE business_treasury_transfers ADD COLUMN IF NOT EXISTS execution_route TEXT;
+ALTER TABLE business_treasury_transfers ADD COLUMN IF NOT EXISTS max_fee_units NUMERIC(39, 0) NOT NULL DEFAULT 0 CHECK (max_fee_units >= 0);
+ALTER TABLE business_treasury_transfers ADD COLUMN IF NOT EXISTS fee_units NUMERIC(39, 0);
+ALTER TABLE business_treasury_transfers ADD COLUMN IF NOT EXISTS tx_hash TEXT;
 `;
 
 const UNITS = /^[1-9]\d{0,38}$/;
@@ -125,9 +138,26 @@ function transferInstructionHash(input: {
   units: string;
   recipientUid: string | null;
   destinationLabel: string;
+  network?: string | null;
+  destinationAddress?: string | null;
+  maxFeeUnits?: string | null;
 }): string {
+  const payload: Record<string, unknown> = {
+    v: 1,
+    businessId: input.businessId,
+    kind: input.kind,
+    asset: input.asset,
+    units: input.units,
+    recipientUid: input.recipientUid,
+    destinationLabel: input.destinationLabel,
+  };
+  if (input.kind === 'business_to_external') {
+    payload.network = input.network ?? null;
+    payload.destinationAddress = input.destinationAddress ?? null;
+    payload.maxFeeUnits = input.maxFeeUnits ?? '0';
+  }
   return createHash('sha256')
-    .update(JSON.stringify({ v: 1, ...input }))
+    .update(JSON.stringify(payload))
     .digest('hex');
 }
 
@@ -147,6 +177,12 @@ function toView(r: Record<string, any>): TreasuryTransferView {
     destinationLabel: r.destination_label,
     recipientHandle: r.recipient_handle ?? null,
     recipientName: r.recipient_name ?? null,
+    network: r.network ?? null,
+    destinationAddress: r.destination_address ?? null,
+    executionRoute: r.execution_route ?? null,
+    maxFeeUnits: String(r.max_fee_units ?? '0'),
+    feeUnits: r.fee_units !== null && r.fee_units !== undefined ? String(r.fee_units) : null,
+    txHash: r.tx_hash ?? null,
     note: r.note ?? null,
     createdBy: r.created_by,
     createdAt: seconds(r.created_at)!,
@@ -197,7 +233,7 @@ export class BusinessTreasuryService {
     const isOwner = info?.ownerUid === caller.uid;
     const otherApprover = await this.hasOtherApprover(ctx.canonicalId, caller.uid);
     const canTransfer = ctx.actions.includes('treasury.manage');
-    const canApprove = ctx.actions.includes('payroll.approve') || ctx.actions.includes('treasury.manage');
+    const canApprove = APPROVER_ROLES.has(ctx.role);
 
     return this.team.tx(async (c) => {
       const account = await this.ensureAccount(c, ctx.id);
@@ -381,7 +417,15 @@ export class BusinessTreasuryService {
   async createTransfer(
     caller: VerifiedCaller,
     businessId: string,
-    input: { kind: 'business_to_personal' | 'business_to_recipient'; units: string; clientId: string; recipientTag?: string | null; note?: string | null },
+    input: {
+      kind: 'business_to_personal' | 'business_to_recipient' | 'business_to_external';
+      units: string;
+      clientId: string;
+      recipientTag?: string | null;
+      network?: string | null;
+      destinationAddress?: string | null;
+      note?: string | null;
+    },
   ): Promise<TreasuryTransferView> {
     const ctx = await this.team.provision(caller, businessId);
     if (!ctx.actions.includes('treasury.manage')) {
@@ -403,6 +447,10 @@ export class BusinessTreasuryService {
     let recipientHandle: string | null = null;
     let recipientName: string | null = null;
     let destinationLabel: string;
+    let network: string | null = null;
+    let destinationAddress: string | null = null;
+    let executionRoute: string | null = null;
+    let maxFeeUnits = 0n;
 
     if (input.kind === 'business_to_personal') {
       const ownerProfile = await this.team.profile(caller.uid);
@@ -410,7 +458,7 @@ export class BusinessTreasuryService {
       recipientHandle = ownerProfile?.handle ?? null;
       recipientName = ownerProfile?.displayName ?? 'Personal account';
       destinationLabel = ownerProfile?.handle ? `Personal (@${ownerProfile.handle})` : 'Personal account';
-    } else {
+    } else if (input.kind === 'business_to_recipient') {
       const cleanTag = input.recipientTag?.normalize('NFKC').trim().replace(/^@/, '').toLowerCase() ?? '';
       if (!/^[a-z0-9_]{3,24}$/.test(cleanTag)) throw new BusinessError('INVALID_INPUT', 'Enter a valid Obiba @tag');
       const profile = await this.team.resolveHandle(cleanTag);
@@ -419,6 +467,18 @@ export class BusinessTreasuryService {
       recipientHandle = profile.handle;
       recipientName = profile.displayName;
       destinationLabel = profile.handle ? `${profile.displayName} (@${profile.handle})` : profile.displayName;
+    } else {
+      const checked = validateExternalPayout(input.network, input.destinationAddress);
+      if (!checked.ok) throw new BusinessError('INVALID_INPUT', checked.error);
+      if (units * 10n < checked.spec.minUnits7) {
+        throw new BusinessError('INVALID_INPUT', `Minimum payout for ${checked.spec.networkName} is $${Number(checked.spec.minUnits7) / 10_000_000}`);
+      }
+      network = checked.spec.network;
+      destinationAddress = checked.address;
+      executionRoute = checked.spec.route === 'starknet_withdrawal' ? 'starknet_direct' : checked.spec.route === 'stellar_withdrawal' ? 'direct' : 'intents';
+      maxFeeUnits = maxFeeUnits6For(units, network);
+      const shortAddr = destinationAddress.length > 14 ? `${destinationAddress.slice(0, 6)}…${destinationAddress.slice(-4)}` : destinationAddress;
+      destinationLabel = `${checked.spec.networkName} (${shortAddr})`;
     }
 
     const members = await this.team.membersOf(ctx.canonicalId);
@@ -426,6 +486,7 @@ export class BusinessTreasuryService {
     const otherApprover = otherApprovers.length > 0;
     const needsApproval = otherApprover || !isOwner;
     const sourceLabel = `${ctx.name} Treasury`;
+    const reserveUnits = units + maxFeeUnits;
 
     const view = await this.team.tx(async (c) => {
       const account = await this.ensureAccount(c, ctx.id);
@@ -433,9 +494,21 @@ export class BusinessTreasuryService {
         'SELECT * FROM business_treasury_transfers WHERE business_id = $1 AND client_id = $2',
         [ctx.id, clientId],
       );
-      if (existing.rows[0]) return toView(existing.rows[0]);
+      if (existing.rows[0]) {
+        const prior = existing.rows[0];
+        if (
+          prior.kind !== input.kind ||
+          String(prior.units) !== units.toString() ||
+          (prior.recipient_uid ?? null) !== recipientUid ||
+          (prior.network ?? null) !== network ||
+          (prior.destination_address ?? null) !== destinationAddress
+        ) {
+          throw new BusinessError('CONFLICT', 'That transfer reference was already used for different details');
+        }
+        return toView(prior);
+      }
 
-      if (account.available < units) {
+      if (account.available < reserveUnits) {
         throw new BusinessError('INSUFFICIENT_FUNDS', 'Not enough available balance in the business treasury');
       }
 
@@ -449,19 +522,23 @@ export class BusinessTreasuryService {
         units: units.toString(),
         recipientUid,
         destinationLabel,
+        network,
+        destinationAddress,
+        maxFeeUnits: maxFeeUnits.toString(),
       });
 
       await c.query(
         'UPDATE business_treasury_accounts SET available_units = available_units - $2, reserved_units = reserved_units + $2, updated_at = to_timestamp($3) WHERE business_id = $1',
-        [ctx.id, units.toString(), now],
+        [ctx.id, reserveUnits.toString(), now],
       );
 
       const { rows } = await c.query(
         `INSERT INTO business_treasury_transfers (
           id, business_id, client_id, kind, direction, asset, units, state, instruction_hash,
-          source_label, destination_label, recipient_uid, recipient_handle, recipient_name, note,
+          source_label, destination_label, recipient_uid, recipient_handle, recipient_name,
+          network, destination_address, execution_route, max_fee_units, note,
           created_by, created_at, completed_at
-        ) VALUES ($1,$2,$3,$4,'out',$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,to_timestamp($16),$17)
+        ) VALUES ($1,$2,$3,$4,'out',$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,to_timestamp($20),$21)
         RETURNING *`,
         [
           id,
@@ -477,6 +554,10 @@ export class BusinessTreasuryService {
           recipientUid,
           recipientHandle,
           recipientName,
+          network,
+          destinationAddress,
+          executionRoute,
+          maxFeeUnits.toString(),
           note,
           caller.uid,
           now,
@@ -516,7 +597,7 @@ export class BusinessTreasuryService {
   ): Promise<TreasuryTransferView> {
     if (!UUID.test(transferId)) throw new BusinessError('NOT_FOUND', 'Transfer not found');
     const ctx = await this.team.provision(caller, businessId);
-    const canApprove = ctx.actions.includes('payroll.approve') || ctx.actions.includes('treasury.manage');
+    const canApprove = APPROVER_ROLES.has(ctx.role);
     if (!canApprove) {
       await this.team.audit(this.team.db, ctx.id, caller.uid, 'denied:treasury.approve');
       throw forbidden();
@@ -532,10 +613,24 @@ export class BusinessTreasuryService {
       if (!row) throw new BusinessError('NOT_FOUND', 'Transfer not found');
       if (row.state !== 'pending_approval') throw new BusinessError('NOT_PENDING', 'This transfer is no longer awaiting approval');
       if (row.created_by === caller.uid) throw new BusinessError('SELF_APPROVAL', 'Someone else must approve a transfer you created');
-      if (row.instruction_hash !== instructionHash) throw new BusinessError('STALE_REVIEW', 'Review the latest transfer details before deciding');
+      const recomputed = transferInstructionHash({
+        businessId: String(row.business_id),
+        kind: row.kind,
+        asset: String(row.asset),
+        units: String(row.units),
+        recipientUid: row.recipient_uid ? String(row.recipient_uid) : null,
+        destinationLabel: String(row.destination_label),
+        network: row.network ? String(row.network) : null,
+        destinationAddress: row.destination_address ? String(row.destination_address) : null,
+        maxFeeUnits: String(row.max_fee_units ?? '0'),
+      });
+      if (row.instruction_hash !== instructionHash || recomputed !== row.instruction_hash) {
+        throw new BusinessError('STALE_REVIEW', 'Review the latest transfer details before deciding');
+      }
 
       const now = this.team.now();
       const units = String(row.units);
+      const reserveUnits = (BigInt(row.units) + BigInt(row.max_fee_units ?? '0')).toString();
 
       if (decision === 'APPROVED') {
         const updated = await c.query(
@@ -565,7 +660,7 @@ export class BusinessTreasuryService {
 
       await c.query(
         'UPDATE business_treasury_accounts SET reserved_units = reserved_units - $2, available_units = available_units + $2, updated_at = to_timestamp($3) WHERE business_id = $1',
-        [ctx.id, units, now],
+        [ctx.id, reserveUnits, now],
       );
       const updated = await c.query(
         `UPDATE business_treasury_transfers
@@ -596,18 +691,57 @@ export class BusinessTreasuryService {
 
   async settleProcessingTransfers(limit = 20, minAgeSeconds = 30): Promise<number> {
     const { rows } = await this.team.db.query(
-      `SELECT id FROM business_treasury_transfers
-        WHERE state = 'processing' AND kind IN ('business_to_personal', 'business_to_recipient')
-          AND coalesce(decided_at, created_at) <= to_timestamp($2)
+      `SELECT id, kind FROM business_treasury_transfers
+        WHERE state = 'processing' AND (
+          (kind IN ('business_to_personal', 'business_to_recipient') AND coalesce(decided_at, created_at) <= to_timestamp($2))
+          OR kind = 'business_to_external'
+        )
         ORDER BY created_at LIMIT $1`,
       [Math.min(Math.max(limit, 1), 100), this.team.now() - Math.max(minAgeSeconds, 0)],
     );
     let done = 0;
     for (const r of rows) {
-      const view = await this.payOut(String(r.id)).catch(() => null);
+      const view = r.kind === 'business_to_external'
+        ? await this.reconcileExternalPayout(String(r.id)).catch(() => null)
+        : await this.payOut(String(r.id)).catch(() => null);
       if (view && view.state !== 'processing') done++;
     }
     return done;
+  }
+
+  private async reconcileExternalPayout(transferId: string): Promise<TreasuryTransferView | null> {
+    if (!this.team.funding.treasuryExternalPayoutStatus) return null;
+    const status = await this.team.funding.treasuryExternalPayoutStatus(transferId);
+    if (!status) {
+      return this.payOut(transferId);
+    }
+    if (status.status === 'SENDING') {
+      if (status.txHash || status.actualFeeUnits !== null) {
+        await this.team.db.query(
+          `UPDATE business_treasury_transfers
+              SET tx_hash = coalesce($2, tx_hash),
+                  fee_units = coalesce($3::numeric, fee_units),
+                  execution_route = coalesce($4, execution_route)
+            WHERE id = $1 AND state = 'processing'`,
+          [transferId, status.txHash, status.actualFeeUnits, status.executionRoute],
+        );
+      }
+      return null;
+    }
+    if (status.status === 'COMPLETED') {
+      return this.closeExternalPayout(transferId, {
+        state: 'completed',
+        txHash: status.txHash,
+        actualFeeUnits: status.actualFeeUnits !== null ? BigInt(status.actualFeeUnits) : 0n,
+        executionRoute: status.executionRoute,
+      });
+    }
+    return this.closeExternalPayout(transferId, {
+      state: 'failed',
+      failureReason: PAYOUT_FAILURES[status.failure ?? ''] ?? status.failure ?? PAYOUT_FAILURES.FAILED!,
+      refundedUnits: status.refundedUnits !== null ? BigInt(status.refundedUnits) : null,
+      executionRoute: status.executionRoute,
+    });
   }
 
   private async payOut(transferId: string): Promise<TreasuryTransferView> {
@@ -618,6 +752,31 @@ export class BusinessTreasuryService {
     const row = rows[0];
     if (!row) throw new BusinessError('NOT_FOUND', 'Transfer not found');
     if (row.state !== 'processing') return toView(row);
+    if (row.kind === 'business_to_external') {
+      if (!this.team.funding.openTreasuryExternalPayout || !row.canonical_id || !row.destination_address || !row.network) {
+        return this.closeExternalPayout(transferId, { state: 'failed', failureReason: PAYOUT_FAILURES.FAILED!, refundedUnits: null });
+      }
+      let status: string;
+      try {
+        status = await this.team.funding.openTreasuryExternalPayout({
+          transferId,
+          businessId: String(row.canonical_id),
+          units: String(row.units),
+          destination: String(row.destination_address),
+          network: String(row.network),
+          maxFeeUnits: String(row.max_fee_units ?? '0'),
+        });
+      } catch {
+        return toView(row);
+      }
+      if (status === 'OK' || status === 'RAIL_BUSY') return toView(row);
+      const view = await this.closeExternalPayout(transferId, {
+        state: 'failed',
+        failureReason: PAYOUT_FAILURES[status] ?? PAYOUT_FAILURES.FAILED!,
+        refundedUnits: null,
+      });
+      throw new BusinessError('TRANSFER_FAILED', view.failureReason ?? PAYOUT_FAILURES.FAILED!);
+    }
     let status = 'RECIPIENT_UNAVAILABLE';
     if (row.recipient_uid && row.canonical_id) {
       try {
@@ -629,6 +788,72 @@ export class BusinessTreasuryService {
     const view = await this.closePayout(transferId, status === 'OK' ? null : PAYOUT_FAILURES[status] ?? PAYOUT_FAILURES.FAILED!);
     if (view.state === 'failed') throw new BusinessError(status === 'RECIPIENT_UNAVAILABLE' ? 'RECIPIENT_UNAVAILABLE' : 'TRANSFER_FAILED', view.failureReason ?? PAYOUT_FAILURES.FAILED!);
     return view;
+  }
+
+  private async closeExternalPayout(
+    transferId: string,
+    outcome:
+      | { state: 'completed'; txHash: string | null; actualFeeUnits: bigint; executionRoute?: string }
+      | { state: 'failed'; failureReason: string; refundedUnits: bigint | null; executionRoute?: string },
+  ): Promise<TreasuryTransferView> {
+    return this.team.tx(async (c) => {
+      const { rows } = await c.query(
+        'SELECT t.*, b.name AS business_name FROM business_treasury_transfers t JOIN businesses b ON b.id = t.business_id WHERE t.id = $1 FOR UPDATE OF t',
+        [transferId],
+      );
+      const row = rows[0];
+      if (!row || row.state !== 'processing') return toView(row);
+      const now = this.team.now();
+      const baseUnits = BigInt(row.units);
+      const maxFee = BigInt(row.max_fee_units ?? '0');
+      const reserved = baseUnits + maxFee;
+      if (outcome.state === 'failed') {
+        const creditBack = outcome.refundedUnits !== null
+          ? (outcome.refundedUnits > reserved ? reserved : outcome.refundedUnits < 0n ? 0n : outcome.refundedUnits)
+          : reserved;
+        await c.query(
+          'UPDATE business_treasury_accounts SET reserved_units = reserved_units - $2, available_units = available_units + $3, updated_at = to_timestamp($4) WHERE business_id = $1 AND reserved_units >= $2',
+          [row.business_id, reserved.toString(), creditBack.toString(), now],
+        );
+        const updated = await c.query(
+          `UPDATE business_treasury_transfers
+              SET state = 'failed', failure_reason = $2, execution_route = coalesce($3, execution_route)
+            WHERE id = $1 RETURNING *`,
+          [transferId, outcome.failureReason, outcome.executionRoute ?? null],
+        );
+        await this.team.audit(c, row.business_id, String(row.created_by), 'treasury.transfer.failed', transferId);
+        return toView(updated.rows[0]);
+      }
+      const spentFee = outcome.actualFeeUnits < 0n ? 0n : outcome.actualFeeUnits > maxFee ? maxFee : outcome.actualFeeUnits;
+      const unusedFee = maxFee - spentFee;
+      await c.query(
+        'UPDATE business_treasury_accounts SET reserved_units = reserved_units - $2, available_units = available_units + $3, updated_at = to_timestamp($4) WHERE business_id = $1 AND reserved_units >= $2',
+        [row.business_id, reserved.toString(), unusedFee.toString(), now],
+      );
+      const updated = await c.query(
+        `UPDATE business_treasury_transfers
+            SET state = 'completed', tx_hash = coalesce($2, tx_hash), fee_units = $3,
+                execution_route = coalesce($4, execution_route), completed_at = to_timestamp($5)
+          WHERE id = $1 RETURNING *`,
+        [transferId, outcome.txHash, spentFee.toString(), outcome.executionRoute ?? null, now],
+      );
+      await this.team.audit(c, row.business_id, String(row.created_by), 'treasury.transfer.completed', transferId);
+      await queueEmail(
+        c,
+        emailJob('TREASURY_TRANSFER_DECIDED', { uid: String(row.created_by) }, `confidential:treasury:${transferId}:completed`, {
+          businessName: String(row.business_name).slice(0, 80),
+          units: String(row.units),
+          decimals: TREASURY_DECIMALS,
+          currency: TREASURY_ASSET,
+          destination: String(row.destination_label).slice(0, 80),
+          transferId,
+          decision: 'COMPLETED',
+          at: new Date(now * 1000).toISOString(),
+        }),
+        now,
+      );
+      return toView(updated.rows[0]);
+    });
   }
 
   private async closePayout(transferId: string, failure: string | null): Promise<TreasuryTransferView> {

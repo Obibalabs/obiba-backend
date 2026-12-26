@@ -10,7 +10,7 @@ import {
   type DepositAccountKind,
   type IncomingDepositFeed,
 } from '@obiba/intents';
-import { depositScanner } from '@obiba/starknet-service';
+import { businessDepositScanner, depositScanner } from '@obiba/starknet-service';
 import { APP_CONFIG, type AppConfig } from '../config';
 import { appError } from '../errors';
 import { PG_POOL, PRIVATE_BALANCES } from '../infra/tokens';
@@ -206,6 +206,34 @@ export class ReceiveResolver {
     };
   }
 
+  private async businessStarknetRoute(c: PoolClient): Promise<ReceiveRoute | null> {
+    const chain = this.starknet.config;
+    if (!this.starknet.enabled || !chain) return null;
+    const custody = this.config.STARKNET_FUNDER_ADDRESS
+      ?? (await c.query<{ account: string }>('select account from ops.starknet_funder_status where id = 1').catch(() => ({ rows: [] }))).rows[0]?.account
+      ?? null;
+    if (!custody) return null;
+    const live = (await c.query<{ ok: boolean }>('select ops.deposit_route_live($1, $2) as ok', [businessDepositScanner(chain.chainId), DEPOSIT_WATCH_SECONDS])).rows[0]?.ok === true;
+    return {
+      ...this.starknetNetwork,
+      routeId: null,
+      adapter: 'starknet_direct',
+      chain: 'starknet',
+      assetSymbol: chain.asset.symbol,
+      assetIssuer: chain.asset.address,
+      assetDecimals: chain.asset.decimals,
+      attribution: 'CONTRACT_REFERENCE',
+      address: null,
+      memo: null,
+      memoType: null,
+      minAmount: '0.01',
+      available: live,
+      unavailableReason: live ? null : 'Not available right now.',
+      creditsAccountId: null,
+      creditsAccountLabel: 'Business Treasury',
+    };
+  }
+
   @Query(() => ReceiveOptions)
   @RateLimit('quote')
   async receiveOptions(
@@ -273,6 +301,9 @@ export class ReceiveResolver {
 
       if (kind === 'PERSONAL') {
         const starknet = await this.starknetRoute(c, uid);
+        if (starknet) routes.push(starknet);
+      } else {
+        const starknet = await this.businessStarknetRoute(c);
         if (starknet) routes.push(starknet);
       }
 

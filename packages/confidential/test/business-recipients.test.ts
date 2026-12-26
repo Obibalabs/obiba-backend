@@ -47,7 +47,8 @@ it('classifies mixed inputs and detects duplicate tags', async () => {
 
 it.each([
   [{ ...external, wallet: '0x123' }, 'Enter a valid Stellar wallet address'],
-  [{ ...external, network: 'ethereum' }, 'Unsupported network'],
+  [{ ...external, network: 'dogecoin' }, 'Unsupported network'],
+  [{ ...external, network: 'ethereum' }, 'Ethereum is not available in this environment'],
   [{ ...external, asset: 'XLM' }, 'Unsupported asset'],
 ])('validates wallets, networks and assets', async (input, error) => {
   expect((await recipients.preview(caller('owner'), business, [input]))[0]!.error).toBe(error);
@@ -71,7 +72,7 @@ it('enforces Business isolation on preview and save', async () => {
   await expect(recipients.save(caller('outsider'), business, [external], true)).rejects.toThrow('permission');
 });
 
-it('requires both maker and checker approval of external public payouts and preserves the route on failure', async () => {
+it('lets the owner approve their own payroll unless two approvals are set, and preserves the route on failure', async () => {
   const internal = (await team.provision(caller('owner'), business)).id;
   const treasury = Keypair.random().publicKey();
   await dbs.confidential.query('UPDATE businesses SET treasury_account = $2 WHERE id = $1', [internal, treasury]);
@@ -86,8 +87,10 @@ it('requires both maker and checker approval of external public payouts and pres
   await expect(payroll.prepare(caller('owner'), internal, '2030-01', [{ ...lines[0]!, expectedAccount: Keypair.random().publicKey() }], true)).rejects.toThrow('recipient changed');
   const run = await payroll.prepare(caller('owner'), internal, '2030-01', lines, true);
   await expect(payroll.decide(caller('checker'), internal, run.runId, 'APPROVED', run.instructionHash)).rejects.toThrow('Confirm the public payroll payouts');
+  await dbs.confidential.query('UPDATE businesses SET payroll_approvals = 2 WHERE id = $1', [internal]);
   await expect(payroll.decide(caller('owner'), internal, run.runId, 'APPROVED', run.instructionHash, true)).rejects.toThrow('Someone else');
-  await payroll.decide(caller('checker'), internal, run.runId, 'APPROVED', run.instructionHash, true);
+  await dbs.confidential.query('UPDATE businesses SET payroll_approvals = 1 WHERE id = $1', [internal]);
+  await payroll.decide(caller('owner'), internal, run.runId, 'APPROVED', run.instructionHash, true);
   expect(await payroll.execute(run.runId)).toBe('executing');
   expect(prove).not.toHaveBeenCalled();
   expect(provePublic).toHaveBeenCalledWith(expect.objectContaining({ recipients: [external.wallet], units: [25_000_000n] }));

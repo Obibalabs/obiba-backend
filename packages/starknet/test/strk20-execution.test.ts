@@ -1,3 +1,4 @@
+import { realBusiness } from './business-fixture';
 import { randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
 import { constants, ec, hash, Signer } from 'starknet';
@@ -162,7 +163,7 @@ describePg('STRK20 PostgreSQL reservations', () => {
     business = randomUUID();
     for (const [id, uid, businessId, accountClass, addr] of [
       [alice, 'alice', null, 'PERSONAL', '0x55'], [bob, 'bob', null, 'PERSONAL', '0x56'],
-      [business, 'alice', randomUUID(), 'BUSINESS', '0x57'],
+      [business, 'alice', await realBusiness(admin), 'BUSINESS', '0x57'],
     ]) {
       await admin.query(`insert into starknet.accounts(id,owner_uid,business_id,account_class,smart_account_address,stark_public_key,
         asset_contract,gateway_contract,ledger_contract,passkey_enabled,can_receive,status,public_balance_units)

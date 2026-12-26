@@ -319,6 +319,7 @@ export class Strk20SavingsProvider implements ConfidentialSavingsProvider {
       unavailableReason,
     });
     if (!this.live()) return route(false, 'not_configured');
+    if (process.env.STRK20_PAYROLL_ENABLED !== 'true') return route(false, 'provider_unavailable');
     if (!ctx.businessId) return route(false, 'business_unknown');
     if (!recipient.uid) return route(false, 'recipient_unknown');
     const found = await withUserTx(this.pool, ctx.uid, async (client) => {

@@ -103,9 +103,14 @@ afterAll(async () => {
 });
 
 describe('sender privacy decides payment privacy', () => {
-  test('a business is confidential from creation and that never changes', async () => {
+  test('a business is confidential from creation and can change it later without touching past payrolls', async () => {
     expect((await q('select privacy_mode from businesses where id = $1', [business]))[0].privacy_mode).toBe('confidential');
-    await expect(dbs.confidential.query("update businesses set privacy_mode = 'public' where id = $1", [business])).rejects.toThrow('payment privacy is permanent');
+    const prepared = await payroll(new FakeProver()).prepare(caller(MAKER), business, nextPeriod());
+    await dbs.confidential.query("update businesses set privacy_mode = 'public' where id = $1", [business]);
+    expect((await q('select privacy_mode from businesses where id = $1', [business]))[0].privacy_mode).toBe('public');
+    expect((await q('select privacy from payroll_runs where id = $1', [prepared.runId]))[0].privacy).toBe('confidential');
+    expect(await q('select distinct privacy from payroll_items where run_id = $1', [prepared.runId])).toEqual([{ privacy: 'confidential' }]);
+    await dbs.confidential.query("update businesses set privacy_mode = 'confidential' where id = $1", [business]);
     await expect(dbs.confidential.query("update businesses set name = 'Kova Audio Ltd' where id = $1", [business])).resolves.toBeDefined();
     await dbs.confidential.query("update businesses set name = 'Kova Audio' where id = $1", [business]);
   });
@@ -166,38 +171,38 @@ describe('the database holds the decision', () => {
     await expect(dbs.confidential.query(
       "insert into payroll_items (run_id, employee_id, uid, account, units, state, privacy, route, recipient_kind, asset, verified_at) values ($1, $2, $3, $4, 1, 'pending', 'public', 'near_public', 'obiba_account', 'USDC', now())",
       [prepared.runId, employees[KOFI], KOFI, 'kofi.near'],
-    )).rejects.toThrow('payroll_items_supported_route');
+    )).rejects.toThrow('payroll_items_run_privacy');
     const publicRun = randomUUID();
     await dbs.confidential.query("insert into payroll_runs (id, business_id, period, state, instruction_hash, payees, prepared_by, prepared_at, privacy) values ($1, $2, '2030-01', 'pending_approval', $3, 1, $4, now(), 'public')", [publicRun, business, 'a'.repeat(64), MAKER]);
     await expect(dbs.confidential.query(
       "insert into payroll_items (run_id, employee_id, uid, account, units, state, privacy, route, recipient_kind, asset, verified_at) values ($1, $2, $3, $4, 1, 'pending', 'confidential', 'stellar_confidential', 'obiba_account', 'USDC', now())",
       [publicRun, employees[KOFI], KOFI, AMA_ACCT],
     )).rejects.toThrow('payroll_items_run_privacy');
+    await expect(dbs.confidential.query(
+      "insert into payroll_items (run_id, employee_id, uid, account, units, state, privacy, route, recipient_kind, asset, verified_at) values ($1, $2, $3, $4, 1, 'pending', 'public', 'near_public', 'obiba_account', 'USDC', now())",
+      [publicRun, employees[KOFI], KOFI, 'kofi.near'],
+    )).rejects.toThrow('payroll_items_supported_route');
     await p.decide(caller(CHECKER), business, prepared.runId, 'REJECTED', prepared.instructionHash);
   });
 
-  test('a privacy change forced past the triggers is caught at approval and at execution', async () => {
+  test('a privacy change after preparing is caught at approval and at execution', async () => {
     const p = payroll(new FakeProver());
     const prepared = await p.prepare(caller(MAKER), business, nextPeriod());
-    await withoutTrigger('businesses', 'businesses_privacy_mode_permanent', async () => {
-      await dbs.confidential.query("update businesses set privacy_mode = 'public' where id = $1", [business]);
-      try {
-        await expect(p.decide(caller(CHECKER), business, prepared.runId, 'APPROVED', prepared.instructionHash)).rejects.toThrow('Something went wrong (error code 4202)');
-      } finally {
-        await dbs.confidential.query("update businesses set privacy_mode = 'confidential' where id = $1", [business]);
-      }
-    });
+    await dbs.confidential.query("update businesses set privacy_mode = 'public' where id = $1", [business]);
+    try {
+      await expect(p.decide(caller(CHECKER), business, prepared.runId, 'APPROVED', prepared.instructionHash)).rejects.toThrow('Something went wrong (error code 4202)');
+    } finally {
+      await dbs.confidential.query("update businesses set privacy_mode = 'confidential' where id = $1", [business]);
+    }
     expect(alerts.fired.filter((a) => a.rule === 'payroll_privacy_mismatch').map((a) => a.metrics.stage)).toContain('approve');
     await p.decide(caller(CHECKER), business, prepared.runId, 'APPROVED', prepared.instructionHash);
 
-    await withoutTrigger('businesses', 'businesses_privacy_mode_permanent', async () => {
-      await dbs.confidential.query("update businesses set privacy_mode = 'public' where id = $1", [business]);
-      try {
-        await expect(p.execute(prepared.runId)).resolves.toBe('blocked');
-      } finally {
-        await dbs.confidential.query("update businesses set privacy_mode = 'confidential' where id = $1", [business]);
-      }
-    });
+    await dbs.confidential.query("update businesses set privacy_mode = 'public' where id = $1", [business]);
+    try {
+      await expect(p.execute(prepared.runId)).resolves.toBe('blocked');
+    } finally {
+      await dbs.confidential.query("update businesses set privacy_mode = 'confidential' where id = $1", [business]);
+    }
     expect((await q('select state, blocked_reason from payroll_runs where id = $1', [prepared.runId]))[0]).toEqual({ state: 'blocked', blocked_reason: 'privacy_mismatch' });
     expect(await relayed(prepared.runId)).toEqual([]);
     expect(await q('select 1 from payroll_entitlements where run_id = $1', [prepared.runId])).toEqual([]);

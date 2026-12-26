@@ -677,7 +677,7 @@ export class InvocationInput {
 export enum WithdrawReason { CANCELLED = 'CANCELLED', REVOKED = 'REVOKED' }
 export enum Decision { APPROVED = 'APPROVED', REJECTED = 'REJECTED' }
 export enum ScheduleState { ACTIVE = 'ACTIVE', PAUSED = 'PAUSED' }
-export enum TreasuryTransferKind { BUSINESS_TO_PERSONAL = 'BUSINESS_TO_PERSONAL', BUSINESS_TO_RECIPIENT = 'BUSINESS_TO_RECIPIENT' }
+export enum TreasuryTransferKind { BUSINESS_TO_PERSONAL = 'BUSINESS_TO_PERSONAL', BUSINESS_TO_RECIPIENT = 'BUSINESS_TO_RECIPIENT', BUSINESS_TO_EXTERNAL = 'BUSINESS_TO_EXTERNAL' }
 registerEnumType(WithdrawReason, { name: 'WithdrawReason' });
 registerEnumType(Decision, { name: 'Decision' });
 registerEnumType(ScheduleState, { name: 'ScheduleState' });
@@ -1024,6 +1024,12 @@ export class TreasuryTransfer {
   @Field() destinationLabel!: string;
   @Field(() => String, { nullable: true }) recipientHandle!: string | null;
   @Field(() => String, { nullable: true }) recipientName!: string | null;
+  @Field(() => String, { nullable: true }) network!: string | null;
+  @Field(() => String, { nullable: true }) destinationAddress!: string | null;
+  @Field(() => String, { nullable: true }) executionRoute!: string | null;
+  @Field() maxFeeUnits!: string;
+  @Field(() => String, { nullable: true }) feeUnits!: string | null;
+  @Field(() => String, { nullable: true }) txHash!: string | null;
   @Field(() => String, { nullable: true }) note!: string | null;
   @Field(() => ID) createdBy!: string;
   @Field(() => Float) createdAt!: number;
@@ -1031,6 +1037,24 @@ export class TreasuryTransfer {
   @Field(() => Float, { nullable: true }) decidedAt!: number | null;
   @Field(() => Float, { nullable: true }) completedAt!: number | null;
   @Field(() => String, { nullable: true }) failureReason!: string | null;
+}
+
+@ObjectType()
+export class BusinessPayoutQuote {
+  @Field() available!: boolean;
+  @Field(() => String, { nullable: true }) unavailableReason!: string | null;
+  @Field() network!: string;
+  @Field() networkName!: string;
+  @Field() asset!: string;
+  @Field() destinationAddress!: string;
+  @Field() routeType!: string;
+  @Field() provider!: string;
+  @Field() amountUnits!: string;
+  @Field() feeUnits!: string;
+  @Field() maxFeeUnits!: string;
+  @Field() totalDebitUnits!: string;
+  @Field() expectedOutUnits!: string;
+  @Field(() => Int, { nullable: true }) estimatedSeconds!: number | null;
 }
 
 @ObjectType()

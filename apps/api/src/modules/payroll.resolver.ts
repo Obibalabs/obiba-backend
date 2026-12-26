@@ -1,32 +1,88 @@
-import { Inject } from '@nestjs/common';
+import { Inject, Optional } from '@nestjs/common';
 import { Args, Context, ID, Int, Mutation, Query, Resolver } from '@nestjs/graphql';
 import { GraphQLError } from 'graphql';
 import type Redis from 'ioredis';
 import type { Pool } from 'pg';
 import { withUserTx } from '@obiba/db';
 import { publishUserEvents } from '@obiba/domain';
-import { BusinessError, RelayRejected, type PayrollDesk, type VerifiedCaller } from '@obiba/confidential';
 import {
-  BusinessContact, BusinessContactInput, PaymentApproval, BusinessTreasury, MyPayroll, PayrollDraft, PayrollDraftLine, PayrollDraftRevision, PersonalContact, PersonalContactInput, RecipientInput, RecipientPreview, AcceptResult, AuditEntry, Decision, Employee, InvitationIssued, PayrollLineInput, PayrollRun, PayrollSchedule, PayrollScheduleInput, PayrollTerms,
+  BusinessError,
+  RelayRejected,
+  maxFeeUnits6For,
+  validateExternalPayout,
+  type PayrollDesk,
+  type VerifiedCaller,
+} from '@obiba/confidential';
+import {
+  OneClickClient,
+  OneClickError,
+  TidepoolCatalog,
+  quoteExactPayrollRoute,
+} from '@obiba/intents';
+import {
+  BusinessContact, BusinessContactInput, BusinessPayoutQuote, PaymentApproval, BusinessTreasury, MyPayroll, PayrollDraft, PayrollDraftLine, PayrollDraftRevision, PersonalContact, PersonalContactInput, RecipientInput, RecipientPreview, AcceptResult, AuditEntry, Decision, Employee, InvitationIssued, PayrollLineInput, PayrollRun, PayrollSchedule, PayrollScheduleInput, PayrollTerms,
   PreparedPayroll, PrivacyMode, ScheduleState, TreasuryTransfer, TreasuryTransferKind, WithdrawReason,
 } from '../graphql/types';
+import { APP_CONFIG, type AppConfig } from '../config';
 import { appError } from '../errors';
 import { AuditService } from '../infra/audit';
 import { PG_POOL, PRIVATE_BALANCES, REDIS } from '../infra/tokens';
 import { Approvals } from '../security/approvals';
-import { RateLimit } from '../security/decorators';
+import { RateLimit, RequireFreshSession } from '../security/decorators';
 import { identityOf, type ObibaRequest } from '../security/request';
+import { ONECLICK } from './deposits.resolver';
 import type { PrivateBalances } from './private-balance.resolver';
+
+const BUSINESS_ID_RE = /^[0-9a-f]{24}$/;
 
 @Resolver()
 export class PayrollResolver {
+  private readonly catalog: TidepoolCatalog | null;
+
   constructor(
     @Inject(PRIVATE_BALANCES) private readonly balances: PrivateBalances,
     @Inject(PG_POOL) private readonly pool: Pool,
     @Inject(REDIS) private readonly redis: Redis,
     private readonly audit: AuditService,
     private readonly approvals: Approvals,
-  ) {}
+    @Optional() @Inject(APP_CONFIG) private readonly config?: AppConfig,
+    @Optional() @Inject(ONECLICK) private readonly oneclick?: OneClickClient,
+  ) {
+    this.catalog = oneclick && config
+      ? new TidepoolCatalog(oneclick, {
+          destinationAssetId: '',
+          isTestnet: config.NEAR_NETWORK !== 'mainnet',
+          fallbackOrigins: [],
+          fallbackDestinations: [],
+        })
+      : null;
+  }
+
+  private async requireBusinessAction(req: ObibaRequest, businessId: string, actions: string[]): Promise<void> {
+    const { uid } = identityOf(req);
+    if (!BUSINESS_ID_RE.test(businessId)) throw appError('BAD_INPUT', 'businessId');
+    const ok = await withUserTx(this.pool, uid, async (c) => {
+      for (const action of actions) {
+        const res = await c.query<{ ok: boolean }>('select ops.business_can($1, $2, $3) as ok', [businessId, uid, action]);
+        if (res.rows[0]?.ok === true) return true;
+      }
+      return false;
+    }).catch(() => false);
+    if (!ok) throw appError('FORBIDDEN', 'businessId');
+  }
+
+  private async notifyBusinessMembers(req: ObibaRequest, businessId: string, id: string, status: string): Promise<void> {
+    const { uid } = identityOf(req);
+    if (!BUSINESS_ID_RE.test(businessId)) return;
+    const rows = await withUserTx(this.pool, uid, (c) =>
+      c.query<{ uid: string }>('select uid from ops.business_member_uids($1)', [businessId]),
+    ).catch(() => ({ rows: [{ uid }] }));
+    const targets = [...new Set([uid, ...rows.rows.map((r) => r.uid)])];
+    await publishUserEvents(
+      this.redis,
+      targets.map((u) => ({ uid: u, kind: 'balance' as const, id, status })),
+    ).catch(() => undefined);
+  }
 
   @Query(() => [PayrollDraft])
   async payrollDrafts(@Context('req') req: ObibaRequest, @Args('businessId', { type: () => ID }) businessId: string) {
@@ -36,6 +92,165 @@ export class PayrollResolver {
   @Query(() => BusinessTreasury)
   async businessTreasury(@Context('req') req: ObibaRequest, @Args('businessId', { type: () => ID }) businessId: string): Promise<BusinessTreasury> {
     return this.run(req, 'treasury_summary', (d, c) => d.businessTreasury(c, businessId));
+  }
+
+  @Query(() => BusinessPayoutQuote)
+  @RateLimit('quote')
+  async quoteBusinessPayout(
+    @Context('req') req: ObibaRequest,
+    @Args('businessId', { type: () => ID }) businessId: string,
+    @Args('network') network: string,
+    @Args('destinationAddress') destinationAddress: string,
+    @Args('units') rawUnits: string,
+    @Args('asset', { type: () => String, defaultValue: 'USDC' }) asset: string,
+  ): Promise<BusinessPayoutQuote> {
+    await this.requireBusinessAction(req, businessId, ['treasury.manage', 'business.view']);
+    if (asset.trim().toUpperCase() !== 'USDC') throw appError('BAD_INPUT', 'asset');
+    if (!/^[1-9]\d{0,38}$/.test(rawUnits.trim())) throw appError('BAD_INPUT', 'units');
+    const units = BigInt(rawUnits.trim());
+    const checked = validateExternalPayout(network, destinationAddress);
+    if (!checked.ok) {
+      throw new GraphQLError(checked.error, { extensions: { code: 'INVALID_INPUT' } });
+    }
+    const { spec, address } = checked;
+    const base = {
+      network: spec.network,
+      networkName: spec.networkName,
+      asset: 'USDC',
+      destinationAddress: address,
+      amountUnits: units.toString(),
+    };
+    if (units * 10n < spec.minUnits7) {
+      return {
+        ...base,
+        available: false,
+        unavailableReason: `Minimum payout for ${spec.networkName} is $${Number(spec.minUnits7) / 10_000_000}`,
+        routeType: spec.route === 'intents_withdrawal' ? 'routed' : 'direct',
+        provider: spec.route === 'starknet_withdrawal' ? 'starknet_direct' : spec.route === 'stellar_withdrawal' ? 'stellar_direct' : (this.config?.DEPOSIT_NETWORKS === 'tidepool' ? 'tidepool' : 'oneclick'),
+        feeUnits: '0',
+        maxFeeUnits: '0',
+        totalDebitUnits: units.toString(),
+        expectedOutUnits: units.toString(),
+        estimatedSeconds: null,
+      };
+    }
+    const { uid } = identityOf(req);
+    if (spec.route === 'starknet_withdrawal') {
+      const room = await withUserTx(this.pool, uid, async (c) =>
+        (await c.query<{ enabled: boolean; daily_left: string; liquidity_left: string }>('select enabled, daily_left, liquidity_left from ops.starknet_withdrawal_room()')).rows[0],
+      ).catch(() => null);
+      const ok = Boolean(room?.enabled && BigInt(room.daily_left) >= units && BigInt(room.liquidity_left) >= units);
+      return {
+        ...base,
+        available: ok,
+        unavailableReason: ok ? null : 'Starknet payout rail is temporarily unavailable for this amount.',
+        routeType: 'direct',
+        provider: 'starknet_direct',
+        feeUnits: '0',
+        maxFeeUnits: '0',
+        totalDebitUnits: units.toString(),
+        expectedOutUnits: units.toString(),
+        estimatedSeconds: 20,
+      };
+    }
+    if (spec.route === 'stellar_withdrawal') {
+      const room = await withUserTx(this.pool, uid, async (c) =>
+        (await c.query<{ enabled: boolean; daily_left: string; liquidity_left: string }>("select enabled, daily_left, liquidity_left from ops.stellar_withdrawal_room('direct')")).rows[0],
+      ).catch(() => null);
+      const ok = Boolean(room?.enabled && BigInt(room.daily_left) >= units && BigInt(room.liquidity_left) >= units);
+      return {
+        ...base,
+        available: ok,
+        unavailableReason: ok ? null : 'Stellar payout rail is temporarily unavailable for this amount.',
+        routeType: 'direct',
+        provider: 'stellar_direct',
+        feeUnits: '0',
+        maxFeeUnits: '0',
+        totalDebitUnits: units.toString(),
+        expectedOutUnits: units.toString(),
+        estimatedSeconds: 10,
+      };
+    }
+    const maxFeeUnits = maxFeeUnits6For(units, spec.network);
+    const totalMax = units + maxFeeUnits;
+    const provider = this.config?.DEPOSIT_NETWORKS === 'tidepool' ? 'tidepool' : 'oneclick';
+    const room = await withUserTx(this.pool, uid, async (c) => {
+      const r = (await c.query<{ enabled: boolean; daily_left: string; liquidity_left: string }>("select enabled, daily_left, liquidity_left from ops.stellar_withdrawal_room('intents')")).rows[0];
+      const f = (await c.query<{ account: string; route_asset: string | null }>('select account, route_asset from ops.stellar_funder_status where id = 1')).rows[0];
+      return { r, f };
+    }).catch(() => null);
+    if (!room?.r?.enabled || BigInt(room.r.daily_left) < totalMax || BigInt(room.r.liquidity_left) < totalMax || !room.f?.account || !this.oneclick || !this.catalog) {
+      return {
+        ...base,
+        available: false,
+        unavailableReason: 'Cross-chain routing is temporarily unavailable for this amount.',
+        routeType: 'routed',
+        provider,
+        feeUnits: maxFeeUnits.toString(),
+        maxFeeUnits: maxFeeUnits.toString(),
+        totalDebitUnits: totalMax.toString(),
+        expectedOutUnits: units.toString(),
+        estimatedSeconds: null,
+      };
+    }
+    const originAsset = this.config?.STELLAR_ROUTING_USDC_ASSET ?? room.f.route_asset;
+    const dests = await this.catalog.destinations().catch(() => []);
+    const dest = dests.find((d) => d.network.toLowerCase() === spec.network && (d.symbol ?? d.key.split('_')[0] ?? '').toUpperCase() === 'USDC');
+    if (!originAsset || !dest) {
+      return {
+        ...base,
+        available: false,
+        unavailableReason: `${spec.networkName} routing is not available right now.`,
+        routeType: 'routed',
+        provider,
+        feeUnits: maxFeeUnits.toString(),
+        maxFeeUnits: maxFeeUnits.toString(),
+        totalDebitUnits: totalMax.toString(),
+        expectedOutUnits: units.toString(),
+        estimatedSeconds: null,
+      };
+    }
+    try {
+      const quoted = await quoteExactPayrollRoute({
+        oneclick: this.oneclick,
+        originAsset,
+        destination: dest,
+        funderStellarAccount: room.f.account,
+        recipientAddress: address,
+        salaryUnits6: units,
+        maxFeeUnits6: maxFeeUnits,
+        quotePublicKey: this.config?.ONECLICK_QUOTE_PUBLIC_KEY,
+        appFeeBps: this.config?.ONECLICK_APP_FEE_BPS,
+        appFeeRecipient: this.config?.ONECLICK_FEE_RECIPIENT,
+        dry: true,
+      });
+      return {
+        ...base,
+        available: true,
+        unavailableReason: null,
+        routeType: 'routed',
+        provider,
+        feeUnits: quoted.feeUnits6.toString(),
+        maxFeeUnits: maxFeeUnits.toString(),
+        totalDebitUnits: (units + quoted.feeUnits6).toString(),
+        expectedOutUnits: quoted.expectedOutUnits,
+        estimatedSeconds: 120,
+      };
+    } catch (err) {
+      const reason = err instanceof OneClickError ? err.message : 'Unable to quote this route right now.';
+      return {
+        ...base,
+        available: false,
+        unavailableReason: reason,
+        routeType: 'routed',
+        provider,
+        feeUnits: maxFeeUnits.toString(),
+        maxFeeUnits: maxFeeUnits.toString(),
+        totalDebitUnits: totalMax.toString(),
+        expectedOutUnits: units.toString(),
+        estimatedSeconds: null,
+      };
+    }
   }
 
   @Query(() => [PersonalContact])
@@ -120,7 +335,9 @@ export class PayrollResolver {
     @Args('approvalJson', { type: () => String, nullable: true }) approvalJson: string | null,
   ): Promise<TreasuryTransfer> {
     await this.approvals.requirePayment(req, fundBinding(businessId, units, clientId, sourceAccountId), approvalJson ?? null, 'treasury.fund_approve');
-    return this.run(req, 'treasury_fund', (d, c) => d.fundBusinessTreasury(c, businessId, units, clientId, note, sourceAccountId));
+    const out = await this.run(req, 'treasury_fund', (d, c) => d.fundBusinessTreasury(c, businessId, units, clientId, note, sourceAccountId));
+    await this.notifyBusinessMembers(req, businessId, out.id, out.state);
+    return out;
   }
 
   @Mutation(() => PaymentApproval)
@@ -132,6 +349,7 @@ export class PayrollResolver {
     @Args('clientId') clientId: string,
     @Args('sourceAccountId', { type: () => ID, nullable: true }) sourceAccountId: string | null,
   ): Promise<PaymentApproval> {
+    await this.requireBusinessAction(req, businessId, ['treasury.manage']);
     return { optionsJson: await this.approvals.paymentOptions(req, fundBinding(businessId, units, clientId, sourceAccountId)) };
   }
 
@@ -144,8 +362,11 @@ export class PayrollResolver {
     @Args('units') units: string,
     @Args('clientId') clientId: string,
     @Args('recipientTag', { type: () => String, nullable: true }) recipientTag: string | null,
+    @Args('network', { type: () => String, nullable: true }) network?: string | null,
+    @Args('destinationAddress', { type: () => String, nullable: true }) destinationAddress?: string | null,
   ): Promise<PaymentApproval> {
-    return { optionsJson: await this.approvals.paymentOptions(req, transferBinding(businessId, kind, units, clientId, recipientTag)) };
+    await this.requireBusinessAction(req, businessId, ['treasury.manage']);
+    return { optionsJson: await this.approvals.paymentOptions(req, transferBinding(businessId, kind, units, clientId, recipientTag, network, destinationAddress)) };
   }
 
   @Mutation(() => PaymentApproval)
@@ -156,6 +377,7 @@ export class PayrollResolver {
     @Args('transferId', { type: () => ID }) transferId: string,
     @Args('instructionHash') instructionHash: string,
   ): Promise<PaymentApproval> {
+    await this.requireBusinessAction(req, businessId, ['treasury.manage', 'payroll.approve']);
     return { optionsJson: await this.approvals.paymentOptions(req, binding('treasury_decide', businessId, transferId, instructionHash)) };
   }
 
@@ -167,6 +389,7 @@ export class PayrollResolver {
     @Args('runId', { type: () => ID }) runId: string,
     @Args('instructionHash') instructionHash: string,
   ): Promise<PaymentApproval> {
+    await this.requireBusinessAction(req, businessId, ['payroll.approve']);
     return { optionsJson: await this.approvals.paymentOptions(req, binding('payroll_decide', businessId, runId, instructionHash)) };
   }
 
@@ -177,6 +400,7 @@ export class PayrollResolver {
     @Args('businessId', { type: () => ID }) businessId: string,
     @Args('scheduleHash') scheduleHash: string,
   ): Promise<PaymentApproval> {
+    await this.requireBusinessAction(req, businessId, ['payroll.approve']);
     return { optionsJson: await this.approvals.paymentOptions(req, binding('schedule_approve', businessId, scheduleHash)) };
   }
 
@@ -191,19 +415,21 @@ export class PayrollResolver {
     @Args('recipientTag', { type: () => String, nullable: true }) recipientTag: string | null,
     @Args('note', { type: () => String, nullable: true }) note: string | null,
     @Args('approvalJson', { type: () => String, nullable: true }) approvalJson: string | null,
+    @Args('network', { type: () => String, nullable: true }) network?: string | null,
+    @Args('destinationAddress', { type: () => String, nullable: true }) destinationAddress?: string | null,
   ): Promise<TreasuryTransfer> {
-    await this.approvals.requirePayment(req, transferBinding(businessId, kind, units, clientId, recipientTag), approvalJson ?? null, 'treasury.transfer_approve');
-    return this.run(req, 'treasury_transfer', (d, c) =>
-      d.createTreasuryTransfer(
-        c,
-        businessId,
-        kind === TreasuryTransferKind.BUSINESS_TO_PERSONAL ? 'business_to_personal' : 'business_to_recipient',
-        units,
-        clientId,
-        recipientTag,
-        note,
-      ),
+    await this.approvals.requirePayment(req, transferBinding(businessId, kind, units, clientId, recipientTag, network, destinationAddress), approvalJson ?? null, 'treasury.transfer_approve');
+    const internalKind =
+      kind === TreasuryTransferKind.BUSINESS_TO_PERSONAL
+        ? 'business_to_personal'
+        : kind === TreasuryTransferKind.BUSINESS_TO_EXTERNAL
+          ? 'business_to_external'
+          : 'business_to_recipient';
+    const out = await this.run(req, 'treasury_transfer', (d, c) =>
+      d.createTreasuryTransfer(c, businessId, internalKind, units, clientId, recipientTag, note, network, destinationAddress),
     );
+    await this.notifyBusinessMembers(req, businessId, out.id, out.state);
+    return out;
   }
 
   @Mutation(() => TreasuryTransfer)
@@ -219,7 +445,9 @@ export class PayrollResolver {
     if (decision === Decision.APPROVED) {
       await this.approvals.requirePayment(req, binding('treasury_decide', businessId, transferId, instructionHash), approvalJson ?? null, 'treasury.decide_approve');
     }
-    return this.run(req, 'treasury_decide', (d, c) => d.decideTreasuryTransfer(c, businessId, transferId, decision, instructionHash));
+    const out = await this.run(req, 'treasury_decide', (d, c) => d.decideTreasuryTransfer(c, businessId, transferId, decision, instructionHash));
+    await this.notifyBusinessMembers(req, businessId, out.id, out.state);
+    return out;
   }
 
   @Mutation(() => ID)
@@ -401,6 +629,7 @@ export class PayrollResolver {
   }
 
   @Mutation(() => Boolean)
+  @RequireFreshSession()
   @RateLimit('quote')
   async setTreasury(@Context('req') req: ObibaRequest, @Args('businessId', { type: () => ID }) businessId: string, @Args('account') account: string): Promise<boolean> {
     return this.run(req, 'treasury', (d, c) => d.setTreasury(c, businessId, account));
@@ -453,7 +682,9 @@ export class PayrollResolver {
     @Args('businessId', { type: () => ID }) businessId: string,
     @Args('runId', { type: () => ID }) runId: string,
   ): Promise<number> {
-    return this.run(req, 'cancel', (d, c) => d.cancel(c, businessId, runId));
+    const out = await this.run(req, 'cancel', (d, c) => d.cancel(c, businessId, runId));
+    await this.notifyBusinessMembers(req, businessId, runId, 'cancelled');
+    return out;
   }
 
   @Mutation(() => PayrollSchedule)
@@ -493,6 +724,7 @@ export class PayrollResolver {
   }
 
   @Mutation(() => PayrollTerms)
+  @RequireFreshSession()
   @RateLimit('quote')
   async setPayrollApprovals(
     @Context('req') req: ObibaRequest,
@@ -526,7 +758,9 @@ export class PayrollResolver {
     if (decision === Decision.APPROVED) {
       await this.approvals.requirePayment(req, binding('payroll_decide', businessId, runId, instructionHash), approvalJson ?? null, 'payroll.decide_approve');
     }
-    return this.run(req, 'decide', (d, c) => d.decide(c, businessId, runId, decision, instructionHash, externalApproved));
+    const out = await this.run(req, 'decide', (d, c) => d.decide(c, businessId, runId, decision, instructionHash, externalApproved));
+    await this.notifyBusinessMembers(req, businessId, runId, decision);
+    return out;
   }
 
   private async run<T>(req: ObibaRequest, action: string, fn: (desk: PayrollDesk, caller: VerifiedCaller) => Promise<T>): Promise<T> {
@@ -563,6 +797,17 @@ function fundBinding(businessId: string, units: string, clientId: string, source
   return binding('treasury_fund', businessId, units, clientId, sourceAccountId);
 }
 
-function transferBinding(businessId: string, kind: TreasuryTransferKind, units: string, clientId: string, recipientTag: string | null | undefined): string {
+function transferBinding(
+  businessId: string,
+  kind: TreasuryTransferKind,
+  units: string,
+  clientId: string,
+  recipientTag: string | null | undefined,
+  network?: string | null,
+  destinationAddress?: string | null,
+): string {
+  if (kind === TreasuryTransferKind.BUSINESS_TO_EXTERNAL) {
+    return binding('treasury_transfer', businessId, kind, units, clientId, network?.trim().toLowerCase(), destinationAddress?.trim());
+  }
   return binding('treasury_transfer', businessId, kind, units, clientId, recipientTag?.trim().replace(/^@/, '').toLowerCase());
 }

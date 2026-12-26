@@ -301,7 +301,7 @@ export class StellarWithdrawals {
       if (status === 'SUCCESS') {
         const targetNet = row.target?.network ?? row.network;
         let tx = this.pickDestinationTx(st.swapDetails?.destinationChainTxHashes, targetNet);
-        if (row.order_id) {
+        if (this.opts.verifiers) {
           const evidence = await this.verifyDelivery(row, (st.swapDetails?.destinationChainTxHashes ?? []).map((h) => h.hash));
           if (evidence.state === 'pending' && Date.now() - row.updated_at.getTime() <= (this.opts.routeStallSeconds ?? 21_600) * 1000) return false;
           if (evidence.state !== 'verified') {
@@ -363,7 +363,8 @@ export class StellarWithdrawals {
     if (!this.chain.routes.includes(row.route)) return this.fail(row, 'route_unavailable');
     if (!StrKey.isValidEd25519PublicKey(row.destination) || row.destination === this.chain.funder) return this.fail(row, 'invalid_destination');
     if (row.route === 'intents' && (!row.memo_id || !this.opts.intents)) return this.fail(row, 'route_unavailable');
-    if (row.order_id && row.route === 'intents' && !(Date.parse(row.target?.deadline ?? '') > Date.now() + 600_000)) return this.fail(row, 'quote_expired');
+    const deadlineBufferMs = row.order_id ? 600_000 : 120_000;
+    if (row.route === 'intents' && row.target?.deadline && !(Date.parse(row.target.deadline) > Date.now() + deadlineBufferMs)) return this.fail(row, 'quote_expired');
     const dest = await this.chain.holder(row.destination, row.route);
     if (!dest.exists) return this.fail(row, 'destination_missing');
     let maxNative: bigint | undefined;

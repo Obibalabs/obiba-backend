@@ -286,6 +286,7 @@ interface DepositPollRow {
   min_amount_out?: string | null;
   requires_shielding?: boolean;
   privacy_mode?: string | null;
+  business_id?: string | null;
 }
 
 const REFUND_STATES = new Set(['INCOMPLETE', 'REFUND_PENDING', 'REFUNDED']);
@@ -381,17 +382,33 @@ export class DepositPoller {
       return 'review';
     }
     if (!d.requires_shielding && (d.privacy_mode ?? 'public') === 'public') {
+      const bizId = d.business_id ?? null;
       await withTx(this.pool, async (c) => {
         await c.query(
           'select * from ops.credit_verified_stellar_public_deposit($1, $2, $3::numeric, $4::bigint, $5, $6)',
           [d.id, txHash, check.amount.toString(), check.ledger.toString(), recipient, d.destination_usdc_contract ?? `USDC:${issuer}`],
         );
-        await c.query("select ops.record_notification($1, 'DEPOSIT_CONFIRMED', $2, 'Deposit completed', 'Your funds have been added to your account.', '/activity', 'deposit', 'personal')", [d.uid, d.id]);
+        if (bizId) {
+          await c.query(
+            "select ops.record_notification($1, 'DEPOSIT_CONFIRMED', $2, 'Treasury deposit completed', 'Funds have been added to your Business Treasury.', $3, 'deposit', 'business')",
+            [d.uid, d.id, `/business/treasury?b=${encodeURIComponent(bizId)}`],
+          );
+        } else {
+          await c.query("select ops.record_notification($1, 'DEPOSIT_CONFIRMED', $2, 'Deposit completed', 'Your funds have been added to your account.', '/activity', 'deposit', 'personal')", [d.uid, d.id]);
+        }
       });
-      await publishUserEvents(this.publisher, [
-        { uid: d.uid, kind: 'deposit', id: d.id, status: 'CREDITED' },
-        { uid: d.uid, kind: 'notification', id: d.id, status: 'DEPOSIT_CONFIRMED' },
-      ]);
+      const uids = bizId
+        ? (await this.pool.query<{ uid: string }>('select uid from ops.worker_business_member_uids($1)', [bizId]).catch(() => ({ rows: [{ uid: d.uid }] }))).rows.map((r) => r.uid)
+        : [d.uid];
+      const targets = [...new Set([d.uid, ...uids])];
+      await publishUserEvents(
+        this.publisher,
+        targets.flatMap((u) => [
+          { uid: u, kind: 'deposit' as const, id: d.id, status: 'CREDITED' },
+          { uid: u, kind: 'balance' as const, id: d.id, status: 'CREDITED' },
+          ...(u === d.uid ? [{ uid: u, kind: 'notification' as const, id: d.id, status: 'DEPOSIT_CONFIRMED' }] : []),
+        ]),
+      );
       return 'credited';
     }
     await withTx(this.pool, async (c) => {
@@ -422,11 +439,11 @@ export class DepositPoller {
         `select id, uid, deposit_address, deposit_memo, status, tx_hashes, origin_asset, quote->'quote'->>'amountInFormatted' as amount_formatted,
                 source_chain_id::text, source_network, source_asset, refund_address, provider_status, check_failures,
                 destination_network, destination_chain, destination_address, destination_usdc_contract, destination_tx_hash,
-                min_amount_out::text, requires_shielding, privacy_mode, checkout_id,
+                min_amount_out::text, requires_shielding, privacy_mode, checkout_id, business_id,
                 updated_at < now() - make_interval(mins => $2) as stale,
                 coalesce(deadline, created_at + interval '1 hour') + make_interval(hours => $3) < now() as expired
-           from ops.deposits where status = any($1) and (next_check_at is null or next_check_at <= now())
-             or (status = 'EXPIRED' and (next_check_at is null or next_check_at <= now())
+           from ops.deposits where status = any($1) and coalesce(provider, '') <> 'starknet_direct' and (next_check_at is null or next_check_at <= now())
+             or (status = 'EXPIRED' and coalesce(provider, '') <> 'starknet_direct' and (next_check_at is null or next_check_at <= now())
                  and exists (select 1 from ops.evm_source_transfers t where t.deposit_id = ops.deposits.id and t.direction = 'in' and t.status = 'final')
                  and not exists (select 1 from ops.evm_source_transfers t where t.deposit_id = ops.deposits.id and t.direction = 'out' and t.status = 'final'))
           order by updated_at limit $4`,

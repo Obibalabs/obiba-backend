@@ -396,7 +396,19 @@ async function main(): Promise<void> {
           }
         }
       }
-      const payroll = new Payroll(team, submitter, prover, cfg.alerts, { now, token: cfg.token, batchSize: 8, maxUnits: 10n ** 12n, funding: payrollFunding() });
+      const confidentialRoutes = async (request: { businessId: string; callerUid: string; recipients: Array<{ reference: string; uid: string | null }> }) => {
+        const uids = request.recipients.map((r) => r.uid).filter((u): u is string => Boolean(u));
+        const active = uids.length
+          ? new Set(
+              (await db.query<{ uid: string }>("SELECT uid FROM personal_accounts WHERE uid = ANY($1::text[]) AND state = 'active'", [uids])).rows.map((r) => r.uid),
+            )
+          : new Set<string>();
+        return request.recipients.map((r) => {
+          if (r.uid && active.has(r.uid)) return { reference: r.reference, providerId: 'stellar-confidential', ready: true, reason: null };
+          return { reference: r.reference, providerId: null, ready: false, reason: 'recipient_setup' };
+        });
+      };
+      const payroll = new Payroll(team, submitter, prover, cfg.alerts, { now, token: cfg.token, batchSize: 8, maxUnits: 10n ** 12n, funding: payrollFunding(), confidentialRoutes });
       if (b.port !== null) {
         const port = b.port;
         const yoga = buildYoga({ verifier, team, payroll, relayer: submitter, operations: b.operations, allowArbitraryOperations: b.allowArbitrary, appOrigin: b.appOrigin, deviceReports: process.env.CONFIDENTIAL_DEVICE_REPORTS === '1' && process.env.NODE_ENV !== 'production' });
@@ -427,8 +439,7 @@ async function main(): Promise<void> {
       const scheduled = new ScheduledPayrolls(db, payroll, now, cfg.alerts);
       launch('business', cfg.pollMs * 30, () => scheduled.run());
       launch('business', cfg.pollMs * 5, async () => {
-        const { rows } = await db.query("SELECT id FROM payroll_runs WHERE state = 'approved' ORDER BY decided_at LIMIT 5");
-        for (const row of rows) await payroll.execute(row.id);
+        await payroll.executeDue();
         await payroll.reconcile();
       });
     }

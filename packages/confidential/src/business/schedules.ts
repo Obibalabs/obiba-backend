@@ -5,7 +5,7 @@ import type { AlertSink } from '../alerts';
 import { BusinessError } from './errors';
 import { queueEmail, type Queryable } from './handoff';
 import type { VerifiedCaller } from './identity';
-import { checkRule, todayIn, upcoming, type Frequency, type IntervalUnit, type ScheduleRule } from './schedule';
+import { addDays, checkRule, isDate, todayIn, upcoming, type Frequency, type IntervalUnit, type Occurrence, type ScheduleRule } from './schedule';
 import type { Team } from './team';
 
 const APPROVER_ROLES: BusinessRole[] = ['admin', 'payroll_maker', 'payroll_checker'];
@@ -157,6 +157,11 @@ function rule(row: Record<string, any>): ScheduleRule {
   };
 }
 
+function samePayDates(a: ScheduleRule, b: ScheduleRule): boolean {
+  return a.frequency === b.frequency && a.firstPayDate === b.firstPayDate && a.monthLast === b.monthLast &&
+    (a.intervalCount ?? null) === (b.intervalCount ?? null) && (a.intervalUnit ?? null) === (b.intervalUnit ?? null);
+}
+
 export class PayrollSchedules {
   private readonly token: string;
   private readonly policy?: ApprovalPolicyChecker;
@@ -271,7 +276,8 @@ export class PayrollSchedules {
       await this.team.require(c, businessId, caller, 'payroll.prepare');
       const business = await c.query('SELECT payroll_approvals FROM businesses WHERE id = $1 FOR UPDATE', [businessId]);
       const timezone = await this.timezone(c, businessId);
-      const problem = checkRule(r, this.today(timezone));
+      const today = this.today(timezone);
+      const problem = checkRule(r, (await this.continues(c, businessId, r, version, today)) ? addDays(r.firstPayDate, -r.prepareDays) : today);
       if (problem) throw new BusinessError('INVALID_SCHEDULE', PROBLEMS[problem]!, problem);
       const lines = await this.checkLines(c, businessId, input);
       const approvalCfg = await this.checkApprovals(c, businessId, input, caller.uid, Number(business.rows[0]?.payroll_approvals) >= 2);
@@ -328,6 +334,13 @@ export class PayrollSchedules {
       }
       return (await this.view(c, businessId))!;
     });
+  }
+
+  private async continues(c: PoolClient, businessId: string, r: ScheduleRule, version: number | null, today: string): Promise<boolean> {
+    if (version === null || !isDate(r.firstPayDate) || !Number.isInteger(r.prepareDays) || r.prepareDays < 0) return false;
+    const { rows } = await c.query(`SELECT ${COLUMNS} FROM payroll_schedules WHERE business_id = $1`, [businessId]);
+    if (!rows[0] || !samePayDates(rule(rows[0]), r)) return false;
+    return checkRule(r, addDays(r.firstPayDate, -r.prepareDays)) === null && upcoming(r, today, 1).length > 0;
   }
 
   private async checkApprovals(
@@ -453,14 +466,14 @@ export class PayrollSchedules {
         );
         const auditId = await this.team.audit(c, businessId, caller.uid, 'schedule.approved', reviewedHash);
         for (const uid of await this.team.recipients(c, businessId, ['admin'])) {
-          await queueEmail(c, emailJob('PAYROLL_DECIDED', { uid }, `confidential:schedule:${auditId}:approved:${uid}`, { businessName: name, runId: businessId, period: 'Standing payroll', decision: 'APPROVED' }), this.now());
+          await queueEmail(c, emailJob('PAYROLL_DECIDED', { uid }, `confidential:schedule:${auditId}:approved:${uid}`, { businessName: name, runId: businessId, period: 'Recurring', decision: 'APPROVED' }), this.now());
         }
       } else {
         await c.query('UPDATE payroll_schedules SET version = version + 1 WHERE business_id = $1 AND version = $2', [businessId, version]);
         const auditId = await this.team.audit(c, businessId, caller.uid, 'schedule.approval_recorded', reviewedHash);
         const done = new Set(recorded);
         for (const uid of [...allowedSet].filter((u) => !done.has(u))) {
-          await queueEmail(c, emailJob('PAYROLL_APPROVAL_REQUIRED', { uid }, `confidential:schedule:${auditId}:pending:${uid}`, { businessName: name, runId: businessId, period: 'Standing payroll', payees: lines.length }), this.now());
+          await queueEmail(c, emailJob('PAYROLL_APPROVAL_REQUIRED', { uid }, `confidential:schedule:${auditId}:pending:${uid}`, { businessName: name, runId: businessId, period: 'Recurring', payees: lines.length }), this.now());
         }
       }
       return (await this.view(c, businessId))!;
@@ -512,9 +525,17 @@ export interface SchedulePreparer {
     privacy: 'confidential' | 'public' | null,
   ): Promise<{ runId: string }>;
   notifyScheduledFailure?(businessId: string, payDate: string): Promise<void>;
+  verifyApprover?(businessId: string, uid: string): Promise<boolean>;
 }
 
+const CATCH_UP_DAYS = 3;
+const STALE_SECONDS = 300;
+const RETRY_SECONDS = 600;
+const RETRYABLE = new Set(['FAILED', 'ROUTE_UNAVAILABLE', 'RECIPIENT_NOT_READY', 'NO_PAYEES']);
+
 export class ScheduledPayrolls {
+  private readonly failing = new Set<string>();
+
   constructor(
     private readonly db: Pool,
     private readonly payroll: SchedulePreparer,
@@ -528,119 +549,166 @@ export class ScheduledPayrolls {
     );
     let prepared = 0;
     for (const row of rows) {
-      const r = rule(row);
-      const today = todayIn(row.timezone, new Date(this.now() * 1000));
-      const due = upcoming(r, today > r.firstPayDate ? today : r.firstPayDate, 2).filter((o) => o.prepareOn <= today);
-      for (const o of due) {
-        const otherOpen = await this.db.query(
-          "SELECT 1 FROM payroll_runs WHERE business_id = $1 AND scheduled = true AND state IN ('pending_approval', 'approved') AND pay_date >= $2::date AND pay_date < $3::date LIMIT 1",
-          [row.business_id, today, o.payDate],
-        );
-        if (otherOpen.rowCount) break;
-        let retryShortfall = false;
-        const claimed = await this.db.query(
-          "INSERT INTO payroll_schedule_runs (business_id, pay_date, outcome, at) VALUES ($1, $2, 'preparing', to_timestamp($3)) ON CONFLICT DO NOTHING",
-          [row.business_id, o.payDate, this.now()],
-        );
-        if (!claimed.rowCount) {
-          const prior = await this.db.query(
-            'SELECT sr.outcome, r.state AS run_state FROM payroll_schedule_runs sr LEFT JOIN payroll_runs r ON r.id = sr.run_id WHERE sr.business_id = $1 AND sr.pay_date = $2',
-            [row.business_id, o.payDate],
-          );
-          const prev = prior.rows[0];
-          if (prev?.outcome === 'INSUFFICIENT_FUNDS' && o.payDate >= today) {
-            const retried = await this.db.query(
-              `UPDATE payroll_schedule_runs sr
-                  SET outcome = 'preparing', at = to_timestamp($3)
-                WHERE sr.business_id = $1 AND sr.pay_date = $2 AND sr.outcome = 'INSUFFICIENT_FUNDS'
-                  AND EXISTS (SELECT 1 FROM business_treasury_accounts t WHERE t.business_id = $1 AND t.updated_at >= sr.at)`,
-              [row.business_id, o.payDate, this.now()],
-            );
-            if (!retried.rowCount) break;
-            retryShortfall = true;
-          } else {
-            const terminalToday = o.payDate === today && prev?.run_state && ['settled', 'failed', 'partially_failed', 'cancelled', 'rejected'].includes(prev.run_state);
-            if (terminalToday) continue;
-            break;
-          }
-        }
-        const settle = (outcome: string, runId: string | null) =>
-          this.db.query('UPDATE payroll_schedule_runs SET outcome = $3, run_id = $4, at = to_timestamp($5) WHERE business_id = $1 AND pay_date = $2', [row.business_id, o.payDate, outcome, runId, this.now()]);
-        const existing = await this.db.query(
-          "SELECT id FROM payroll_runs WHERE business_id = $1 AND pay_date = $2 AND state NOT IN ('rejected', 'cancelled') ORDER BY prepared_at DESC LIMIT 1",
-          [row.business_id, o.payDate],
-        );
-        if (existing.rows[0]) {
-          await settle('manual', existing.rows[0].id);
-          break;
-        }
-        const stored = (
-          await this.db.query(
-            'SELECT l.employee_id, l.units::text AS units, l.expected_account, e.state FROM payroll_schedule_lines l JOIN employees e ON e.id = l.employee_id WHERE l.business_id = $1 ORDER BY l.employee_id',
-            [row.business_id],
-          )
-        ).rows;
-        const requiredApprovals = Number(row.required_approvals ?? 1);
-        const approverUids: string[] = Array.isArray(row.approver_uids) ? (row.approver_uids as string[]) : [];
-        const recomputed = scheduleHash({
-          businessId: row.business_id,
-          rule: r,
-          lines: stored.map((l) => ({ employeeId: l.employee_id as string, units: l.units as string, expectedAccount: (l.expected_account as string | null) ?? null })),
-          privacy: (row.privacy as string | null) ?? null,
-          publicConfirmed: row.public_confirmed === true,
-          token: this.payroll.token,
-          requiredApprovals,
-          approverUids,
-        });
-        if (recomputed !== row.approved_hash) {
-          await settle('HASH_MISMATCH', null);
-          await this.alerts.fire({ rule: 'scheduled_payroll_hash_mismatch', severity: 'page', summary: 'Stored payroll schedule does not match the approved hash', metrics: {}, at: this.now() });
-          break;
-        }
-        if (requiredApprovals > 1 || approverUids.length > 0) {
-          const recorded = (
-            await this.db.query('SELECT approver_uid FROM payroll_schedule_approvals WHERE business_id = $1 AND schedule_hash = $2', [row.business_id, row.approved_hash])
-          ).rows.map((x) => x.approver_uid as string);
-          const allowed = approverUids.length > 0 ? new Set(approverUids) : null;
-          const valid = recorded.filter((uid) => (!allowed || allowed.has(uid)) &&
-            (uid !== row.updated_by || requiredApprovals === 1));
-          if (valid.length < requiredApprovals) {
-            await settle('APPROVAL_INVALID', null);
-            await this.alerts.fire({ rule: 'scheduled_payroll_approval_invalid', severity: 'page', summary: 'Stored payroll schedule does not meet required approvals', metrics: {}, at: this.now() });
-            break;
-          }
-        }
-        const lines = stored
-          .filter((l) => l.state === 'linked')
-          .map((l) => ({ employeeId: l.employee_id as string, units: l.units as string, expectedAccount: (l.expected_account as string | null) ?? null }));
-        if (!lines.length) {
-          await settle('NO_PAYEES', null);
-          break;
-        }
-        try {
-          const run = await this.payroll.prepareScheduled(
-            row.updated_by,
-            row.approved_by,
-            row.business_id,
-            o.payDate,
-            lines,
-            row.public_confirmed === true,
-            row.approved_public === true,
-            row.privacy ?? null,
-          );
-          await settle('approved', run.runId);
-          prepared += 1;
-        } catch (error) {
-          const code = error instanceof BusinessError ? error.code : 'FAILED';
-          await settle(code, null);
-          if (!retryShortfall) {
-            await this.payroll.notifyScheduledFailure?.(row.business_id, o.payDate);
-            await this.alerts.fire({ rule: 'scheduled_payroll_failed', severity: 'warn', summary: 'A scheduled payroll could not be paid automatically', metrics: { code }, at: this.now() });
-          }
-        }
-        break;
+      try {
+        prepared += await this.runBusiness(row);
+        this.failing.delete(row.business_id);
+      } catch {
+        if (this.failing.has(row.business_id)) continue;
+        this.failing.add(row.business_id);
+        await this.alerts.fire({ rule: 'scheduled_payroll_error', severity: 'page', summary: 'A payroll schedule could not be processed', metrics: {}, at: this.now() }).catch(() => undefined);
       }
     }
     return prepared;
+  }
+
+  private async runBusiness(row: Record<string, any>): Promise<number> {
+    const r = rule(row);
+    const localDay = (at: Date | number) => todayIn(row.timezone, new Date(at));
+    const today = localDay(this.now() * 1000);
+    const from = [r.firstPayDate, localDay(row.approved_at), localDay(row.updated_at), addDays(today, -CATCH_UP_DAYS)].sort().at(-1)!;
+    const due = [
+      ...upcoming(r, from, CATCH_UP_DAYS).filter((o) => o.payDate < today),
+      ...upcoming(r, today > r.firstPayDate ? today : r.firstPayDate, 2).filter((o) => o.prepareOn <= today),
+    ];
+    let prepared = 0;
+    for (const o of due) {
+      const step = await this.runOccurrence(row, r, o, today);
+      if (step === 'prepared') prepared += 1;
+      if (step !== 'next' && o.payDate >= today) break;
+    }
+    return prepared;
+  }
+
+  private async runOccurrence(row: Record<string, any>, r: ScheduleRule, o: Occurrence, today: string): Promise<'prepared' | 'next' | 'stop'> {
+    const otherOpen = await this.db.query(
+      "SELECT 1 FROM payroll_runs WHERE business_id = $1 AND scheduled = true AND state IN ('pending_approval', 'approved') AND pay_date >= $2::date AND pay_date < $3::date LIMIT 1",
+      [row.business_id, today, o.payDate],
+    );
+    if (otherOpen.rowCount) return 'stop';
+    let retrying = false;
+    let interruptedAt: number | null = null;
+    const claimed = await this.db.query(
+      "INSERT INTO payroll_schedule_runs (business_id, pay_date, outcome, at) VALUES ($1, $2, 'preparing', to_timestamp($3)) ON CONFLICT DO NOTHING",
+      [row.business_id, o.payDate, this.now()],
+    );
+    if (!claimed.rowCount) {
+      const prior = await this.db.query(
+        'SELECT sr.outcome, extract(epoch FROM sr.at)::bigint AS at, r.state AS run_state FROM payroll_schedule_runs sr LEFT JOIN payroll_runs r ON r.id = sr.run_id WHERE sr.business_id = $1 AND sr.pay_date = $2',
+        [row.business_id, o.payDate],
+      );
+      const prev = prior.rows[0];
+      if (prev?.outcome === 'INSUFFICIENT_FUNDS' && o.payDate >= today) {
+        const retried = await this.db.query(
+          `UPDATE payroll_schedule_runs sr
+              SET outcome = 'preparing', at = to_timestamp($3)
+            WHERE sr.business_id = $1 AND sr.pay_date = $2 AND sr.outcome = 'INSUFFICIENT_FUNDS'
+              AND EXISTS (SELECT 1 FROM business_treasury_accounts t WHERE t.business_id = $1 AND t.updated_at >= sr.at)`,
+          [row.business_id, o.payDate, this.now()],
+        );
+        if (!retried.rowCount) return 'stop';
+        retrying = true;
+      } else if (prev && this.canRetry(prev.outcome, Number(prev.at), o.payDate < today)) {
+        const reclaimed = await this.db.query(
+          `UPDATE payroll_schedule_runs SET outcome = 'preparing', at = to_timestamp($3)
+            WHERE business_id = $1 AND pay_date = $2 AND outcome = $4 AND at = to_timestamp($5)`,
+          [row.business_id, o.payDate, this.now(), prev.outcome, prev.at],
+        );
+        if (!reclaimed.rowCount) return 'stop';
+        retrying = prev.outcome !== 'preparing';
+        interruptedAt = prev.outcome === 'preparing' ? Number(prev.at) : null;
+      } else {
+        const terminalToday = o.payDate === today && prev?.run_state && ['settled', 'failed', 'partially_failed', 'cancelled', 'rejected'].includes(prev.run_state);
+        return terminalToday ? 'next' : 'stop';
+      }
+    }
+    const settle = (outcome: string, runId: string | null) =>
+      this.db.query('UPDATE payroll_schedule_runs SET outcome = $3, run_id = $4, at = to_timestamp($5) WHERE business_id = $1 AND pay_date = $2', [row.business_id, o.payDate, outcome, runId, this.now()]);
+    const existing = await this.db.query(
+      "SELECT id, scheduled, prepared_by, extract(epoch FROM prepared_at)::bigint AS prepared_at FROM payroll_runs WHERE business_id = $1 AND pay_date = $2 AND state NOT IN ('rejected', 'cancelled') ORDER BY prepared_at DESC LIMIT 1",
+      [row.business_id, o.payDate],
+    );
+    if (existing.rows[0]) {
+      const found = existing.rows[0];
+      const own = interruptedAt !== null && found.scheduled && found.prepared_by === row.updated_by && Number(found.prepared_at) >= interruptedAt;
+      await settle(own ? 'approved' : 'manual', found.id);
+      return 'stop';
+    }
+    const stored = (
+      await this.db.query(
+        'SELECT l.employee_id, l.units::text AS units, l.expected_account, e.state FROM payroll_schedule_lines l JOIN employees e ON e.id = l.employee_id WHERE l.business_id = $1 ORDER BY l.employee_id',
+        [row.business_id],
+      )
+    ).rows;
+    const requiredApprovals = Number(row.required_approvals ?? 1);
+    const approverUids: string[] = Array.isArray(row.approver_uids) ? (row.approver_uids as string[]) : [];
+    const recomputed = scheduleHash({
+      businessId: row.business_id,
+      rule: r,
+      lines: stored.map((l) => ({ employeeId: l.employee_id as string, units: l.units as string, expectedAccount: (l.expected_account as string | null) ?? null })),
+      privacy: (row.privacy as string | null) ?? null,
+      publicConfirmed: row.public_confirmed === true,
+      token: this.payroll.token,
+      requiredApprovals,
+      approverUids,
+    });
+    if (recomputed !== row.approved_hash) {
+      await settle('HASH_MISMATCH', null);
+      await this.alerts.fire({ rule: 'scheduled_payroll_hash_mismatch', severity: 'page', summary: 'Stored payroll schedule does not match the approved hash', metrics: {}, at: this.now() });
+      return 'stop';
+    }
+    if (requiredApprovals > 1 || approverUids.length > 0) {
+      const recorded = (
+        await this.db.query('SELECT approver_uid FROM payroll_schedule_approvals WHERE business_id = $1 AND schedule_hash = $2', [row.business_id, row.approved_hash])
+      ).rows.map((x) => x.approver_uid as string);
+      const allowed = approverUids.length > 0 ? new Set(approverUids) : null;
+      const candidates = recorded.filter((uid) => (!allowed || allowed.has(uid)) &&
+        (uid !== row.updated_by || requiredApprovals === 1));
+      const valid: string[] = [];
+      for (const uid of candidates) {
+        if (!this.payroll.verifyApprover || await this.payroll.verifyApprover(row.business_id, uid)) {
+          valid.push(uid);
+        }
+      }
+      if (valid.length < requiredApprovals) {
+        await settle('APPROVAL_INVALID', null);
+        await this.alerts.fire({ rule: 'scheduled_payroll_approval_invalid', severity: 'page', summary: 'Stored payroll schedule does not meet required approvals', metrics: {}, at: this.now() });
+        return 'stop';
+      }
+    }
+    const lines = stored
+      .filter((l) => l.state === 'linked')
+      .map((l) => ({ employeeId: l.employee_id as string, units: l.units as string, expectedAccount: (l.expected_account as string | null) ?? null }));
+    if (!lines.length) {
+      await settle('NO_PAYEES', null);
+      return 'stop';
+    }
+    try {
+      const run = await this.payroll.prepareScheduled(
+        row.updated_by,
+        row.approved_by,
+        row.business_id,
+        o.payDate,
+        lines,
+        row.public_confirmed === true,
+        row.approved_public === true,
+        row.privacy ?? null,
+      );
+      await settle('approved', run.runId);
+      return 'prepared';
+    } catch (error) {
+      const code = error instanceof BusinessError ? error.code : 'FAILED';
+      await settle(code, null);
+      if (!retrying) {
+        await this.payroll.notifyScheduledFailure?.(row.business_id, o.payDate);
+        await this.alerts.fire({ rule: 'scheduled_payroll_failed', severity: 'warn', summary: 'A scheduled payroll could not be paid automatically', metrics: { code }, at: this.now() });
+      }
+    }
+    return 'stop';
+  }
+
+  private canRetry(outcome: string, at: number, past: boolean): boolean {
+    const waited = this.now() - at;
+    if (outcome === 'preparing') return waited >= STALE_SECONDS;
+    return RETRYABLE.has(outcome) && (!past || outcome === 'FAILED') && waited >= RETRY_SECONDS;
   }
 }

@@ -356,6 +356,7 @@ export interface ExactPayrollQuoteInput {
   appFeeBps?: number;
   appFeeRecipient?: string;
   deadlineMs?: number;
+  dry?: boolean;
 }
 
 export interface ExactPayrollQuoteResult {
@@ -375,6 +376,7 @@ export async function quoteExactPayrollRoute(input: ExactPayrollQuoteInput): Pro
   const deadline = new Date(Date.now() + (input.deadlineMs ?? 15 * 60_000)).toISOString();
   const targetOutUnits = scaleUsdcUnits(input.salaryUnits6, input.destination.decimals);
   const maxInputUnits6 = input.salaryUnits6 + input.maxFeeUnits6;
+  const dry = input.dry === true;
 
   const baseAppFees =
     input.appFeeBps && input.appFeeBps > 0 && input.appFeeRecipient
@@ -382,7 +384,7 @@ export async function quoteExactPayrollRoute(input: ExactPayrollQuoteInput): Pro
       : {};
 
   const exactOutBody: QuoteRequest = {
-    dry: false,
+    dry,
     swapType: 'EXACT_OUTPUT',
     slippageTolerance: 100,
     originAsset: input.originAsset,
@@ -404,9 +406,32 @@ export async function quoteExactPayrollRoute(input: ExactPayrollQuoteInput): Pro
     res = await input.oneclick.quote(exactOutBody);
   } catch (err) {
     if (err instanceof OneClickError && err.code === 'ONECLICK_UNAVAILABLE') throw err;
-    const probeUnits6 = maxInputUnits6;
+    let probeUnits6 = maxInputUnits6;
+    try {
+      const dryProbe = await input.oneclick.quote({
+        ...exactOutBody,
+        dry: true,
+        swapType: 'EXACT_INPUT',
+        amount: (input.salaryUnits6 * 10n).toString(),
+      });
+      const dryMinOutStr = String(dryProbe.quote?.minAmountOut ?? '');
+      if (/^[1-9]\d{0,38}$/.test(dryMinOutStr)) {
+        const dryMinOut = BigInt(dryMinOutStr);
+        if (dryMinOut >= targetOutUnits) {
+          probeUnits6 = input.salaryUnits6;
+        } else {
+          const scaled = (input.salaryUnits6 * targetOutUnits + dryMinOut - 1n) / dryMinOut;
+          const cushion = (scaled * 50n + 9_999n) / 10_000n;
+          const needed = scaled + cushion;
+          probeUnits6 = needed < maxInputUnits6 ? needed : maxInputUnits6;
+        }
+      }
+    } catch {
+      probeUnits6 = maxInputUnits6;
+    }
     const fallbackBody: QuoteRequest = {
       ...exactOutBody,
+      dry,
       swapType: 'EXACT_INPUT',
       amount: (probeUnits6 * 10n).toString(),
     };
@@ -414,9 +439,11 @@ export async function quoteExactPayrollRoute(input: ExactPayrollQuoteInput): Pro
     res = await input.oneclick.quote(fallbackBody);
   }
 
-  const check = checkSignedQuote(res, usedBody, { signedAssetIds: [input.originAsset] }, quoteKey);
-  if (!check.ok) {
-    throw new OneClickError(`quote signature check failed: ${check.reason}`, 'ONECLICK_UNAVAILABLE');
+  if (!dry) {
+    const check = checkSignedQuote(res, usedBody, { signedAssetIds: [input.originAsset] }, quoteKey);
+    if (!check.ok) {
+      throw new OneClickError(`quote signature check failed: ${check.reason}`, 'ONECLICK_UNAVAILABLE');
+    }
   }
   const q = res.quote;
   const depositAddress = String(q.depositAddress ?? '');
@@ -427,13 +454,11 @@ export async function quoteExactPayrollRoute(input: ExactPayrollQuoteInput): Pro
   const quoteDeadline = String(q.deadline ?? deadline);
 
   if (
-    !stellarOk(depositAddress) ||
-    !/^[0-9]{1,20}$/.test(depositMemo) ||
+    (!dry && (!stellarOk(depositAddress) || !/^[0-9]{1,20}$/.test(depositMemo))) ||
     !/^[1-9]\d{0,38}$/.test(amountInStr) ||
     !/^[1-9]\d{0,38}$/.test(amountOutStr) ||
     !/^[1-9]\d{0,38}$/.test(minOutStr) ||
-    !Number.isFinite(Date.parse(quoteDeadline)) ||
-    Date.parse(quoteDeadline) <= Date.now()
+    (!dry && (!Number.isFinite(Date.parse(quoteDeadline)) || Date.parse(quoteDeadline) <= Date.now()))
   ) {
     throw new OneClickError('quote shape invalid', 'ONECLICK_UNAVAILABLE');
   }

@@ -513,8 +513,11 @@ export class ContactsService {
       const srcRows = await c.query('SELECT * FROM personal_contacts WHERE id = $1 AND owner_uid = $2', [personalContactId, caller.uid]);
       const src = srcRows.rows[0];
       if (!src) throw new BusinessError('NOT_FOUND', 'Personal contact not found');
-      if (src.kind === 'external_wallet' && src.network !== 'stellar-testnet') {
-        throw new BusinessError('INVALID_INPUT', 'Only Stellar testnet USDC external wallets can be added to a business directory');
+      if (src.kind === 'external_wallet') {
+        const checked = validateExternalPayout(src.network, src.wallet);
+        if (!checked.ok || (src.asset ?? 'USDC') !== 'USDC') {
+          throw new BusinessError('INVALID_INPUT', checked.ok ? 'Unsupported payout asset' : checked.error);
+        }
       }
 
       if (src.target_uid) {

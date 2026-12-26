@@ -35,14 +35,14 @@ async function bindDeposit(businessId: string | null): Promise<string> {
   return rows[0].id as string;
 }
 
-async function drawInto(businessId: string | null, depositId: string | null, amount = 300_000_000n): Promise<string> {
+async function drawInto(businessId: string | null, depositId: string | null, amount = 300_000_000n, txHash = '0xb' + randomUUID().replace(/-/g, '') + randomUUID().replace(/-/g, '').slice(0, 31), expected = 'CONFIRMED'): Promise<string> {
   const operationId = randomUUID();
   await dbs.liveAdmin.query(
     `insert into starknet.operations (id, account_id, owner_uid, account_class, idempotency_key, onchain_op_id, operation_type,
        asset_contract, public_amount_units, destination_address, call_payload, status, tx_hash)
      values ($1, $2, $3, 'PERSONAL', $4, $5, 'PUBLIC_TRANSFER', '0x4001', $6, $7, '[]'::jsonb, 'CONFIRMED', $8)`,
     [operationId, starknetAccountId, OWNER, 'network-draw:' + operationId, '0x' + operationId.replace(/-/g, ''),
-      amount.toString(), CUSTODY, '0x' + 'b'.repeat(63) + '3'],
+      amount.toString(), CUSTODY, txHash],
   );
   const drawId = randomUUID();
   const c = await dbs.liveAdmin.connect();
@@ -59,7 +59,7 @@ async function drawInto(businessId: string | null, depositId: string | null, amo
     c.release();
   }
   const settled = await dbs.liveAdmin.query('select * from ops.settle_network_draws(10)');
-  expect(settled.rows.some((row) => row.draw_id === drawId && row.state === 'CONFIRMED')).toBe(true);
+  expect(settled.rows.some((row) => row.draw_id === drawId && row.state === expected)).toBe(true);
   return drawId;
 }
 
@@ -143,4 +143,16 @@ it('refuses to bind a deposit to a business the owner cannot manage', async () =
   );
   const other = await canonicalBusiness(dbs.liveAdmin, 'uid-sn-other-owner', 'Other Shop');
   await expect(bindDeposit(other)).rejects.toThrow(/deposit_business_forbidden/);
+});
+
+it('sends a move that reuses a counted transaction to review without blocking the others', async () => {
+  const tx = '0xc' + 'd'.repeat(62);
+  const before = await units(personalRef);
+  await drawInto(null, null, 1_000_000n, tx);
+  const reused = await drawInto(null, null, 1_000_000n, tx, 'REVIEW');
+  await drawInto(null, null, 1_000_000n);
+  expect((await dbs.liveAdmin.query('select state, failure_code from ops.network_draws where draw_id = $1', [reused])).rows[0]).toEqual({
+    state: 'REVIEW', failure_code: 'chain_tx_already_claimed',
+  });
+  expect((await units(personalRef)) - before).toBe(2_000_000n);
 });

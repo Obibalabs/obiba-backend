@@ -88,6 +88,8 @@ export interface LiveDirectory {
   failTreasuryFunding(fundingId: string, reason: string): Promise<string>;
   pendingTreasuryFundings(limit: number, minAgeSeconds: number): Promise<PendingTreasuryFunding[]>;
   treasuryPayout(transferId: string, businessId: string, recipientUid: string, units: string): Promise<string>;
+  openTreasuryExternalPayout?(input: TreasuryExternalPayoutOpen): Promise<string>;
+  treasuryExternalPayoutStatus?(transferId: string): Promise<TreasuryExternalPayoutState | null>;
   openPayrollPayout(input: PayrollPayoutOpen): Promise<string>;
   setPayrollPayoutProvider(payoutId: string, providerId: string): Promise<string>;
   payrollPayoutStates(runId: string): Promise<PayrollPayoutState[]>;
@@ -109,6 +111,26 @@ export interface PayrollPayoutOpen {
   maxFeeUnits?: string;
 }
 
+export interface TreasuryExternalPayoutOpen {
+  transferId: string;
+  businessId: string;
+  units: string;
+  destination: string;
+  network: string;
+  maxFeeUnits: string;
+}
+
+export interface TreasuryExternalPayoutState {
+  status: 'SENDING' | 'COMPLETED' | 'FAILED';
+  executionRoute: 'direct' | 'starknet_direct' | 'intents';
+  txHash: string | null;
+  failure: string | null;
+  withdrawalState: string | null;
+  maxFeeUnits: string;
+  actualFeeUnits: string | null;
+  refundedUnits: string | null;
+}
+
 export interface PayrollPayoutState {
   payoutId: string;
   employeeId: string;
@@ -120,6 +142,7 @@ export interface PayrollPayoutState {
   withdrawalState: string | null;
   maxFeeUnits?: string | null;
   actualFeeUnits?: string | null;
+  refundedUnits?: string | null;
 }
 
 interface ProfileRow { uid: string; handle: string | null; display_name: string; active: boolean }
@@ -182,6 +205,30 @@ export class PgLiveDirectory implements LiveDirectory {
     return rows[0]?.status ?? 'INVALID';
   }
 
+  async openTreasuryExternalPayout(i: TreasuryExternalPayoutOpen): Promise<string> {
+    const { rows } = await this.live.query<{ s: string }>(
+      'select bridge.open_treasury_external_payout($1, $2, $3, $4, $5, $6) as s',
+      [i.transferId, i.businessId, i.units, i.destination, i.network, i.maxFeeUnits],
+    );
+    return rows[0]?.s ?? 'FAILED';
+  }
+
+  async treasuryExternalPayoutStatus(transferId: string): Promise<TreasuryExternalPayoutState | null> {
+    const { rows } = await this.live.query('select * from bridge.treasury_external_payout_status($1)', [transferId]);
+    const r = rows[0];
+    if (!r) return null;
+    return {
+      status: r.status,
+      executionRoute: r.execution_route,
+      txHash: r.tx_hash ?? null,
+      failure: r.failure ?? null,
+      withdrawalState: r.withdrawal_state ?? null,
+      maxFeeUnits: r.max_fee_units ?? '0',
+      actualFeeUnits: r.actual_fee_units ?? null,
+      refundedUnits: r.refunded_units ?? null,
+    };
+  }
+
   async openPayrollPayout(i: PayrollPayoutOpen): Promise<string> {
     const { rows } = await this.live.query<{ s: string }>(
       'select bridge.open_payroll_payout($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) as s',
@@ -204,6 +251,7 @@ export class PgLiveDirectory implements LiveDirectory {
       payoutId: r.payout_id, employeeId: r.employee_id, rail: r.rail, status: r.status, waitReason: r.wait_reason,
       failure: r.failure, txHash: r.tx_hash, withdrawalState: r.withdrawal_state,
       maxFeeUnits: r.max_fee_units ?? null, actualFeeUnits: r.actual_fee_units ?? null,
+      refundedUnits: r.refunded_units ?? null,
     }));
   }
 

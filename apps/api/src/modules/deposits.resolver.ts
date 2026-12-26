@@ -1,10 +1,19 @@
 import { Inject, Optional } from '@nestjs/common';
 import { Args, Context, Field, ID, InputType, Int, Mutation, ObjectType, Query, Resolver } from '@nestjs/graphql';
 import type { Pool } from 'pg';
+import type Redis from 'ioredis';
 import { withUserTx } from '@obiba/db';
-import { isHexId } from '@obiba/domain';
-import { createHash } from 'node:crypto';
+import { isHexId, publishUserEvents } from '@obiba/domain';
+import { createHash, randomUUID } from 'node:crypto';
 import { BusinessError, type StellarWallets, type VerifiedCaller } from '@obiba/confidential';
+import {
+  buildBusinessDepositClaimTypedData,
+  businessDepositScanner,
+  hexEquals,
+  normalizeClaimSignature,
+  normalizeHex,
+  verifyBusinessDepositSignature,
+} from '@obiba/starknet-service';
 import { GraphQLError } from 'graphql';
 import { StellarDeposit, StellarTrustlineDraft } from '../graphql/types';
 import {
@@ -33,18 +42,21 @@ import {
 import { APP_CONFIG, explorerTxUrl, type AppConfig } from '../config';
 import { appError } from '../errors';
 import { AuditService } from '../infra/audit';
-import { PG_POOL, PRIVATE_BALANCES } from '../infra/tokens';
+import { PG_POOL, PRIVATE_BALANCES, REDIS } from '../infra/tokens';
 import { Public, RateLimit } from '../security/decorators';
 import { KillSwitch } from '../security/kill-switch';
 import { identityOf, type ObibaRequest } from '../security/request';
+import { DEPOSIT_WATCH_SECONDS } from './incoming/sources';
 import { FEE_BPS, QUOTE_SECONDS } from './commerce.resolver';
 import { activeAccount } from './payments.resolver';
 import type { PrivateBalances } from './private-balance.resolver';
+import { StarknetBackendService } from './starknet.service';
 import { amount } from './validation';
 import { QuoteFees, QuoteView, feesOf, quoteView } from './quotes';
 
 export const ONECLICK = Symbol('ONECLICK');
 const DEADLINE_MS = 60 * 60 * 1000;
+const EXACT_DEADLINE_MS = 24 * 60 * 60 * 1000;
 const MAX_UNITS = 100_000n;
 
 @ObjectType()
@@ -183,6 +195,7 @@ export class DepositInstructions {
   @Field(() => String, { nullable: true }) shieldingTxHash!: string | null;
   @Field(() => String, { nullable: true }) confidentialSettlementRef!: string | null;
   @Field(() => String, { nullable: true }) shieldingError!: string | null;
+  @Field(() => String, { nullable: true }) claimTypedDataJson?: string | null;
 }
 
 @ObjectType()
@@ -202,10 +215,11 @@ interface DepositRow {
   deposit_memo: string | null;
   amount_in: string;
   min_amount_out: string;
-  quote: { quote?: Record<string, unknown> };
+  quote: { quote?: Record<string, unknown>; claimTypedData?: Record<string, unknown> };
   status: string;
   tx_hashes: { origin?: unknown; near?: unknown };
   created_at: Date;
+  deadline?: Date | null;
   source_network: string | null;
   source_chain_id: string | null;
   source_token: string | null;
@@ -232,10 +246,12 @@ interface DepositRow {
   confidential_settlement_ref?: string | null;
   shielding_error?: string | null;
   actual_settled_amount?: string | null;
+  source_address?: string | null;
+  provider?: string | null;
 }
 
-const DEPOSIT_SELECT = `select d.id, d.origin_asset, d.deposit_address, d.deposit_memo, d.amount_in, d.min_amount_out::text, d.quote, d.status, d.tx_hashes, d.created_at,
-  d.source_network, d.source_chain_id::text, d.source_token, d.destination_network, d.destination_address, d.refund_address, d.privacy_mode,
+const DEPOSIT_SELECT = `select d.id, d.origin_asset, d.deposit_address, d.deposit_memo, d.amount_in, d.min_amount_out::text, d.quote, d.status, d.tx_hashes, d.created_at, d.deadline,
+  d.source_network, d.source_chain_id::text, d.source_token, d.source_address, d.provider, d.destination_network, d.destination_address, d.refund_address, d.privacy_mode,
   d.destination_id, d.destination_chain, d.destination_adapter, d.destination_usdc_contract, d.destination_tx_hash,
   d.privacy_pool_id, d.requires_shielding, d.shielding_status, d.shielding_tx_hash, d.confidential_settlement_ref, d.shielding_error,
   d.actual_settled_amount::text as actual_settled_amount,
@@ -332,7 +348,7 @@ export function toDepositView(d: DepositRow, config: AppConfig, origin?: OriginA
     amountIn: d.amount_in,
     minAmountIn: String(d.quote?.quote?.minAmountIn ?? d.amount_in),
     minAmountOut: d.min_amount_out,
-    deadline: String(d.quote?.quote?.deadline ?? ''),
+    deadline: String(d.quote?.quote?.deadline ?? (d.deadline ? new Date(d.deadline).toISOString() : '')),
     timeEstimateSeconds: typeof d.quote?.quote?.timeEstimate === 'number' ? d.quote.quote.timeEstimate : null,
     status: d.status,
     originTxHashes: hashes(d.tx_hashes?.origin),
@@ -364,6 +380,7 @@ export function toDepositView(d: DepositRow, config: AppConfig, origin?: OriginA
     shieldingTxHash: d.shielding_tx_hash ?? null,
     confidentialSettlementRef: d.confidential_settlement_ref ?? null,
     shieldingError: d.shielding_error ?? null,
+    claimTypedDataJson: d.provider === 'starknet_direct' && d.quote?.claimTypedData ? JSON.stringify(d.quote.claimTypedData) : null,
   };
 }
 
@@ -409,6 +426,8 @@ export class DepositsResolver {
     @Inject(ONECLICK) private readonly oneclick: OneClickClient,
     private readonly audit: AuditService,
     @Optional() @Inject(PRIVATE_BALANCES) private readonly privateBalances?: PrivateBalances | null,
+    @Optional() @Inject(StarknetBackendService) private readonly starknet?: StarknetBackendService | null,
+    @Optional() @Inject(REDIS) private readonly redis?: Redis | null,
   ) {
     this.staticOrigins = depositOrigins(config);
     this.origins = new Map(this.staticOrigins.map((o) => [o.key, o]));
@@ -504,11 +523,11 @@ export class DepositsResolver {
     return null;
   }
 
-  private async accountContext(uid: string): Promise<AccountDestinationContext> {
-    const confidentialAccount = await this.resolveConfidentialStellarAccount(uid);
+  private async accountContext(uid: string, forcePublic = false): Promise<AccountDestinationContext> {
+    const confidentialAccount = forcePublic ? null : await this.resolveConfidentialStellarAccount(uid);
     return withUserTx(this.pool, uid, async (c) => {
-      const modeRow = (await c.query<{ privacy_mode: string }>('select privacy_mode from identity.users where uid = $1', [uid])).rows[0];
-      const privacyMode = modeRow?.privacy_mode === 'confidential' ? 'confidential' : 'public';
+      const modeRow = forcePublic ? null : (await c.query<{ privacy_mode: string }>('select privacy_mode from identity.users where uid = $1', [uid])).rows[0];
+      const privacyMode = !forcePublic && modeRow?.privacy_mode === 'confidential' ? 'confidential' : 'public';
       let nearAccountId: string | null = null;
       try {
         nearAccountId = await activeAccount(c, uid);
@@ -622,8 +641,9 @@ export class DepositsResolver {
     uid: string,
     destinationId?: string | null,
     settlementNetwork?: string | null,
+    forcePublic = false,
   ): Promise<{ destination: DestinationPoolDescriptor; accountId: string | null }> {
-    const ctx = await this.accountContext(uid);
+    const ctx = await this.accountContext(uid, forcePublic);
     try {
       const route = resolveSettlementRoute(this.registry, {
         asset: 'USDC',
@@ -664,7 +684,8 @@ export class DepositsResolver {
     const refund = rawRefund ?? (dry ? this.dryRefundPlaceholder(origin) : null);
     if (!refund || !validRefundAddress(origin.chain, refund)) throw appError('BAD_INPUT', 'refundAddress');
     const units = amount(input.amount, origin.decimals, MAX_UNITS * 10n ** BigInt(origin.decimals));
-    const { destination, accountId } = await this.resolveDestination(uid, input.destinationId, input.settlementNetwork);
+    const forcePublic = Boolean(input.businessId || input.personalAccountId);
+    const { destination, accountId } = await this.resolveDestination(uid, input.destinationId, input.settlementNetwork, forcePublic);
     if (!destination.routingAssetId || !destination.settlementRecipient) throw appError('BAD_INPUT', 'destinationId');
     if (origin.assetId === destination.routingAssetId) throw appError('BAD_INPUT', 'origin');
     const body: QuoteRequest = {
@@ -1072,6 +1093,7 @@ export class DepositsResolver {
   }
 
   private async syncLiveDeposit(uid: string, row: DepositRow): Promise<DepositRow> {
+    if (row.provider === 'starknet_direct') return row;
     if (!ACTIVE_SYNC_STATES.has(row.status)) return row;
     try {
       const st = await this.oneclick.status(row.deposit_address, row.deposit_memo);
@@ -1205,6 +1227,239 @@ export class DepositsResolver {
     return toDepositView(synced, this.config, origin);
   }
 
+  @Mutation(() => DepositInstructions)
+  @RateLimit('money', 'money_daily')
+  @KillSwitch('deposits')
+  async startBusinessStarknetDeposit(
+    @Context('req') req: ObibaRequest,
+    @Args('businessId', { type: () => ID }) businessId: string,
+    @Args('amount') rawAmount: string,
+    @Args('senderAddress') senderAddress: string,
+    @Args('clientRequestId', { type: () => String, nullable: true }) clientRequestId: string | null,
+  ): Promise<DepositInstructions> {
+    const { uid } = identityOf(req);
+    if (!BUSINESS_ID.test(businessId)) throw appError('BAD_INPUT', 'businessId');
+    if (clientRequestId !== null && !UUID.test(clientRequestId)) throw appError('BAD_INPUT', 'clientRequestId');
+    if (!this.starknet?.enabled || !this.starknet.config) throw appError('SERVICE_PAUSED');
+    const s = this.starknet.requireEnabled();
+    const units = amount(rawAmount, s.config.asset.decimals, MAX_UNITS * 10n ** BigInt(s.config.asset.decimals));
+    const trimmedSender = senderAddress?.trim() ?? '';
+    if (!trimmedSender || !/^0x[0-9a-fA-F]{1,64}$/.test(trimmedSender)) {
+      throw appError('BAD_INPUT', 'senderAddress');
+    }
+    const normalizedSender = normalizeHex(trimmedSender);
+    if (!normalizedSender || normalizedSender === '0x0') {
+      throw appError('BAD_INPUT', 'senderAddress');
+    }
+    if (clientRequestId !== null) {
+      const prior = await this.existing(uid, clientRequestId);
+      if (prior && (prior.businessId ?? null) !== businessId) throw appError('CONFLICT');
+      if (prior) return prior;
+    }
+    const net = this.config.NEAR_NETWORK === 'mainnet' ? 'starknet' : 'starknet-sepolia';
+    const usdcContract = normalizeHex(s.config.asset.address);
+    const custody = await withUserTx(this.pool, uid, async (c) => {
+      const allowed = (await c.query<{ ok: boolean }>("select ops.business_can($1, $2, 'treasury.manage') as ok", [businessId, uid])).rows[0]?.ok === true;
+      if (!allowed) throw appError('FORBIDDEN', 'businessId');
+      const raw = this.config.STARKNET_FUNDER_ADDRESS
+        ?? (await c.query<{ account: string }>('select account from ops.starknet_funder_status where id = 1')).rows[0]?.account
+        ?? null;
+      if (!raw) throw appError('SERVICE_PAUSED');
+      const destAddr = normalizeHex(raw);
+      if (hexEquals(normalizedSender, destAddr)) throw appError('BAD_INPUT', 'senderAddress');
+      const ownAccount = await c.query<{ ok: number }>(
+        'select 1 as ok from starknet.accounts where smart_account_address = $1 limit 1',
+        [normalizedSender],
+      );
+      if (ownAccount.rows.length > 0) throw appError('BAD_INPUT', 'senderAddress');
+      return destAddr;
+    });
+    const openedBlock = await s.chain.getBlockNumber().catch(() => null);
+    if (openedBlock === null || !Number.isSafeInteger(openedBlock) || openedBlock <= 0) {
+      throw appError('SERVICE_PAUSED');
+    }
+    const depositId = randomUUID();
+    const deadlineMs = Date.now() + DEADLINE_MS;
+    const expiresAtUnix = Math.floor(deadlineMs / 1000);
+    const deadline = new Date(deadlineMs).toISOString();
+    const claimTypedData = buildBusinessDepositClaimTypedData({
+      chainId: s.config.chainId,
+      depositId,
+      businessId,
+      senderAddress: normalizedSender,
+      recipientAddress: custody,
+      assetAddress: usdcContract,
+      expectedAmountUnits: units.toString(),
+      expiresAtUnix,
+    });
+    const row = await withUserTx(this.pool, uid, async (c) => {
+      await c.query(
+        `insert into ops.deposits(
+           id, uid, account_id, origin_asset, deposit_address, deposit_memo, amount_in, min_amount_out, correlation_id, quote, status,
+           provider, privacy_mode, source_network, source_chain_id, source_token, source_asset, source_address, token_decimals, refund_address,
+           destination_network, destination_asset, destination_address, destination_id, destination_chain, destination_adapter, destination_usdc_contract,
+           requires_shielding, shielding_status, min_amount_in, expected_amount_out, fees, quote_verified_at, deadline, client_request_id, business_id, opened_block_height
+         ) values (
+           $1, $2, null, $3, $4, null, $5::text, $5::text::numeric, null, $6::jsonb, 'AWAITING_DEPOSIT',
+           'starknet_direct', 'public', $7, null, $8, $9, $10, $11, $10,
+           $7, $9, $4, $12, 'starknet', 'starknet_direct', $8,
+           false, 'NOT_REQUIRED', $5::text::numeric, $5::text::numeric, '{"appFeeBps":0}'::jsonb, now(), $13, $14, $15, $16
+         )`,
+        [
+          depositId,
+          uid,
+          'USDC_STARKNET',
+          custody,
+          units.toString(),
+          JSON.stringify({ direct: true, startBlock: openedBlock, expiresAtUnix, chainId: s.config.chainId, network: net, usdcContract, claimTypedData }),
+          net,
+          usdcContract,
+          `USDC:${usdcContract}`,
+          normalizedSender,
+          s.config.asset.decimals,
+          `${net}:usdc:public`,
+          deadline,
+          clientRequestId,
+          businessId,
+          openedBlock,
+        ],
+      );
+      await c.query(
+        "insert into ops.deposit_events(deposit_id, uid, to_status, source, reference, details) values ($1, $2, 'AWAITING_DEPOSIT', 'api', null, $3)",
+        [depositId, uid, JSON.stringify({ origin_kind: 'starknet_direct_business', business_id: businessId, opened_block_height: openedBlock, sender: normalizedSender })],
+      );
+      await this.audit.record({ actor: uid, action: 'deposit.start_starknet_business', target: depositId, outcome: 'ALLOWED', requestId: req.requestId }, c);
+      return (await c.query<DepositRow>(`${DEPOSIT_SELECT} where d.id = $1`, [depositId])).rows[0]!;
+    });
+    return toDepositView(row, this.config, undefined);
+  }
+
+  @Mutation(() => DepositInstructions)
+  @RateLimit('money', 'money_daily')
+  @KillSwitch('deposits')
+  async startBusinessAddressDeposit(
+    @Context('req') req: ObibaRequest,
+    @Args('businessId', { type: () => ID }) businessId: string,
+    @Args('amount') rawAmount: string,
+    @Args('clientRequestId', { type: () => ID }) clientRequestId: string,
+  ): Promise<DepositInstructions> {
+    const { uid } = identityOf(req);
+    if (!BUSINESS_ID.test(businessId)) throw appError('BAD_INPUT', 'businessId');
+    if (!UUID.test(clientRequestId)) throw appError('BAD_INPUT', 'clientRequestId');
+    if (!/^\d{1,9}(\.\d{1,2})?$/.test(rawAmount.trim())) throw appError('BAD_INPUT', 'amount');
+    if (!this.starknet?.enabled || !this.starknet.config) throw appError('SERVICE_PAUSED');
+    const s = this.starknet.requireEnabled();
+    const base = amount(rawAmount.trim(), s.config.asset.decimals, MAX_UNITS * 10n ** BigInt(s.config.asset.decimals));
+    const prior = await this.existing(uid, clientRequestId);
+    if (prior && (prior.businessId ?? null) !== businessId) throw appError('CONFLICT');
+    if (prior) return prior;
+    const net = this.config.NEAR_NETWORK === 'mainnet' ? 'starknet' : 'starknet-sepolia';
+    const usdcContract = normalizeHex(s.config.asset.address);
+    const openedBlock = await s.chain.getBlockNumber().catch(() => null);
+    if (openedBlock === null || !Number.isSafeInteger(openedBlock) || openedBlock <= 0) throw appError('SERVICE_PAUSED');
+    const depositId = randomUUID();
+    const deadline = new Date(Date.now() + EXACT_DEADLINE_MS).toISOString();
+    const row = await withUserTx(this.pool, uid, async (c) => {
+      const allowed = (await c.query<{ ok: boolean }>("select ops.business_can($1, $2, 'treasury.manage') as ok", [businessId, uid])).rows[0]?.ok === true;
+      if (!allowed) throw appError('FORBIDDEN', 'businessId');
+      const live = (await c.query<{ ok: boolean }>('select ops.deposit_route_live($1, $2) as ok', [businessDepositScanner(s.config.chainId), DEPOSIT_WATCH_SECONDS])).rows[0]?.ok === true;
+      const raw = (await c.query<{ account: string }>('select account from ops.starknet_funder_status where id = 1')).rows[0]?.account ?? null;
+      if (!live || !raw) throw appError('SERVICE_PAUSED');
+      const custody = normalizeHex(raw);
+      const units = (await c.query<{ units: string | null }>('select ops.reserve_exact_deposit_units($1, $2::numeric)::text as units', [businessId, base.toString()])).rows[0]?.units;
+      if (!units) throw appError('RATE_LIMITED');
+      await c.query(
+        `insert into ops.deposits(
+           id, uid, account_id, origin_asset, deposit_address, deposit_memo, amount_in, min_amount_out, correlation_id, quote, status,
+           provider, claim_mode, privacy_mode, source_network, source_token, source_asset, token_decimals,
+           destination_network, destination_asset, destination_address, destination_id, destination_chain, destination_adapter, destination_usdc_contract,
+           requires_shielding, shielding_status, min_amount_in, expected_amount_out, fees, quote_verified_at, deadline, client_request_id, business_id, opened_block_height
+         ) values (
+           $1, $2, null, 'USDC_STARKNET', $3, null, $4::text, $4::text::numeric, null, $5::jsonb, 'AWAITING_DEPOSIT',
+           'starknet_direct', 'EXACT_AMOUNT', 'public', $6, $7, $8, $9,
+           $6, $8, $3, $10, 'starknet', 'starknet_direct', $7,
+           false, 'NOT_REQUIRED', $4::text::numeric, $4::text::numeric, '{"appFeeBps":0}'::jsonb, now(), $11, $12, $13, $14
+         )`,
+        [depositId, uid, custody, units, JSON.stringify({ direct: true, exactAmount: true, startBlock: openedBlock, chainId: s.config.chainId, network: net, usdcContract }),
+          net, usdcContract, `USDC:${usdcContract}`, s.config.asset.decimals, `${net}:usdc:public`, deadline, clientRequestId, businessId, openedBlock],
+      );
+      await c.query(
+        "insert into ops.deposit_events(deposit_id, uid, to_status, source, reference, details) values ($1, $2, 'AWAITING_DEPOSIT', 'api', null, $3)",
+        [depositId, uid, JSON.stringify({ origin_kind: 'starknet_exact_business', business_id: businessId, opened_block_height: openedBlock })],
+      );
+      await this.audit.record({ actor: uid, action: 'deposit.start_address_business', target: depositId, outcome: 'ALLOWED', requestId: req.requestId }, c);
+      return (await c.query<DepositRow>(`${DEPOSIT_SELECT} where d.id = $1`, [depositId])).rows[0]!;
+    });
+    return toDepositView(row, this.config, undefined);
+  }
+
+  @Mutation(() => DepositInstructions)
+  @RateLimit('quote')
+  async confirmBusinessStarknetDeposit(
+    @Context('req') req: ObibaRequest,
+    @Args('depositId', { type: () => ID }) depositId: string,
+    @Args('txHash') rawTxHash: string,
+    @Args('signature', { type: () => [String] }) rawSignature: string[],
+  ): Promise<DepositInstructions> {
+    const { uid } = identityOf(req);
+    if (!UUID.test(depositId)) throw appError('BAD_INPUT', 'depositId');
+    if (!/^0x[0-9a-fA-F]{1,64}$/.test(rawTxHash.trim())) throw appError('BAD_INPUT', 'txHash');
+    const txHash = normalizeHex(rawTxHash.trim());
+    if (txHash.length < 34) throw appError('BAD_INPUT', 'txHash');
+    const signature = normalizeClaimSignature(rawSignature);
+    if (!signature) throw appError('BAD_INPUT', 'signature');
+    if (!this.starknet?.enabled || !this.starknet.config) throw appError('SERVICE_PAUSED');
+    const s = this.starknet.requireEnabled();
+    const found = await withUserTx(this.pool, uid, async (c) => {
+      const row = (await c.query<DepositRow>(`${DEPOSIT_SELECT} where d.id = $1`, [depositId])).rows[0];
+      if (!row || !row.business_id || row.provider !== 'starknet_direct') throw appError('NOT_FOUND', 'depositId');
+      const allowed = (await c.query<{ ok: boolean }>("select ops.business_can($1, $2, 'treasury.manage') as ok", [row.business_id, uid])).rows[0]?.ok === true;
+      if (!allowed) throw appError('FORBIDDEN', 'businessId');
+      return row;
+    });
+    if (found.status === 'CREDITED') return toDepositView(found, this.config, undefined);
+    if (found.status !== 'AWAITING_DEPOSIT' && found.status !== 'VERIFYING_SETTLEMENT') throw appError('CONFLICT');
+    if (found.deadline && new Date(found.deadline).getTime() < Date.now()) throw appError('EXPIRED');
+    const q = (found.quote ?? {}) as { expiresAtUnix?: number; chainId?: string; usdcContract?: string };
+    const expiresAtUnix = Number(q.expiresAtUnix ?? (found.deadline ? Math.floor(new Date(found.deadline).getTime() / 1000) : 0));
+    if (!found.source_address || !expiresAtUnix) throw appError('BAD_INPUT', 'depositId');
+    const sigOk = await verifyBusinessDepositSignature(
+      s.chain,
+      {
+        chainId: q.chainId ?? s.config.chainId,
+        depositId: found.id,
+        businessId: found.business_id!,
+        senderAddress: found.source_address,
+        recipientAddress: found.destination_address ?? found.deposit_address,
+        assetAddress: q.usdcContract ?? s.config.asset.address,
+        expectedAmountUnits: found.expected_amount_out ?? found.min_amount_out,
+        expiresAtUnix,
+      },
+      signature,
+    ).catch(() => {
+      throw appError('SERVICE_PAUSED');
+    });
+    if (!sigOk) throw appError('BAD_INPUT', 'signature');
+    const updated = await withUserTx(this.pool, uid, async (c) => {
+      await c.query(
+        `update ops.deposits
+            set destination_tx_hash = $2,
+                sender_claim_signature = $3,
+                status = case when status = 'AWAITING_DEPOSIT' then 'VERIFYING_SETTLEMENT' else status end,
+                updated_at = now()
+          where id = $1 and status in ('AWAITING_DEPOSIT', 'VERIFYING_SETTLEMENT')`,
+        [depositId, txHash, signature],
+      );
+      await c.query(
+        "insert into ops.deposit_events(deposit_id, uid, from_status, to_status, source, reference, details) values ($1, $2, $3, 'VERIFYING_SETTLEMENT', 'api', $4, $5)",
+        [depositId, uid, found.status, txHash, JSON.stringify({ business_id: found.business_id, sender: found.source_address })],
+      );
+      await this.audit.record({ actor: uid, action: 'deposit.confirm_starknet_business', target: depositId, outcome: 'ALLOWED', requestId: req.requestId }, c);
+      return (await c.query<DepositRow>(`${DEPOSIT_SELECT} where d.id = $1`, [depositId])).rows[0]!;
+    });
+    return toDepositView(updated, this.config, undefined);
+  }
+
   @Query(() => [DepositInstructions])
   async deposits(
     @Context('req') req: ObibaRequest,
@@ -1214,9 +1469,13 @@ export class DepositsResolver {
     const { uid } = identityOf(req);
     if (!Number.isInteger(first) || first < 1 || first > 50) throw appError('BAD_INPUT', 'first');
     if (businessId != null && !BUSINESS_ID.test(businessId)) throw appError('BAD_INPUT', 'businessId');
-    const r = await withUserTx(this.pool, uid, (c) =>
-      c.query<DepositRow>(`${DEPOSIT_SELECT} where d.business_id is not distinct from $2 order by d.created_at desc limit $1`, [first, businessId ?? null]),
-    );
+    const r = await withUserTx(this.pool, uid, async (c) => {
+      if (businessId != null) {
+        const allowed = (await c.query<{ ok: boolean }>("select ops.business_can($1, $2, 'business.view') as ok", [businessId, uid])).rows[0]?.ok === true;
+        if (!allowed) throw appError('FORBIDDEN', 'businessId');
+      }
+      return c.query<DepositRow>(`${DEPOSIT_SELECT} where d.business_id is not distinct from $2 order by d.created_at desc limit $1`, [first, businessId ?? null]);
+    });
     const all = await this.currentOrigins();
     const byKey = new Map(all.map((o) => [o.key, o]));
     return r.rows.map((d) => toDepositView(d, this.config, byKey.get(d.origin_asset)));

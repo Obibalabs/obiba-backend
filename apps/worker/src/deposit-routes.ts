@@ -132,9 +132,17 @@ export class DepositRouteRunner {
     if (!this.opts.publisher) return;
     const owner = (await this.pool.query<{ uid: string; deposit_id: string }>('select * from ops.route_inbound_owner($1)', [id])).rows[0];
     if (!owner) return;
-    await publishUserEvents(this.opts.publisher, [
-      { uid: owner.uid, kind: 'deposit', id: owner.deposit_id, status: 'CREDITED' },
-      { uid: owner.uid, kind: 'balance', id: owner.deposit_id, status: 'CREDITED' },
-    ]);
+    const dep = (await this.pool.query<{ business_id: string | null }>('select business_id from ops.deposits where id = $1', [owner.deposit_id]).catch(() => ({ rows: [] }))).rows[0];
+    const uids = dep?.business_id
+      ? (await this.pool.query<{ uid: string }>('select uid from ops.worker_business_member_uids($1)', [dep.business_id]).catch(() => ({ rows: [{ uid: owner.uid }] }))).rows.map((r) => r.uid)
+      : [owner.uid];
+    const targets = [...new Set([owner.uid, ...uids])];
+    await publishUserEvents(
+      this.opts.publisher,
+      targets.flatMap((u) => [
+        { uid: u, kind: 'deposit' as const, id: owner.deposit_id, status: 'CREDITED' },
+        { uid: u, kind: 'balance' as const, id: owner.deposit_id, status: 'CREDITED' },
+      ]),
+    );
   }
 }

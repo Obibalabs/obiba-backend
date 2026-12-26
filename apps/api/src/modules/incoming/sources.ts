@@ -130,12 +130,42 @@ export class StarknetDepositSource implements IncomingDepositSource {
   ) {}
 
   networks(scope: IncomingDepositScope) {
-    return this.starknet.enabled && scope.kind === 'PERSONAL' ? [{ chain: 'starknet', network: this.spec.network }] : [];
+    return this.starknet.enabled && (scope.kind === 'PERSONAL' || scope.kind === 'BUSINESS')
+      ? [{ chain: 'starknet', network: this.spec.network }]
+      : [];
   }
 
   async read(scope: IncomingDepositScope): Promise<IncomingDepositFeed> {
     const config = this.starknet.config!;
     return withUserTx(this.pool, scope.uid, async (c) => {
+      if (scope.kind === 'BUSINESS') {
+        const rows = (
+          await c.query<{
+            id: string; status: string; failure_code: string | null; amount_units: string; tx_hash: string;
+            detected_at: Date; completed_at: Date | null;
+          }>('select * from ops.incoming_business_starknet_deposits($1, $2)', [scope.account, LIMIT])
+        ).rows;
+        return {
+          watching: [{ chain: 'starknet', network: this.spec.network, live: true }],
+          deposits: rows.map((row): IncomingDeposit => {
+            const outcome = starknetOutcome({ status: row.status, failure_code: row.failure_code, destination: 'PUBLIC', savings_state: null });
+            return {
+              id: `starknet:${row.id}`,
+              chain: 'starknet',
+              network: this.spec.network,
+              networkName: this.spec.networkName,
+              assetSymbol: config.asset.symbol,
+              assetDecimals: config.asset.decimals,
+              amount: row.amount_units,
+              txHash: row.tx_hash,
+              creditsTo: 'TREASURY',
+              ...incomingDepositPhase(outcome, row.detected_at, this.now(), { live: true }),
+              detectedAt: row.detected_at.toISOString(),
+              completedAt: outcome.state === 'CREDITED' ? row.completed_at?.toISOString() ?? null : null,
+            };
+          }),
+        };
+      }
       const account = await personalDepositAccount(this.starknet, scope.uid, c);
       if (!account) return { watching: [], deposits: [] };
       const live = (await c.query<{ ok: boolean }>('select ops.deposit_route_live($1, $2) as ok', [depositScanner(config.chainId), DEPOSIT_WATCH_SECONDS])).rows[0]?.ok === true;

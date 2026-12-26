@@ -57,10 +57,10 @@ ALTER TABLE payroll_runs ADD COLUMN IF NOT EXISTS public_approved BOOLEAN NOT NU
 ALTER TABLE payroll_items DROP CONSTRAINT IF EXISTS payroll_items_run_privacy;
 ALTER TABLE payroll_items DROP CONSTRAINT IF EXISTS payroll_items_supported_route;
 ALTER TABLE payroll_items ADD CONSTRAINT payroll_items_supported_route CHECK (
-  (privacy = 'confidential' AND route = 'stellar_confidential' AND recipient_kind = 'obiba_account' AND uid IS NOT NULL AND asset = 'USDC' AND network = 'stellar-testnet')
-  OR (privacy = 'public' AND route = 'stellar_public' AND recipient_kind = 'external_wallet' AND uid IS NULL AND asset = 'USDC' AND network = 'stellar-testnet' AND account ~ '^G[A-Z2-7]{55}$')
-  OR (privacy = 'confidential' AND route = 'shield_desk' AND recipient_kind = 'obiba_account' AND uid IS NOT NULL AND asset = 'USDC' AND network = 'stellar-testnet' AND account = 'personal:confidential')
-  OR (privacy = 'public' AND route = 'treasury_public' AND recipient_kind = 'obiba_account' AND uid IS NOT NULL AND asset = 'USDC' AND network = 'stellar-testnet' AND account = 'personal:public')
+  (privacy = 'confidential' AND route = 'stellar_confidential' AND recipient_kind = 'obiba_account' AND uid IS NOT NULL AND asset = 'USDC' AND network IN ('stellar-testnet', 'stellar-mainnet'))
+  OR (privacy = 'public' AND route = 'stellar_public' AND recipient_kind = 'external_wallet' AND uid IS NULL AND asset = 'USDC' AND network IN ('stellar-testnet', 'stellar-mainnet') AND account ~ '^G[A-Z2-7]{55}$')
+  OR (privacy = 'confidential' AND route = 'shield_desk' AND recipient_kind = 'obiba_account' AND uid IS NOT NULL AND asset = 'USDC' AND network IN ('stellar-testnet', 'stellar-mainnet') AND account = 'personal:confidential')
+  OR (privacy = 'public' AND route = 'treasury_public' AND recipient_kind = 'obiba_account' AND uid IS NOT NULL AND asset = 'USDC' AND network IN ('stellar-testnet', 'stellar-mainnet') AND account = 'personal:public')
   OR (privacy = 'public' AND route = 'stellar_withdrawal' AND recipient_kind = 'external_wallet' AND uid IS NULL AND asset = 'USDC' AND network IN ('stellar-testnet', 'stellar-mainnet') AND account ~ '^G[A-Z2-7]{55}$')
   OR (privacy = 'public' AND route = 'starknet_withdrawal' AND recipient_kind = 'external_wallet' AND uid IS NULL AND asset = 'USDC' AND network IN ('starknet-sepolia', 'starknet') AND account ~ '^0x[0-9a-f]{64}$')
   OR (privacy = 'public' AND route = 'intents_withdrawal' AND recipient_kind = 'external_wallet' AND uid IS NULL AND asset = 'USDC' AND network IN ('base-sepolia', 'ethereum-sepolia', 'arbitrum-sepolia', 'bsc-testnet', 'aurora-testnet', 'solana-devnet', 'near-testnet', 'base', 'ethereum', 'arbitrum', 'bsc', 'solana', 'near'))
@@ -80,7 +80,8 @@ DROP TRIGGER IF EXISTS payroll_items_route_permanent ON payroll_items;
 CREATE TRIGGER payroll_items_route_permanent BEFORE UPDATE OF privacy, route, recipient_kind, asset, network, verified_at ON payroll_items
   FOR EACH ROW WHEN ((NEW.privacy, NEW.route, NEW.recipient_kind, NEW.asset, NEW.network, NEW.verified_at) IS DISTINCT FROM (OLD.privacy, OLD.route, OLD.recipient_kind, OLD.asset, OLD.network, OLD.verified_at))
   EXECUTE FUNCTION payment_privacy_permanent();
-CREATE UNIQUE INDEX IF NOT EXISTS employees_one_wallet ON employees (business_id, network, asset, wallet) WHERE wallet IS NOT NULL;
+DROP INDEX IF EXISTS employees_one_wallet;
+CREATE UNIQUE INDEX IF NOT EXISTS employees_one_wallet ON employees (business_id, network, asset, wallet) WHERE wallet IS NOT NULL AND state <> 'removed';
 CREATE UNIQUE INDEX IF NOT EXISTS employees_one_network_wallet ON employees (business_id, network, wallet) WHERE wallet IS NOT NULL AND state <> 'removed';
 CREATE UNIQUE INDEX IF NOT EXISTS employees_one_payroll_id ON employees (business_id, lower(payroll_id)) WHERE payroll_id IS NOT NULL AND state <> 'removed';
 `;
@@ -139,6 +140,22 @@ export class Recipients {
             [business.id, row.payrollId],
           );
           if (payrollMatch.rows[0]) throw new BusinessError('DUPLICATE_RECIPIENT', 'Payroll ID is already assigned to another recipient');
+        }
+        const removed = await c.query(
+          "SELECT id FROM employees WHERE business_id = $1 AND state = 'removed' AND contact_kind = $2 AND contact = $3",
+          [business.id, kind, contact],
+        );
+        if (removed.rows[0]) {
+          const restoredId = String(removed.rows[0].id);
+          await c.query(
+            `UPDATE employees
+                SET name = $3, state = 'linked', uid = $4, handle = $5, linked_at = to_timestamp($6),
+                    recipient_kind = $7, wallet = $8, network = $9, asset = $10, email = $11, payroll_id = $12, department = $13
+              WHERE id = $1 AND business_id = $2`,
+            [restoredId, business.id, row.name, row.uid, row.tag?.replace(/^@/, '') ?? null, this.team.now(), row.recipientKind, row.wallet, row.network, row.asset, row.email, row.payrollId, row.department],
+          );
+          ids.push(restoredId);
+          continue;
         }
         const id = randomUUID();
         try {

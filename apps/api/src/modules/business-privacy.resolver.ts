@@ -1,5 +1,5 @@
 import { Args, Context, Field, ID, InputType, Int, Mutation, ObjectType, Query, Resolver } from '@nestjs/graphql';
-import { RateLimit } from '../security/decorators';
+import { RateLimit, RequireFreshSession } from '../security/decorators';
 import { identityOf, type ObibaRequest } from '../security/request';
 import {
   BusinessPrivacyService,
@@ -89,6 +89,7 @@ export class BusinessPrivacyResolver {
   }
 
   @Mutation(() => BusinessPrivacyTransitionView)
+  @RequireFreshSession()
   @RateLimit('business_privacy_switch')
   async requestBusinessPrivacyTransition(
     @Context('req') req: ObibaRequest,
@@ -109,6 +110,7 @@ export class BusinessPrivacyResolver {
   }
 
   @Mutation(() => BusinessPrivacyTransitionView)
+  @RequireFreshSession()
   @RateLimit('business_privacy_switch')
   async retryBusinessPrivacyTransition(
     @Context('req') req: ObibaRequest,
@@ -125,6 +127,7 @@ export class BusinessPrivacyResolver {
   }
 
   @Mutation(() => BusinessPrivacyTransitionView)
+  @RequireFreshSession()
   @RateLimit('business_privacy_switch')
   async cancelBusinessPrivacyTransition(
     @Context('req') req: ObibaRequest,

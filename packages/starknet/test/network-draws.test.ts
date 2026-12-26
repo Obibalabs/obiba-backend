@@ -75,7 +75,7 @@ describePg('Network draws fund the custodial ledger', () => {
     return id;
   };
 
-  const setOperation = (operationId: string, status: string, txHash: string | null = '0x' + 'a'.repeat(63) + '2', errorCode: string | null = null) =>
+  const setOperation = (operationId: string, status: string, txHash: string | null = '0xa' + operationId.replace(/-/g, ''), errorCode: string | null = null) =>
     admin.query('update starknet.operations set status = $2, tx_hash = $3, error_code = $4 where id = $1', [operationId, status, txHash, errorCode]);
 
   const openDraw = (operationId: string, units: bigint, over: { drawId?: string; businessId?: string | null; personalAccountId?: string | null } = {}) =>
