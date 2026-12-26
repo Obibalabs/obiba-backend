@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { pendingStrk20Discovery, releaseStrk20Scan, revokeStrk20OrphanKeys } from '../../starknet/src/strk20-discovery';
+import { pendingStrk20Discovery, pendingStrk20Receipts, releaseStrk20Scan, revokeStrk20OrphanKeys } from '../../starknet/src/strk20-discovery';
 import { createStrk20KeyStore } from '../../starknet/src/strk20-viewing-keys';
 import { normalizeHex } from '../../starknet/src/assets';
 import { startDb, type Harness } from './harness';
@@ -162,4 +162,86 @@ test('drops the lease with the account', async () => {
   await db.admin.query('delete from starknet.accounts where id = $1', [held.id]);
   const { rowCount } = await db.admin.query('select 1 from starknet.strk20_scan_leases where account_id = $1', [held.id]);
   expect(rowCount).toBe(0);
+});
+
+async function received(receiver: string, hash: string, minutesAgo = 0, state = 'SUBMITTED', confirmed = true): Promise<void> {
+  const sender = await account('uid-sender-' + randomUUID());
+  await db.admin.query(
+    `insert into starknet.strk20_operations(id, account_id, recipient_id, request_key, direction, amount_units, max_gas_fee,
+       max_pool_fee, state, reservation_expires_at, transaction_hash, l2_confirmed_at)
+     values ($1, $2, $3, $4, 'TRANSFER', 500000, 0, 7777, $5, now() + interval '1 hour', $6,
+       case when $7::boolean then now() - make_interval(mins => $8::int) end)`,
+    [randomUUID(), sender.id, receiver, randomUUID(), state, hash, confirmed, minutesAgo],
+  );
+}
+
+async function balanceOf(uid: string, id: string): Promise<{ available: string; pending: string; waiting: boolean }> {
+  const client = await db.admin.connect();
+  try {
+    await client.query('begin');
+    await client.query("select set_config('obiba.uid', $1, true)", [uid]);
+    const { rows } = await client.query(
+      `select b.available_units as available, b.pending_units as pending, starknet.savings_receipts_waiting($1) as waiting
+         from starknet.strk20_savings_balance_split($1) b`, [id]);
+    return rows[0];
+  } finally {
+    await client.query('rollback');
+    client.release();
+  }
+}
+
+async function seen(id: string, hash: string, createdBlock: number, scannedBlock: number): Promise<void> {
+  await db.admin.query(
+    `insert into starknet.strk20_note_snapshots(account_id, block_number, block_hash) values ($1, $2, '0xabc')
+     on conflict (account_id) do update set block_number = excluded.block_number, checked_at = now()`, [id, scannedBlock]);
+  await db.admin.query(
+    `insert into starknet.strk20_notes(note_id, account_id, nullifier, amount_units, created_block, verified_block,
+       verified_block_hash, created_tx_hash) values ('0xa1', $1, '0xa2', 500000, $2, $3, '0xabc', $4)
+     on conflict (note_id) do update set verified_block = excluded.verified_block`, [id, createdBlock, scannedBlock, hash]);
+}
+
+test('shows a received payment as on the way before anyone has read it', async () => {
+  const receiver = await account('uid-receiver');
+  await received(receiver.id, '0xf1');
+  expect(await balanceOf('uid-receiver', receiver.id)).toEqual({ available: '0', pending: '500000', waiting: true });
+});
+
+test('counts a received payment once as it is read and then becomes spendable', async () => {
+  const receiver = await account('uid-receiver');
+  await received(receiver.id, '0xf1');
+  await seen(receiver.id, '0xf1', 195, 200);
+  expect(await balanceOf('uid-receiver', receiver.id)).toEqual({ available: '0', pending: '500000', waiting: true });
+  await seen(receiver.id, '0xf1', 195, 205);
+  expect(await balanceOf('uid-receiver', receiver.id)).toEqual({ available: '500000', pending: '0', waiting: false });
+});
+
+test('does not count a payment that is unconfirmed, or one an up to date reading did not find', async () => {
+  const receiver = await account('uid-receiver');
+  await received(receiver.id, '0xf1', 0, 'SUBMITTED', false);
+  expect(await balanceOf('uid-receiver', receiver.id)).toEqual({ available: '0', pending: '0', waiting: false });
+  await received(receiver.id, '0xf2', 30, 'RECONCILED');
+  await scannedAt(receiver.id, '0');
+  expect(await balanceOf('uid-receiver', receiver.id)).toEqual({ available: '0', pending: '0', waiting: false });
+});
+
+test('never says whether somebody else has a payment waiting', async () => {
+  const receiver = await account('uid-receiver');
+  await received(receiver.id, '0xf1');
+  const { rows } = await db.as.app.query('select starknet.savings_receipts_waiting($1) as waiting', [receiver.id]);
+  expect(rows[0].waiting).toBe(false);
+  await expect(db.as.app.query('select starknet.unseen_receipts($1)', [receiver.id])).rejects.toThrow(/permission denied/);
+  await expect(db.as.app.query('select starknet.receipts_need_reading($1)', [receiver.id])).rejects.toThrow(/permission denied/);
+});
+
+test('reads a new receiver without stored consent only while their key is held', async () => {
+  const receiver = await account('uid-receiver');
+  await received(receiver.id, '0xf1');
+  expect(await pendingStrk20Discovery(db.as.worker)).toEqual([]);
+  expect(await pendingStrk20Receipts(db.as.worker, [])).toEqual([]);
+  expect(await pendingStrk20Receipts(db.as.worker, [normalizeHex(receiver.address)])).toEqual([
+    { accountId: receiver.id, ownerUid: 'uid-receiver', maxPoolFee: 7777n }]);
+  expect(await pendingStrk20Receipts(db.as.worker, [normalizeHex(receiver.address)])).toEqual([]);
+  await releaseStrk20Scan(db.as.worker, receiver.id);
+  await seen(receiver.id, '0xf1', 195, 205);
+  expect(await pendingStrk20Receipts(db.as.worker, [normalizeHex(receiver.address)])).toEqual([]);
 });

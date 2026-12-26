@@ -80,6 +80,7 @@ export class SavingsBalanceSourceView {
   @Field(() => String, { nullable: true }) verifiedAt!: string | null;
   @Field() counted!: boolean;
   @Field(() => String, { nullable: true }) unavailableReason!: string | null;
+  @Field() needsUnlock!: boolean;
 }
 
 @ObjectType()
@@ -314,6 +315,7 @@ export class SavingsResolver {
         verifiedAt: s.verifiedAt,
         counted: s.counted,
         unavailableReason: s.unavailableReason,
+        needsUnlock: s.needsUnlock,
       })),
     };
   }

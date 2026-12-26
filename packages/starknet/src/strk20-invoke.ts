@@ -127,6 +127,14 @@ export function prepareStrk20Submission(input: {
   return { ...tx, proof_facts: input.proofFacts.map((x) => strk20Felt(x)), proof: input.proof };
 }
 
+const sessionSignature = 0x3n;
+const transferOperation = BigInt('0x' + Buffer.from('TRANSFER').toString('hex'));
+
+export function strk20SignatureRevealsAmount(signature: readonly string[]): boolean {
+  return signature.length > 6 && BigInt(signature[0]!) === sessionSignature &&
+    BigInt(signature[3]!) === transferOperation && BigInt(signature[6]!) !== 0n;
+}
+
 export async function authorizeStrk20Invoke(
   tx: Strk20Invoke,
   expectedDigest: string,
@@ -138,6 +146,7 @@ export async function authorizeStrk20Invoke(
     throw new Error('STRK20 authorization changed');
   }
   const validated = savingsOperationSignature(signature);
+  if (strk20SignatureRevealsAmount(validated)) throw new Error('STRK20 authorization reveals the amount');
   if (!(await verifyPasskey(expectedDigest, [...validated]))) throw new Error('STRK20 authorization rejected');
   return { ...snapshot, signature: validated };
 }

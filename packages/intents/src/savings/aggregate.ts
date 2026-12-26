@@ -21,6 +21,7 @@ export interface AggregatedSavingsSource {
   verifiedAt: string | null;
   counted: boolean;
   unavailableReason: string | null;
+  needsUnlock: boolean;
 }
 
 export interface AggregatedSavingsBalance {
@@ -115,6 +116,7 @@ export function aggregateSavingsBalances(balances: readonly SavingsBalance[]): A
       counted: b.role === 'PRODUCT_BALANCE' && usable.includes(b),
       unavailableReason:
         b.unavailableReason ?? (b.stale ? 'stale' : b.availableUnits === null ? 'unknown' : null),
+      needsUnlock: b.needsUnlock === true,
     })),
   };
 }

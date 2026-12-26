@@ -97,6 +97,7 @@ export interface SavingsBalance {
   verifiedAt: string | null;
   stale: boolean;
   unavailableReason: string | null;
+  needsUnlock?: boolean;
 }
 
 export interface SavingsHistoryEntry {

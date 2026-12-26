@@ -8,6 +8,7 @@ import {
   Strk20NoteIndexer,
   createStrk20ApprovalStore,
   pendingStrk20Discovery,
+  pendingStrk20Receipts,
   readStrk20BalanceSnapshot,
   releaseStrk20Scan,
   revokeStrk20OrphanKeys,
@@ -108,7 +109,7 @@ export class Strk20WorkerLoop {
     const indexed = await this.indexNotes();
     const shielded = await this.autoShield.run((intent) => this.agent.prepare(intent));
     const reconciled = await this.agent.reconcile();
-    const discovered = await this.discoverNotes();
+    const discovered = await this.discoverNotes() + await this.readReceipts();
     const expired = await this.approvals.expire().catch(() => 0);
     const failures = JSON.stringify(reconciled.failures ?? reconciled.failed);
     const failuresChanged = failures !== this.lastFailures && (reconciled.failed > 0 || this.lastFailures !== '');
@@ -156,6 +157,23 @@ export class Strk20WorkerLoop {
     });
     await Promise.all(lanes);
     return refreshed;
+  }
+
+  private async readReceipts(): Promise<number> {
+    const held = await this.agent.sealedViewingKeys().then(({ keys }) => keys.map((key) => key.accountAddress), () => []);
+    const queue = await pendingStrk20Receipts(this.pool, held, { limit: this.discoveryBatch });
+    let read = 0;
+    for (const target of queue) {
+      const done = await this.agent.refresh(target.accountId, target.ownerUid, target.maxPoolFee).then(() => true, () => false);
+      await releaseStrk20Scan(this.pool, target.accountId).catch(() => undefined);
+      if (!done) continue;
+      read += 1;
+      if (this.publisher === null) continue;
+      await publishUserEvents(this.publisher, [
+        { uid: target.ownerUid, kind: 'balance', id: target.accountId, status: 'SAVINGS' },
+      ]).catch(() => undefined);
+    }
+    return read;
   }
 
   private async publishBalance(accountId: string): Promise<void> {

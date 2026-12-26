@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
 import { constants, ec, hash, Signer } from 'starknet';
 import { CIRCLE_SEPOLIA_USDC, normalizeHex } from '../src/assets';
-import { authorizeStrk20Invoke, prepareStrk20Allowance, prepareStrk20ProofInvoke, prepareStrk20Submission,
+import { authorizeStrk20Invoke, strk20SignatureRevealsAmount, prepareStrk20Allowance, prepareStrk20ProofInvoke, prepareStrk20Submission,
   strk20InvokeDigest, type Strk20GasBounds } from '../src/strk20-invoke';
 import { Strk20Operations, type Strk20Intent } from '../src/strk20-operations';
 import { Strk20SepoliaProver } from '../src/strk20-prover';
@@ -410,4 +410,22 @@ describePg('STRK20 PostgreSQL reservations', () => {
     expect(entries.rows).toEqual([{ n: 0 }]);
   });
 
+});
+
+test('refuses a private send whose approval would publish the amount', async () => {
+  const word = (text: string) => '0x' + Buffer.from(text).toString('hex');
+  const approval = (operation: string, amount: string) =>
+    ['0x3', '0x11', '0x12', word(operation), '0x13', '0x1', amount, '0x6b302d36', '0x14', '0x15', '0x16', '0x17',
+      '0x2', '0x1', '0x2', '0x3', '0x4', '0x5', '0x6', '0x7', '0x8', '0x9'];
+  expect(strk20SignatureRevealsAmount(approval('TRANSFER', '0xf4240'))).toBe(true);
+  expect(strk20SignatureRevealsAmount(approval('TRANSFER', '0x0'))).toBe(false);
+  expect(strk20SignatureRevealsAmount(approval('SHIELD', '0xf4240'))).toBe(false);
+  expect(strk20SignatureRevealsAmount(approval('WITHDRAW', '0xf4240'))).toBe(false);
+  expect(strk20SignatureRevealsAmount(['0x2', '0x1'])).toBe(false);
+  const tx = prepareStrk20Submission({ account: '0x123', nonce: '0x4', bounds, maxGasFee: 1n,
+    applyCalldata: ['0x1', '0x2'], proofFacts: facts, proof: 'YWJj', pool });
+  const verify = jest.fn(async () => true);
+  await expect(authorizeStrk20Invoke(tx, strk20InvokeDigest(tx), approval('TRANSFER', '0xf4240'), verify)).rejects.toThrow('reveals the amount');
+  expect(verify).not.toHaveBeenCalled();
+  await expect(authorizeStrk20Invoke(tx, strk20InvokeDigest(tx), approval('TRANSFER', '0x0'), verify)).resolves.toBeDefined();
 });

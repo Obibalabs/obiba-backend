@@ -39,7 +39,7 @@ flowchart LR
 
 ## Private savings on Starknet
 
-Savings are held as private notes in a [STRK20](https://github.com/starkware-libs/starknet-privacy) pool on Starknet Sepolia. Money entering and leaving is public. What a customer holds, and what they send to another Obiba customer, is not.
+Savings are held as private notes in a [STRK20](https://github.com/starkware-libs/starknet-privacy) pool on Starknet Sepolia. Money entering and leaving is public. What a customer holds, and how much they send to another Obiba customer, is not. The sending account's address is public, and so is the receiving account's address when a private channel is first opened to it.
 
 ```mermaid
 sequenceDiagram
@@ -52,7 +52,7 @@ sequenceDiagram
     P-->>E: $2 in, visible
     C->>O: Send $0.50 to @kofi
     O->>P: Private transfer, approved by passkey
-    P-->>E: Proof only. No amount, sender or receiver
+    P-->>E: Proof and account addresses. No amount
     C->>O: Withdraw $1
     O->>P: Unshield, approved by passkey
     P-->>E: $1 out, visible
@@ -78,7 +78,7 @@ These transactions were made through the Obiba app flow and are accepted on L1.
 | Save $2.00 | [`0x7a23729b…6c1901`](https://sepolia.voyager.online/tx/0x7a23729b9a1b9c574505f20c39f4d5da9f1b14a969bc792ad86e68d996c1901) | Into the pool |
 | Save $1.00 | [`0x39ddef85…364304`](https://sepolia.voyager.online/tx/0x39ddef851e4f7fd85e6c7e070b2780dfc685c9e9d18aa8e49034ce6de364304) | Into the pool |
 | Receiver accepts with one tap | [`0x65740085…18a77b`](https://sepolia.voyager.online/tx/0x657400853433e9157b8b3be24ce630473e64e7b55412c386abbfea08d18a77b) | None |
-| Send $0.50 privately | [`0x709de2be…30c6b5`](https://sepolia.voyager.online/tx/0x709de2be1c67c561c0c731fd2ba34d075a99849b23fe996aecc2edd6430c6b5) | None |
+| Send $0.50 privately (made before the amount was removed from the approval, so it can still be read there) | [`0x709de2be…30c6b5`](https://sepolia.voyager.online/tx/0x709de2be1c67c561c0c731fd2ba34d075a99849b23fe996aecc2edd6430c6b5) | None |
 
 An earlier run of the same pool covers withdrawal: [`0x63aad079…f9860e`](https://sepolia.voyager.online/tx/0x63aad07982a38bc59dd5d7d9a847b87471adf501f392c2fa167933cd1f9860e).
 
@@ -96,7 +96,7 @@ Private does not mean unaccountable. Each part of the system sees only what it n
 
 | Who | Can see | Can spend |
 | --- | --- | --- |
-| The public | Money entering and leaving the pool | No |
+| The public | Money entering and leaving the pool, and the addresses of accounts that use it | No |
 | Customer | Their own balance and history | Yes, with their passkey |
 | Obiba | Balances of customers whose viewing key is shared to run the service | No |
 | Pool auditor | Accounts in the pool, through a viewing key encrypted to the auditor at registration | No |

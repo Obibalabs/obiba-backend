@@ -214,6 +214,7 @@ export class Strk20SavingsProvider implements ConfidentialSavingsProvider {
     const row = read;
     if (!row) return unavailable('unreachable');
     if (row.available_units === null || row.pending_units === null) return unavailable('syncing');
+    const needsUnlock = await this.receiptsNeedKey(ctx, account);
     return {
       providerId: this.id,
       accountRef: account.accountRef,
@@ -227,7 +228,19 @@ export class Strk20SavingsProvider implements ConfidentialSavingsProvider {
       verifiedAt: row.verified_at?.toISOString() ?? null,
       stale: false,
       unavailableReason: null,
+      needsUnlock,
     };
+  }
+
+  private async receiptsNeedKey(ctx: SavingsContext, account: SavingsAccountDescriptor): Promise<boolean> {
+    if (!this.live() || !account.accountAddress) return false;
+    const waiting = await withUserTx(this.pool, ctx.uid, (client) =>
+      client.query<{ waiting: boolean }>('select starknet.savings_receipts_waiting($1) as waiting', [account.accountRef]))
+      .then(({ rows }) => rows[0]?.waiting === true, () => false);
+    if (!waiting) return false;
+    const background = await this.readBackgroundSync(ctx);
+    if (background.enabled && background.keyStored) return false;
+    return this.agent().holdsKey(account.accountAddress, 0).then((held) => !held, () => false);
   }
 
   async readHistory(ctx: SavingsContext, account: SavingsAccountDescriptor, limit: number): Promise<SavingsHistoryEntry[]> {

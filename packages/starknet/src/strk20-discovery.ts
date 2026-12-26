@@ -59,6 +59,44 @@ export async function pendingStrk20Discovery(
   }));
 }
 
+export async function pendingStrk20Receipts(
+  db: Pool,
+  keyedAddresses: readonly string[],
+  options: Pick<Strk20DiscoveryOptions, 'limit' | 'holder' | 'leaseSeconds'> = {},
+): Promise<Strk20DiscoveryTarget[]> {
+  if (keyedAddresses.length === 0) return [];
+  const limit = Math.max(1, Math.min(500, options.limit ?? 50));
+  const holder = (options.holder ?? 'worker').slice(0, 64) || 'worker';
+  const lease = Math.max(5, Math.min(900, options.leaseSeconds ?? 120));
+  const { rows } = await db.query<{ account_id: string; owner_uid: string; max_pool_fee: string }>(
+    `with due as (
+       select a.id as account_id, a.owner_uid,
+              coalesce((select max(o.max_pool_fee) from starknet.strk20_operations o
+                         where o.account_id = a.id or o.recipient_id = a.id), 0)::text as max_pool_fee
+         from starknet.accounts a
+        where starknet.felt_key(a.smart_account_address) in (select starknet.felt_key(k) from unnest($1::text[]) k)
+          and a.status = 'ACTIVE' and not a.frozen and a.account_class = 'PERSONAL'
+          and starknet.receipts_need_reading(a.id)
+        limit $2
+     ),
+     claimed as (
+       insert into starknet.strk20_scan_leases (account_id, holder, leased_at, expires_at)
+       select account_id, $3, now(), now() + make_interval(secs => $4::double precision) from due
+       on conflict (account_id) do update
+         set holder = excluded.holder, leased_at = now(), expires_at = excluded.expires_at
+         where starknet.strk20_scan_leases.expires_at <= now()
+       returning account_id
+     )
+     select d.account_id, d.owner_uid, d.max_pool_fee from due d join claimed c on c.account_id = d.account_id`,
+    [[...keyedAddresses], limit, holder, lease],
+  );
+  return rows.map((row) => ({
+    accountId: row.account_id,
+    ownerUid: row.owner_uid,
+    maxPoolFee: BigInt(row.max_pool_fee),
+  }));
+}
+
 export async function releaseStrk20Scan(db: Pool, accountId: string): Promise<void> {
   await db.query('delete from starknet.strk20_scan_leases where account_id = $1', [accountId]);
 }

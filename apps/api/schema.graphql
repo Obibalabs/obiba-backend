@@ -2436,6 +2436,7 @@ type SavingsBalanceSourceView {
   confirmedUnits: String
   counted: Boolean!
   decimals: Int!
+  needsUnlock: Boolean!
   pendingUnits: String
   providerId: String!
   source: String!
