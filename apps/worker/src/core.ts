@@ -11,6 +11,7 @@ import {
   buildSignedTx,
   checkRelayable,
   isFailure,
+  neverIncluded,
   provisionActions,
   signedDelegateAction,
   verifyProvisioned,
@@ -110,10 +111,8 @@ export class Provisioner {
       await this.pool.query("insert into chain.accounts(account_id, uid, status) values ($1, $2, 'provisioning')", [accountId, uid]);
     }
     if (!(await this.rpc.accountExists(accountId))) {
-      const tx = await buildSignedTx(
-        this.rpc,
+      const status = await this.send(
         this.factory,
-        this.nonces,
         this.cfg.factoryAccount,
         accountId,
         provisionActions({
@@ -130,7 +129,6 @@ export class Provisioner {
           code: this.cfg.code,
         }),
       );
-      const status = await this.rpc.sendTx(tx.signedBase64, 'FINAL');
       if (isFailure(status.status)) throw new Error('provisioning transaction failed');
     }
     const check = await verifyProvisioned(this.rpc, accountId, t.device_key, this.cfg.expectedCode);
@@ -143,10 +141,9 @@ export class Provisioner {
     for (const token of this.cfg.tokens) {
       const reg = await this.rpc.view<unknown>(token.token, 'storage_balance_of', { account_id: accountId });
       if (reg) continue;
-      const tx = await buildSignedTx(this.rpc, this.relayer, this.nonces, this.cfg.relayerAccount, token.token, [
+      const status = await this.send(this.relayer, this.cfg.relayerAccount, token.token, [
         actions.functionCall('storage_deposit', { account_id: accountId, registration_only: true }, 30_000_000_000_000n, this.cfg.storageDepositYocto),
       ]);
-      const status = await this.rpc.sendTx(tx.signedBase64, 'FINAL');
       if (isFailure(status.status)) throw new Error(`storage registration failed for ${token.token}`);
     }
     await withTx(this.pool, async (c) => {
@@ -155,6 +152,16 @@ export class Provisioner {
     });
     await this.audit(uid, 'account.provision', accountId, 'ALLOWED', {});
     return 'provisioned';
+  }
+
+  private async send(signer: Signer, sender: string, receiver: string, list: Parameters<typeof buildSignedTx>[5]) {
+    const tx = await buildSignedTx(this.rpc, signer, this.nonces, sender, receiver, list);
+    try {
+      return await this.rpc.sendTx(tx.signedBase64, 'FINAL');
+    } catch (err) {
+      if (neverIncluded(err)) await this.nonces.reset(sender, await signer.publicKey());
+      throw err;
+    }
   }
 
   private async internalAccountId(): Promise<string> {
