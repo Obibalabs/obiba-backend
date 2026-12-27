@@ -142,7 +142,7 @@ An earning balance is a number of vault shares, not dollars. Obiba converts it t
 | Money added | The confidential balance has grown by at least the quoted minimum |
 | Money withdrawn | A BNB Chain receipt with the right token, recipient and amount |
 | Lost connection while submitting | Obiba looks up the first attempt before allowing another |
-| Repeated request | The original operation is returned |
+| Repeated request | The original operation is returned, never a second quote |
 
 ## What stays private
 

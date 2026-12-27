@@ -2,6 +2,7 @@ import { Inject, Injectable } from '@nestjs/common';
 import { Args, Context, Field, ID, InputType, Int, Mutation, ObjectType, Query, Resolver } from '@nestjs/graphql';
 import type { Pool } from 'pg';
 import {
+  OneClickError,
   ConfidentialSavingsRegistry,
   SavingsError,
   type ConfidentialSavingsProvider,
@@ -17,7 +18,7 @@ import { PG_POOL, PRIVATE_BALANCES } from '../infra/tokens';
 import { RateLimit } from '../security/decorators';
 import { identityOf, type ObibaRequest } from '../security/request';
 import type { PrivateBalances } from './private-balance.resolver';
-import { NearConfidentialEarnProvider } from './savings/near-confidential.provider';
+import { NearConfidentialEarnProvider, type EarnKeyCopyInput } from './savings/near-confidential.provider';
 import { ConfidentialPayoutRouting, businessSavingsContext, readBusinessActions } from './savings/routing';
 import { StellarSavingsProvider } from './savings/stellar.provider';
 import { Strk20SavingsProvider } from './savings/strk20.provider';
@@ -850,24 +851,38 @@ export class SavingsResolver {
     return this.savingsEarnSigner(req);
   }
 
+  @Mutation(() => SavingsEarnChallengeView)
+  @RateLimit('money')
+  async requestSavingsEarnKeyCopySave(
+    @Context('req') req: ObibaRequest,
+    @Args('input') input: SavingsEarnKeyCopyInput,
+  ): Promise<SavingsEarnChallengeView> {
+    const ctx = this.context(req);
+    const copy = this.earnKeyCopy(input);
+    return this.guard(() => this.providers.nearEarn.issueKeyCopyChallenge(ctx, { action: 'save', copy }));
+  }
+
+  @Mutation(() => SavingsEarnChallengeView)
+  @RateLimit('money')
+  async requestSavingsEarnKeyCopyDelete(
+    @Context('req') req: ObibaRequest,
+    @Args('copyId') copyId: string,
+  ): Promise<SavingsEarnChallengeView> {
+    const ctx = this.context(req);
+    return this.guard(() => this.providers.nearEarn.issueKeyCopyChallenge(ctx, { action: 'delete', copyId }));
+  }
+
   @Mutation(() => Boolean)
   @RateLimit('money')
   async saveSavingsEarnKeyCopy(
     @Context('req') req: ObibaRequest,
     @Args('input') input: SavingsEarnKeyCopyInput,
+    @Args('challenge') challenge: string,
+    @Args('signature') signature: string,
   ): Promise<boolean> {
     const ctx = this.context(req);
-    if (input.kind !== 'passkey' && input.kind !== 'kit') throw appError('BAD_INPUT', 'kind');
-    const saved = await this.guard(() =>
-      this.providers.nearEarn.saveKeyCopy(ctx, {
-        copyId: input.copyId,
-        kind: input.kind as 'passkey' | 'kit',
-        refId: input.refId,
-        wrappedKey: input.wrappedKey,
-        wrapIv: input.wrapIv,
-        ephemeralPub: input.ephemeralPub ?? null,
-      }),
-    );
+    const copy = this.earnKeyCopy(input);
+    const saved = await this.guard(() => this.providers.nearEarn.saveKeyCopy(ctx, copy, { challenge, signature: signature.trim() }));
     await this.audit.record({ actor: ctx.uid, action: 'savings.earn.key_copy.save', outcome: 'ALLOWED', details: { kind: input.kind } });
     return saved;
   }
@@ -877,9 +892,11 @@ export class SavingsResolver {
   async deleteSavingsEarnKeyCopy(
     @Context('req') req: ObibaRequest,
     @Args('copyId') copyId: string,
+    @Args('challenge') challenge: string,
+    @Args('signature') signature: string,
   ): Promise<boolean> {
     const ctx = this.context(req);
-    const deleted = await this.guard(() => this.providers.nearEarn.deleteKeyCopy(ctx, copyId.trim()));
+    const deleted = await this.guard(() => this.providers.nearEarn.deleteKeyCopy(ctx, copyId, { challenge, signature: signature.trim() }));
     if (deleted) {
       await this.audit.record({ actor: ctx.uid, action: 'savings.earn.key_copy.delete', outcome: 'ALLOWED' });
     }
@@ -907,6 +924,7 @@ export class SavingsResolver {
   ): Promise<SavingsEarnDepositQuoteView> {
     const ctx = this.context(req);
     if (!UNITS.test(input.amountUnits) || BigInt(input.amountUnits) <= 0n) throw appError('BAD_INPUT', 'amountUnits');
+    if (!input.dry && !input.requestKey) throw appError('BAD_INPUT', 'requestKey');
     if (input.requestKey && !UUID.test(input.requestKey)) throw appError('BAD_INPUT', 'requestKey');
     const quote = await this.guard(() =>
       this.providers.nearEarn.quoteEarnDeposit(ctx, {
@@ -984,8 +1002,20 @@ export class SavingsResolver {
     if (!UUID.test(operationId)) throw appError('BAD_INPUT', 'operationId');
     const res = await this.guard(() => this.providers.nearEarn.reconcile(ctx, operationId));
     return res.reconciled
-      ? { reconciled: true, operationId: res.operationId, state: res.state, txRef: res.txRef, retryable: false, reason: null }
+      ? { reconciled: true, operationId: res.operationId, state: res.state, txRef: res.txRef, retryable: false, reason: res.reason ?? null }
       : { reconciled: false, operationId: res.operationId, state: null, txRef: null, retryable: res.retryable, reason: res.reason };
+  }
+
+  private earnKeyCopy(input: SavingsEarnKeyCopyInput): EarnKeyCopyInput {
+    if (input.kind !== 'passkey' && input.kind !== 'kit') throw appError('BAD_INPUT', 'kind');
+    return {
+      copyId: input.copyId,
+      kind: input.kind,
+      refId: input.refId,
+      wrappedKey: input.wrappedKey,
+      wrapIv: input.wrapIv,
+      ephemeralPub: input.kind === 'kit' ? (input.ephemeralPub ?? null) : null,
+    };
   }
 
   private parseJson(raw: string, field: string): unknown {
@@ -1013,7 +1043,13 @@ export class SavingsResolver {
     try {
       return await run();
     } catch (error) {
+      if (error instanceof OneClickError) {
+        if (error.code === 'ONECLICK_UNAVAILABLE' || error.code === 'SESSION_EXPIRED') throw appError('SERVICE_PAUSED', 'savings');
+        throw appError('BAD_INPUT', error.code === 'RECIPIENT_INVALID' ? 'address' : 'amount');
+      }
       if (error instanceof SavingsError) {
+        if (error.code === 'NEEDS_UNLOCK') throw appError('STEP_UP_REQUIRED', 'savings');
+        if (error.code === 'OPERATION_IN_PROGRESS') throw appError('CONFLICT', 'savings');
         if (
           error.code === 'NO_PROVIDER_FOR_VERB' ||
           error.code === 'ACCOUNT_NOT_READY' ||

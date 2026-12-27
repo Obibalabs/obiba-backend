@@ -252,7 +252,7 @@ export interface SavingsBackgroundSync {
 }
 
 export type SavingsReconciliation =
-  | { reconciled: true; operationId: string; state: SavingsOperationState; txRef: string | null }
+  | { reconciled: true; operationId: string; state: SavingsOperationState; txRef: string | null; reason?: string | null }
   | { reconciled: false; operationId: string; retryable: boolean; reason: string };
 
 export interface ConfidentialSavingsProvider {
@@ -300,7 +300,9 @@ export class SavingsError extends Error {
       | 'SCOPE_MISMATCH'
       | 'DUPLICATE_PROVIDER'
       | 'ILLEGAL_TRANSITION'
-      | 'BALANCE_UNAVAILABLE',
+      | 'BALANCE_UNAVAILABLE'
+      | 'NEEDS_UNLOCK'
+      | 'OPERATION_IN_PROGRESS',
     message: string,
   ) {
     super(message);

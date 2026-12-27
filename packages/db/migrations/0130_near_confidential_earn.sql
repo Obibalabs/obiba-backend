@@ -11,7 +11,7 @@ create policy app_own on ops.savings_earn_signers for all to obiba_app
   using (uid = ops.current_uid()) with check (uid = ops.current_uid());
 create policy ops_read on ops.savings_earn_signers for select to obiba_ops using (true);
 grant select, insert, update on ops.savings_earn_signers to obiba_app;
-grant select on ops.savings_earn_signers to obiba_ops;
+grant select (uid, created_at) on ops.savings_earn_signers to obiba_ops;
 
 create table ops.savings_earn_key_copies (
   uid text not null references ops.savings_earn_signers(uid) on delete cascade,
@@ -22,17 +22,14 @@ create table ops.savings_earn_key_copies (
   wrap_iv text not null,
   ephemeral_pub text,
   created_at timestamptz not null default now(),
-  updated_at timestamptz not null default now(),
   primary key (uid, copy_id)
 );
 
-create unique index savings_earn_key_copies_kind_ref on ops.savings_earn_key_copies(uid, kind, ref_id);
+create index savings_earn_key_copies_kind_ref on ops.savings_earn_key_copies(uid, kind, ref_id);
 alter table ops.savings_earn_key_copies enable row level security;
 create policy app_own on ops.savings_earn_key_copies for all to obiba_app
   using (uid = ops.current_uid()) with check (uid = ops.current_uid());
-create policy ops_read on ops.savings_earn_key_copies for select to obiba_ops using (true);
-grant select, insert, update, delete on ops.savings_earn_key_copies to obiba_app;
-grant select on ops.savings_earn_key_copies to obiba_ops;
+grant select, insert, delete on ops.savings_earn_key_copies to obiba_app;
 
 create table ops.savings_earn_operations (
   id uuid primary key,
@@ -59,15 +56,19 @@ create table ops.savings_earn_operations (
   intent_hash text,
   destination_tx_hash text,
   pre_balance_shares text,
+  reason text,
   occurred_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   unique (uid, request_key)
 );
 
+create unique index savings_earn_operations_one_open on ops.savings_earn_operations(uid)
+  where state in ('PREPARED', 'AWAITING_AUTHORIZATION', 'AUTHORIZED', 'SUBMITTED', 'SUBMISSION_UNKNOWN');
 create index savings_earn_operations_uid_occurred on ops.savings_earn_operations(uid, occurred_at desc);
 alter table ops.savings_earn_operations enable row level security;
 create policy app_own on ops.savings_earn_operations for all to obiba_app
   using (uid = ops.current_uid()) with check (uid = ops.current_uid());
 create policy ops_read on ops.savings_earn_operations for select to obiba_ops using (true);
 grant select, insert, update on ops.savings_earn_operations to obiba_app;
-grant select on ops.savings_earn_operations to obiba_ops;
+grant select (id, uid, verb, state, reason, origin_key, deposit_address, intent_hash, destination_tx_hash, occurred_at, updated_at)
+  on ops.savings_earn_operations to obiba_ops;

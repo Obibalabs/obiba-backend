@@ -157,6 +157,7 @@ export class OneClickError extends Error {
     message: string,
     readonly code: 'ONECLICK_UNAVAILABLE' | 'AMOUNT_BELOW_MINIMUM' | 'ROUTE_UNSUPPORTED' | 'RECIPIENT_INVALID' | 'SESSION_EXPIRED',
     readonly minimum?: string,
+    readonly httpStatus?: number,
   ) {
     super(message);
   }
@@ -231,8 +232,8 @@ export class OneClickClient {
       if (res.status >= 500 || [401, 403, 429].includes(res.status)) throw new OneClickError('conversion service unavailable', 'ONECLICK_UNAVAILABLE');
       const min = /try at least (\d+)/.exec(message)?.[1];
       if (min) throw new OneClickError('amount below minimum', 'AMOUNT_BELOW_MINIMUM', min);
-      if (/recipient|refund|address|trustline/i.test(message)) throw new OneClickError('address rejected', 'RECIPIENT_INVALID');
-      throw new OneClickError('route unsupported', 'ROUTE_UNSUPPORTED');
+      if (/recipient|refund|address|trustline/i.test(message)) throw new OneClickError('address rejected', 'RECIPIENT_INVALID', undefined, res.status);
+      throw new OneClickError('route unsupported', 'ROUTE_UNSUPPORTED', undefined, res.status);
     }
     if (json === null) throw new OneClickError('conversion service returned invalid json', 'ONECLICK_UNAVAILABLE');
     return json as T;
@@ -319,6 +320,20 @@ export function checkSignedQuote(
   if (!origin.signedAssetIds.includes(String(signed.originAsset))) return { ok: false, reason: 'field:originAsset' };
   if (!options.dry && !res.quote.depositAddress) return { ok: false, reason: 'no_deposit_address' };
   if (!options.dry && sent.depositMode === 'MEMO' && !res.quote.depositMemo) return { ok: false, reason: 'no_deposit_memo' };
+  return { ok: true };
+}
+
+export function checkExactInputAmounts(res: QuoteResponse, sent: Pick<QuoteRequest, 'amount' | 'slippageTolerance'>): QuoteCheck {
+  if (res.quoteRequest.slippageTolerance !== sent.slippageTolerance) return { ok: false, reason: 'field:slippageTolerance' };
+  const whole = /^[1-9]\d*$/;
+  const amountIn = String(res.quote.amountIn ?? '');
+  const amountOut = String(res.quote.amountOut ?? '');
+  const minAmountOut = String(res.quote.minAmountOut ?? '');
+  if (amountIn !== sent.amount) return { ok: false, reason: 'amount_in' };
+  if (!whole.test(amountOut)) return { ok: false, reason: 'amount_out' };
+  if (!whole.test(minAmountOut) || BigInt(minAmountOut) > BigInt(amountOut)) return { ok: false, reason: 'min_amount_out' };
+  const floor = (BigInt(amountOut) * BigInt(10_000 - sent.slippageTolerance)) / 10_000n - 1n;
+  if (BigInt(minAmountOut) < floor) return { ok: false, reason: 'min_amount_out' };
   return { ok: true };
 }
 

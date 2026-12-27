@@ -985,7 +985,7 @@ type Mutation {
   declineStrk20Operation: Boolean!
   deleteBusinessContact(businessId: ID!, contactId: ID!): Boolean!
   deletePersonalContact(contactId: ID!): Boolean!
-  deleteSavingsEarnKeyCopy(copyId: String!): Boolean!
+  deleteSavingsEarnKeyCopy(challenge: String!, copyId: String!, signature: String!): Boolean!
   discardPayrollDraft(businessId: ID!, draft: PayrollDraftRevision!): Boolean!
   dismissTip(tip: String!): Boolean!
   editEmployeeDetails(businessId: ID!, department: String!, employeeId: ID!, payrollId: String!): Boolean!
@@ -1052,6 +1052,8 @@ type Mutation {
   requestPersonalRouteWithdrawal(approvalJson: String, input: PersonalRouteWithdrawalInput!): PersonalWithdrawalResult!
   requestPersonalStarknetWithdrawal(approvalJson: String, input: PersonalStarknetWithdrawalInput!): PersonalWithdrawalResult!
   requestPersonalWithdrawal(approvalJson: String, input: PersonalWithdrawalInput!): PersonalWithdrawalResult!
+  requestSavingsEarnKeyCopyDelete(copyId: String!): SavingsEarnChallengeView!
+  requestSavingsEarnKeyCopySave(input: SavingsEarnKeyCopyInput!): SavingsEarnChallengeView!
   requestSavingsEarnSignerChallenge(publicKey: String!): SavingsEarnChallengeView!
   requestSupportRecovery(email: String!, newPhone: String!): Boolean!
   requestTestMoney: TestMoney!
@@ -1070,7 +1072,7 @@ type Mutation {
   savePersonalContact(input: PersonalContactInput!): PersonalContact!
   savePrivateKeyBackup(account: String!, credentialId: String!, iv: String!, wrappedSecret: String!): Boolean!
   saveRecipients(businessId: ID!, externalApproved: Boolean! = false, rows: [RecipientInput!]!): [ID!]!
-  saveSavingsEarnKeyCopy(input: SavingsEarnKeyCopyInput!): Boolean!
+  saveSavingsEarnKeyCopy(challenge: String!, input: SavingsEarnKeyCopyInput!, signature: String!): Boolean!
   saveSavingsKey(input: SavingsKeyInput!): Boolean!
   sendFromPersonalAccount(approvalJson: String, input: PersonalPaymentInput!): PersonalPaymentResult!
   sendPhoneVerificationCode: PhoneCode!
