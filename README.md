@@ -3,41 +3,280 @@
   <img src="https://app.obibajk.com/brand/obiba-logo.png" alt="Obiba" width="176">
 </picture>
 
-**One dollar account for the world. Public when you want it, private when you need it.**
+**Get paid by @tag, run payroll in private, and earn on what you keep. Confidential Earn is built on NEAR Intents and BNB Chain.**
 
-Obiba gives people and businesses anywhere a USDC account they control. Save privately, pay anyone by @tag, and run payroll for a team in any country. A salary, a balance or a supplier price does not have to be published to the world.
+On a public chain, a salary, a payroll and a savings balance are open to anyone who knows the address. Earning yield makes it worse: the position shows how much you hold, when you add to it and when you take it out.
 
-Obiba is chain agnostic. Networks such as Starknet, Stellar, NEAR and the major EVM chains sit behind one account, and the customer never has to choose one.
+Obiba is one dollar account where that stays private. People are paid to a @tag, businesses pay whole teams confidentially, and savings earn without a public balance.
 
-This repository is the Obiba backend. The web app is at [app.obibajk.com](https://app.obibajk.com) and runs on test networks today, with private savings on Starknet Sepolia.
+With Obiba Earn, a customer adds USDT or USDC from BNB Chain, holds it in a confidential balance that earns yield, and withdraws to BNB Chain when they want. They approve with a fingerprint or face. There is no bridge to use, no vault to choose and no new wallet to install.
+
+**BNB Chain Privacy Hackathon.** NEAR Intents track: confidential DeFi, inside an account that already does confidential payments. Web app: [app.obibajk.com](https://app.obibajk.com)
 
 ```mermaid
 flowchart LR
-    A["USDC, USDT, SOL, XLM<br/>from any supported network"] --> I["Swap and route"]
-    I --> O["One Obiba account<br/>one @tag"]
-    O --> V["Private savings"]
-    O --> P["Everyday balance"]
-    V --> S["Private transfers<br/>and requests"]
-    P --> T["Transfers, checkout<br/>and withdrawals"]
-    B["Business treasury"] --> R["Global payroll"]
-    R --> V
-    R --> P
+    A["USDT or USDC<br/>on BNB Chain"] -->|"one intent"| B["Confidential balance<br/>earning yield"]
+    B -->|"one signed intent"| C["USDT or USDC<br/>on BNB Chain"]
+    K["Customer's passkey"] -.->|"unlocks the signing key"| B
     classDef brand fill:#006ee6,stroke:#005bb5,color:#ffffff;
-    class V,R brand;
+    class B brand;
 ```
 
-## At a glance
+## Why it matters
+
+| Today | With Obiba Earn |
+| --- | --- |
+| Earning yield exposes the balance behind it | The position is held in NEAR's confidential shard, not in the customer's public wallet |
+| Swap, bridge, deposit and stake are separate steps | One intent goes from BNB Chain straight into the earning balance |
+| Private accounts depend on a seed phrase and a new wallet | A passkey approves, and recovery words bring the same account back |
+| Private money is another app to manage | It is part of the savings account the customer already has |
+
+It is for people whose savings are nobody else's business: a freelancer paid in stablecoins, a family putting money aside, a trader whose customers know their wallet address.
+
+## One account: get paid, pay a team, earn
+
+```mermaid
+flowchart LR
+    B["Business treasury"] -->|"confidential payroll"| T["@ama<br/>one Obiba account"]
+    F["Friends and customers"] -->|"pay @ama"| T
+    X["USDT or USDC<br/>on BNB Chain"] --> E["Confidential Earn"]
+    T --- E
+    E --> W["Withdraw to<br/>BNB Chain"]
+    classDef brand fill:#006ee6,stroke:#005bb5,color:#ffffff;
+    class T,E brand;
+```
+
+| | What the customer does | What stays private |
+| --- | --- | --- |
+| **@tag** | Pays or requests money from `@ama`. No address and no network to choose | A confidential payment keeps its amount off public explorers |
+| **Payroll** | Pays a team in any country, once or on a schedule, after the right people approve | Each employee sees only their own pay |
+| **Confidential payroll** | Chooses confidential for the whole run. It is never switched to public silently | Salary amounts do not appear on a public explorer |
+| **Earn** | Adds USDT or USDC from BNB Chain and withdraws there | The balance and the yield while it earns |
+
+A salary is the most sensitive payment most people receive, and savings are where it ends up. Protecting one and publishing the other protects neither.
+
+**Next:** move a confidential salary into Earn without leaving the account, let a business treasury earn between pay days and redeem for payroll, and offer more NEAR Intents Earn assets beside the first vault.
+
+## How Earn works
+
+```mermaid
+sequenceDiagram
+    participant C as Customer's device
+    participant O as Obiba
+    participant N as NEAR Intents
+    participant B as BNB Chain
+    C->>O: Add $20 USDT
+    O->>N: Quote into a confidential balance
+    N-->>O: Signed quote
+    Note over O: Verify the signature and every term
+    C->>B: Send USDT to the quoted address
+    B-->>N: Deposit seen, swapped to the earning asset
+    O->>N: Read the confidential balance
+    Note over O: Complete only when the balance shows it
+    C->>O: Withdraw to a BNB Chain address
+    O->>N: Quote and generate the intent
+    Note over O: Decode the intent. Refuse anything unexpected
+    C->>C: Passkey unlocks the key, device signs
+    O->>N: Submit the signed intent
+    N->>B: Pay USDT
+    Note over O: Complete only when the BNB Chain receipt matches
+```
+
+Yield comes from the Gauntlet USDC Prime vault on Base, held as `gtUSDCp`. NEAR Intents moves the money in and out, so the customer never touches Base.
+
+## How Obiba uses Confidential Intents
+
+| NEAR Intents call | What Obiba does with it |
+| --- | --- |
+| `POST /v0/quote` | Uses `CONFIDENTIAL_INTENTS` as the recipient when adding, and as the source and refund destination when withdrawing |
+| `POST /v0/auth/authenticate` | Opens a short session with the customer's own key. The access token stays in server memory |
+| `GET /v0/account/balances` | Reads the confidential balance, and proves that a deposit arrived |
+| `POST /v0/generate-intent` | Produces the withdrawal intent for the device to sign as `raw_ed25519` |
+| `POST /v0/submit-intent` | Sends the exact bytes that were checked and signed |
+| `GET /v0/status` | Tracks progress. It is never accepted as proof of payment |
+
+Confidentiality is not an option bolted onto a swap. The balance, the yield and the withdrawal all depend on it.
+
+## What the design adds
+
+**A confidential account you can recover**
+
+Each customer has a separate Ed25519 key for NEAR Intents, created on their device. Their passkey locks it, and an encrypted copy is sealed to their Recovery Kit of 24 words.
+
+```mermaid
+flowchart LR
+    K["Intents key<br/>created on the device"] --> P["Copy locked by<br/>the passkey"]
+    K --> R["Copy sealed to<br/>the Recovery Kit"]
+    P --> U["Daily use<br/>fingerprint or face"]
+    R --> L["Lost phone<br/>24 words"]
+    L --> S["Same key, same account,<br/>same balance"]
+    classDef brand fill:#006ee6,stroke:#005bb5,color:#ffffff;
+    class K,S brand;
+```
+
+- Obiba stores only encrypted copies and has no key that opens them. If a customer loses every passkey and the 24 words, nobody can restore the account.
+- The first deposit is refused until both copies are saved.
+- The last working copy cannot be deleted while there is money or an unfinished operation.
+
+**An intent is read before it is signed**
+
+A generated intent is untrusted input. Obiba decodes it and refuses to pass it to the customer unless all of these hold:
+
+| Checked | Must be |
+| --- | --- |
+| Contract and signer | The confidential contract, and the key registered to this customer |
+| Action | Exactly one transfer, with no extra fields or intents |
+| Token, amount and receiver | Identical to the verified quote |
+| Deadline and nonce | Matching each other and the quote, within a fixed maximum |
+
+The approval window is 5 minutes, even when the network's own deadline is days away. A signature over anything other than the stored payload is rejected.
+
+**A balance measured, not guessed**
+
+An earning balance is a number of vault shares, not dollars. Obiba converts it through both vault contracts on Base, at the same block, on two separate nodes. If they disagree, the balance shows as unavailable. It never shows zero or an estimate.
+
+**Every step ends in proof**
+
+| Event | What counts as done |
+| --- | --- |
+| Money added | The confidential balance has grown by at least the quoted minimum |
+| Money withdrawn | A BNB Chain receipt with the right token, recipient and amount |
+| Lost connection while submitting | Obiba looks up the first attempt before allowing another |
+| Repeated request | The original operation is returned |
+
+## What stays private
 
 | | |
 | --- | --- |
+| **Balance** | Public explorers do not show what a customer holds in Earn |
+| **Yield** | The vault shows one public total, not which customer holds which share |
+| **Reading** | Obiba can read the balance only during a session the customer opens |
+| **Spending** | Only the customer's key can sign a withdrawal, and their passkey unlocks it |
+
+## Live mainnet quotes
+
+NEAR Intents has no test network, so Obiba is built against the live service. It returned these quotes on 27 December 2026:
+
+| Route | In | Quoted out | Estimated time |
+| --- | --- | --- | --- |
+| BNB Chain USDT to confidential Earn | $19.99 | $19.89 | 50 s |
+| BNB Chain USDC to confidential Earn | $19.99 | $19.90 | 50 s |
+| Confidential Earn to BNB Chain USDT | $19.89 | $19.80 | 28 s |
+
+The vault's yield was 4.37% a year after fees, and it varies. Going in and out costs about 1%, so Earn suits money kept for three months or longer. The cost is part of the quote the customer approves.
+
+<details>
+<summary>Verify it: BNB Chain transactions, contracts and code</summary>
+
+**NEAR Intents swaps on BNB Chain mainnet.** These public swaps funded the test wallet through the same API.
+
+| Swap | Sent | Received |
+| --- | --- | --- |
+| 0.030 BNB to 14.02 USDT | [`0xa32d537d…5bf9e02`](https://bscscan.com/tx/0xa32d537d34221ef6ec7220ae5fe11c062446c3956daa60a7697a90f9d5bf9e02) | [`0xad54a36e…b7caa4b`](https://bscscan.com/tx/0xad54a36ee882c27c1514a5472b2d3b1d883b082423ad5d05757b0c800b7caa4b) |
+| 0.015 BNB to 7.00 USDC | [`0x0fe0bb4a…2dfc96d`](https://bscscan.com/tx/0x0fe0bb4aa086b3e53446e795d2a4c3e3ac035f9d6dad7f727ca2eb5242dfc96d) | [`0x15923d75…1b86b3`](https://bscscan.com/tx/0x15923d75192f6db6b2092668f2556021a9f78fa89cfccd35c680a692561b86b3) |
+
+**Contracts**
+
+| Contract | Address |
+| --- | --- |
+| USDT on BNB Chain | [`0x55d398326f99059ff775485246999027b3197955`](https://bscscan.com/token/0x55d398326f99059ff775485246999027b3197955) |
+| USDC on BNB Chain | [`0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d`](https://bscscan.com/token/0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d) |
+| `gtUSDCp` on Base | [`0x0bb69b79bc829e1cfcc34a740110886d98d2bd14`](https://basescan.org/address/0x0bb69b79bc829e1cfcc34a740110886d98d2bd14) |
+| Gauntlet USDC Prime vault on Base | [`0xee8f4ec5672f09119b96ab6fb59c27e1b7e44b61`](https://basescan.org/address/0xee8f4ec5672f09119b96ab6fb59c27e1b7e44b61) |
+| Confidential Intents contract | `intents.far` |
+
+**Code**
+
+| Part | File |
+| --- | --- |
+| Intent decoding, signature checks and share valuation | [`packages/intents/src/confidential.ts`](packages/intents/src/confidential.ts) |
+| Quote verification and the NEAR Intents client | [`packages/intents/src/index.ts`](packages/intents/src/index.ts) |
+| Earn provider: keys, deposits, withdrawals and reconciliation | [`apps/api/src/modules/savings/near-confidential.provider.ts`](apps/api/src/modules/savings/near-confidential.provider.ts) |
+| Encrypted key copies and operations, isolated per customer | [`packages/db/migrations/0130_near_confidential_earn.sql`](packages/db/migrations/0130_near_confidential_earn.sql) |
+| The interface every savings provider implements | [`packages/intents/src/savings/types.ts`](packages/intents/src/savings/types.ts) |
+
+</details>
+
+## Pay anyone by @tag
+
+A wallet address says nothing about a person and changes on every network. Obiba makes the account the identity.
+
+| | |
+| --- | --- |
+| One @tag | Pay, request or run payroll to `@kofi`. Obiba finds the right account on the right network |
+| Same person everywhere | Public and private accounts on every network belong to one customer, with one history |
+| The payer chooses privacy | A private payment is never switched to public silently |
+| No account needed first | Money waits with the sender until the receiver opens an account with their own keys |
+
+**Next:** customers share proof of their payment history, such as steady income or on-time payments, with a lender or landlord they choose, for a limited time and without revealing every transaction.
+
+### Paying someone privately for the first time
+
+Paying someone who has no private account yet takes one tap from them:
+
+```mermaid
+sequenceDiagram
+    participant S as Sender
+    participant O as Obiba
+    participant R as Receiver
+    participant N as Network
+    S->>O: Send $20 to @kofi
+    Note over S: Nothing leaves the balance yet
+    O->>R: You have money waiting
+    R->>N: Accept with one passkey tap
+    Note over R: Their own account and keys, never the sender's
+    O->>S: They are ready
+    S->>N: Approve, and the money moves
+    N-->>R: Received
+```
+
+The account is opened by the receiver, with keys only the receiver holds. The sender cannot open it for them, reach into it, or pay a different person or amount than the one promised.
+
+## Payroll, public or confidential
+
+Payroll is global. A business funds one treasury in USDC and pays people in any country into the Obiba account they already use, with no local bank needed on either side.
+
+```mermaid
+flowchart LR
+    D["Draft"] --> C["Prepare"]
+    C --> A["Approvers sign<br/>with a passkey"]
+    A --> F["Funds checked"]
+    F --> P["Paid publicly"]
+    F --> V["Paid confidentially"]
+    P --> E["Payslip in the<br/>employee's account"]
+    V --> E
+    classDef brand fill:#006ee6,stroke:#005bb5,color:#ffffff;
+    class A,V brand;
+```
+
+| Feature | Description |
+| --- | --- |
+| Approvals | The business sets how many people must approve. An approval is tied to the exact list of people and amounts, so any edit needs a new one |
+| Schedules | Approve once, then pay on every pay date. Changing the team or an amount stops the schedule until it is approved again |
+| Confidential pay | Salaries reach each employee without appearing on a public explorer. A payment is never switched to public silently |
+| Any network | A public payroll can be paid from any treasury balance, on the network each person uses |
+| Employee view | Each person sees their own pay, and nobody else's |
+
+Confidential payroll runs on two privacy systems today, both on test networks: zero-knowledge confidential balances on Stellar and STRK20 private notes on Starknet. Confidential Intents joins them behind the same interface, starting with savings.
+
+## Part of a working product
+
+Earn is a new provider inside Obiba, not a standalone demo. Obiba gives people and businesses anywhere a dollar account they control, paid by @tag, with payroll for teams in any country.
+
+### At a glance
+
+| | |
+| --- | --- |
+| **Confidential Earn** | Add USDT or USDC from BNB Chain, earn yield in a confidential balance and withdraw to BNB Chain |
 | **Private savings** | Hold, send, request and receive USDC with the balance and amount hidden from public explorers |
-| **Global payroll** | Pay a team in any country, once or on a schedule, publicly or confidentially, with approvals built in |
+| **Payroll** | Pay a team in any country, once or on a schedule, publicly or confidentially, with approvals built in |
 | **Payment identity** | One @tag to be paid on any network. The account, not a wallet address, is who you are |
 | **Viewing keys** | Reading and spending are separate, so a balance can be reviewed without anyone gaining control of it |
 | **Passkeys** | Approve with a fingerprint, face or screen lock. No seed phrase, and no gas to buy |
 | **Any token in, any network out** | Deposits become USDC on arrival. Withdrawals combine several balances into one payment |
 
-## Private savings on Starknet
+<details>
+<summary>Private savings on Starknet: flow, transactions and viewing keys</summary>
 
 Savings are held as private notes in a [STRK20](https://github.com/starkware-libs/starknet-privacy) pool on Starknet Sepolia. Money entering and leaving is public. What a customer holds, and how much they send to another Obiba customer, is not. The sending account's address is public, and so is the receiving account's address when a private channel is first opened to it.
 
@@ -115,64 +354,7 @@ Private does not mean unaccountable. Each part of the system sees only what it n
 
 The command is `packages/starknet/strk20-runtime/audit.mjs`.
 
-## Payment identity
-
-A wallet address says nothing about a person and changes on every network. Obiba makes the account the identity.
-
-| | |
-| --- | --- |
-| One @tag | Pay, request or run payroll to `@kofi`. Obiba finds the right account on the right network |
-| Same person everywhere | Public and private accounts on every network belong to one customer, with one history |
-| The payer chooses privacy | A private payment is never switched to public silently |
-| No account needed first | Money waits with the sender until the receiver opens an account with their own keys |
-
-**Next:** customers share proof of their payment history, such as steady income or on-time payments, with a lender or landlord they choose, for a limited time and without revealing every transaction.
-
-## Private payments between people
-
-Paying someone who has no private account yet takes one tap from them:
-
-```mermaid
-sequenceDiagram
-    participant S as Sender
-    participant O as Obiba
-    participant R as Receiver
-    participant N as Network
-    S->>O: Send $20 to @kofi
-    Note over S: Nothing leaves the balance yet
-    O->>R: You have money waiting
-    R->>N: Accept with one passkey tap
-    Note over R: Their own account and keys, never the sender's
-    O->>S: They are ready
-    S->>N: Approve, and the money moves
-    N-->>R: Received
-```
-
-The account is opened by the receiver, with keys only the receiver holds. The sender cannot open it for them, reach into it, or pay a different person or amount than the one promised.
-
-## Payroll
-
-Payroll is global. A business funds one treasury in USDC and pays people in any country into the Obiba account they already use, with no local bank needed on either side.
-
-```mermaid
-flowchart LR
-    D["Draft"] --> C["Prepare"]
-    C --> A["Approvers sign<br/>with a passkey"]
-    A --> F["Funds checked"]
-    F --> P["Paid publicly"]
-    F --> V["Paid confidentially"]
-    P --> E["Payslip in the<br/>employee's account"]
-    V --> E
-    classDef brand fill:#006ee6,stroke:#005bb5,color:#ffffff;
-    class A,V brand;
-```
-
-| Feature | Description |
-| --- | --- |
-| Approvals | The business sets how many people must approve. An approval is tied to the exact list of people and amounts, so any edit needs a new one |
-| Schedules | Approve once, then pay on every pay date. Changing the team or an amount stops the schedule until it is approved again |
-| Confidential pay | Salaries reach each employee without appearing on a public explorer. A payment is never switched to public silently |
-| Employee view | Each person sees their own pay, and nobody else's |
+</details>
 
 ## Swaps and routing
 
@@ -199,8 +381,9 @@ No network is the backbone. Each one is a provider behind the same interface: pr
 | --- | --- |
 | Starknet | STRK20 private savings and transfers, passkey accounts, short-lived session keys, sponsored gas |
 | Stellar | Confidential balances and payroll, with zero-knowledge proofs made on the device and verified on chain |
-| NEAR | Everyday balance, checkout settlement and intent-based swaps |
-| EVM networks and Solana | Deposits and withdrawals |
+| NEAR | Confidential Intents and Earn, everyday balance, checkout settlement and intent-based swaps |
+| BNB Chain | Adding to and withdrawing from Earn in USDT and USDC |
+| Other EVM networks and Solana | Deposits and withdrawals |
 
 Adding a network does not change the product, the balance or the history a customer sees.
 
@@ -235,6 +418,8 @@ flowchart TB
     API --> C["Private payment services"]
     C --> K["Starknet"]
     C --> S["Stellar"]
+    C --> E["NEAR Confidential<br/>Intents and Earn"]
+    E <--> Z["BNB Chain"]
     W --> N["Other networks"]
     W <--> I["Swaps and routing"]
     K --> X["Indexers"]
@@ -307,7 +492,7 @@ To report a vulnerability, email [hello@obibajk.com](mailto:hello@obibajk.com). 
 | `packages/domain` | Encodings, state machines and shared types |
 | `packages/db` | Migrations and ledger |
 | `packages/near` | RPC, signing and event extraction |
-| `packages/intents` | Swaps, routing, withdrawals, consolidation and the confidential provider interface |
+| `packages/intents` | NEAR Intents client, Confidential Intents, Earn, swaps, routing, withdrawals, consolidation and the confidential provider interface |
 | `packages/confidential` | Confidential payments and payroll on Stellar |
 | `packages/starknet` | Starknet accounts, STRK20 confidential payments and transaction policy |
 
