@@ -5,6 +5,23 @@ import { keccak_256 } from '@noble/hashes/sha3';
 import { base58 } from '@scure/base';
 import { createHash } from 'node:crypto';
 import type { states } from '@obiba/domain';
+import {
+  BNB_USDT_ASSET_ID,
+  BNB_USDT_DEPRECATED_ASSET_ID,
+  type AuthenticateResponse,
+  type ConfidentialBalancesResponse,
+  type ConfidentialityMode,
+  type GenerateIntentResponse,
+  type GenerateSwapTransferIntentRequest,
+  type MultiPayload,
+  type QuoteDepositType,
+  type QuoteRecipientType,
+  type RefreshResponse,
+  type SubmitIntentResponse,
+  type SubmitSwapTransferIntentRequest,
+} from './confidential';
+
+export * from './confidential';
 
 export type OriginChain = 'tron' | 'evm' | 'solana' | 'near' | 'stellar' | 'starknet' | 'sui' | 'btc' | 'xrp' | 'zec';
 
@@ -48,7 +65,7 @@ export const TIDEPOOL_NEAR_USDC = 'usdc.tidepool-sandbox.testnet';
 
 export const MAINNET_ORIGINS: OriginAsset[] = [
   { key: 'USDT_TRON', label: 'USDT on Tron', chain: 'tron', network: 'tron', assetId: 'nep141:tron-d28a265909efecdcee7c5028585214ea0b96f015.omft.near', signedAssetIds: ['nep141:tron-d28a265909efecdcee7c5028585214ea0b96f015.omft.near'], decimals: 6, minUsd: 5 },
-  { key: 'USDT_BSC', label: 'USDT on BNB Chain', chain: 'evm', network: 'bsc', assetId: 'nep245:v2_1.omni.hot.tg:56_2CMMyVTGZkeyNZTSvS5sarzfir6g', signedAssetIds: ['nep245:v2_1.omni.hot.tg:56_2CMMyVTGZkeyNZTSvS5sarzfir6g'], decimals: 18, minUsd: 5 },
+  { key: 'USDT_BSC', label: 'USDT on BNB Chain', chain: 'evm', network: 'bsc', assetId: BNB_USDT_ASSET_ID, signedAssetIds: [BNB_USDT_ASSET_ID, BNB_USDT_DEPRECATED_ASSET_ID], decimals: 18, minUsd: 5 },
   { key: 'USDC_ETH', label: 'USDC on Ethereum', chain: 'evm', network: 'ethereum', chainId: 1, token: '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48', symbol: 'USDC', assetId: 'nep141:eth-0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48.omft.near', signedAssetIds: ['nep141:eth-0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48.omft.near'], decimals: 6, minUsd: 10 },
   { key: 'USDC_BASE', label: 'USDC on Base', chain: 'evm', network: 'base', chainId: 8453, token: '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913', symbol: 'USDC', assetId: 'nep141:base-0x833589fcd6edb6e08f4c7c32d4f71b54bda02913.omft.near', signedAssetIds: ['nep141:base-0x833589fcd6edb6e08f4c7c32d4f71b54bda02913.omft.near'], decimals: 6, minUsd: 2 },
   { key: 'USDC_ARB', label: 'USDC on Arbitrum', chain: 'evm', network: 'arbitrum', chainId: 42161, token: '0xaf88d065e77c8cc2239327c5edb3a432268e5831', symbol: 'USDC', assetId: 'nep141:arb-0xaf88d065e77c8cc2239327c5edb3a432268e5831.omft.near', signedAssetIds: ['nep141:arb-0xaf88d065e77c8cc2239327c5edb3a432268e5831.omft.near'], decimals: 6, minUsd: 2 },
@@ -138,7 +155,7 @@ export function walletOrigins(origins: OriginAsset[]): OriginAsset[] {
 export class OneClickError extends Error {
   constructor(
     message: string,
-    readonly code: 'ONECLICK_UNAVAILABLE' | 'AMOUNT_BELOW_MINIMUM' | 'ROUTE_UNSUPPORTED' | 'RECIPIENT_INVALID',
+    readonly code: 'ONECLICK_UNAVAILABLE' | 'AMOUNT_BELOW_MINIMUM' | 'ROUTE_UNSUPPORTED' | 'RECIPIENT_INVALID' | 'SESSION_EXPIRED',
     readonly minimum?: string,
   ) {
     super(message);
@@ -150,15 +167,16 @@ export interface QuoteRequest {
   swapType: 'FLEX_INPUT' | 'EXACT_INPUT' | 'EXACT_OUTPUT';
   slippageTolerance: number;
   originAsset: string;
-  depositType: 'ORIGIN_CHAIN';
+  depositType: QuoteDepositType;
   depositMode?: 'SIMPLE' | 'MEMO';
   destinationAsset: string;
   amount: string;
   refundTo: string;
-  refundType: 'ORIGIN_CHAIN';
+  refundType: QuoteDepositType;
   recipient: string;
-  recipientType: 'DESTINATION_CHAIN';
+  recipientType: QuoteRecipientType;
   deadline: string;
+  confidentiality?: ConfidentialityMode;
   customRecipientMsg?: string;
   appFees?: Array<{ recipient: string; fee: number }>;
 }
@@ -180,7 +198,7 @@ export class OneClickClient {
     if (!/^https:\/\//.test(baseUrl) && !/^http:\/\/127\.0\.0\.1:\d+$/.test(baseUrl)) throw new Error('1Click base URL must be https');
   }
 
-  private async request<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
+  private async request<T>(method: 'GET' | 'POST', path: string, body?: unknown, userAccessToken?: string): Promise<T> {
     let res: Response;
     try {
       res = await fetch(`${this.baseUrl.replace(/\/$/, '')}${path}`, {
@@ -190,6 +208,7 @@ export class OneClickClient {
           'content-type': 'application/json',
           'user-agent': 'Obiba/1.0',
           ...(this.apiKey ? { 'x-api-key': this.apiKey } : {}),
+          ...(userAccessToken ? { authorization: `Bearer ${userAccessToken}` } : {}),
         },
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: AbortSignal.timeout(this.timeoutMs),
@@ -208,6 +227,7 @@ export class OneClickClient {
     }
     if (res.status >= 400) {
       const message = String((json as { message?: unknown } | null)?.message ?? '').slice(0, 300);
+      if (res.status === 401 && userAccessToken) throw new OneClickError('session expired', 'SESSION_EXPIRED');
       if (res.status >= 500 || [401, 403, 429].includes(res.status)) throw new OneClickError('conversion service unavailable', 'ONECLICK_UNAVAILABLE');
       const min = /try at least (\d+)/.exec(message)?.[1];
       if (min) throw new OneClickError('amount below minimum', 'AMOUNT_BELOW_MINIMUM', min);
@@ -229,6 +249,27 @@ export class OneClickClient {
   status(depositAddress: string, depositMemo?: string | null): Promise<OneClickStatus> {
     const q = new URLSearchParams({ depositAddress, ...(depositMemo ? { depositMemo } : {}) });
     return this.request('GET', `/v0/status?${q.toString()}`);
+  }
+
+  authenticate(signedData: MultiPayload): Promise<AuthenticateResponse> {
+    return this.request('POST', '/v0/auth/authenticate', { signedData });
+  }
+
+  refreshSession(refreshToken: string): Promise<RefreshResponse> {
+    return this.request('POST', '/v0/auth/refresh', { refreshToken });
+  }
+
+  accountBalances(userAccessToken: string, tokenIds?: readonly string[]): Promise<ConfidentialBalancesResponse> {
+    const q = tokenIds?.length ? `?tokenIds=${encodeURIComponent(tokenIds.join(','))}` : '';
+    return this.request('GET', `/v0/account/balances${q}`, undefined, userAccessToken);
+  }
+
+  generateIntent(body: GenerateSwapTransferIntentRequest): Promise<GenerateIntentResponse> {
+    return this.request('POST', '/v0/generate-intent', body);
+  }
+
+  submitIntent(body: SubmitSwapTransferIntentRequest): Promise<SubmitIntentResponse> {
+    return this.request('POST', '/v0/submit-intent', body);
   }
 }
 
@@ -262,8 +303,18 @@ export function checkSignedQuote(
   }
   if (!valid) return { ok: false, reason: 'signature' };
   const signed = res.quoteRequest;
-  for (const field of ['dry', 'swapType', 'destinationAsset', 'amount', 'refundTo', 'refundType', 'recipient', 'recipientType', 'depositType', 'depositMode', 'customRecipientMsg'] as const) {
+  for (const field of ['dry', 'swapType', 'destinationAsset', 'amount', 'refundTo', 'refundType', 'recipient', 'recipientType', 'depositType', 'depositMode', 'confidentiality', 'customRecipientMsg'] as const) {
     if (sent[field] !== undefined && signed[field] !== sent[field]) return { ok: false, reason: `field:${field}` };
+  }
+  const confidential =
+    sent.depositType === 'CONFIDENTIAL_INTENTS' ||
+    sent.refundType === 'CONFIDENTIAL_INTENTS' ||
+    sent.recipientType === 'CONFIDENTIAL_INTENTS' ||
+    signed.depositType === 'CONFIDENTIAL_INTENTS' ||
+    signed.refundType === 'CONFIDENTIAL_INTENTS' ||
+    signed.recipientType === 'CONFIDENTIAL_INTENTS';
+  if (confidential && signed.confidentiality !== 'basic' && signed.confidentiality !== 'advanced') {
+    return { ok: false, reason: 'field:confidentiality' };
   }
   if (!origin.signedAssetIds.includes(String(signed.originAsset))) return { ok: false, reason: 'field:originAsset' };
   if (!options.dry && !res.quote.depositAddress) return { ok: false, reason: 'no_deposit_address' };

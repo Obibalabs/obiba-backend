@@ -1,3 +1,5 @@
+import type { ConfidentialityMode, QuoteDepositType, QuoteRecipientType } from '../confidential';
+
 export type AdapterMaturity = 'production_ready' | 'testnet_ready' | 'experimental' | 'incomplete';
 export type PrivacyKind = 'public' | 'confidential';
 
@@ -225,6 +227,10 @@ export interface RouteQuoteInput {
   amount: string;
   refundAddress: string;
   recipientAddress: string;
+  depositType?: QuoteDepositType;
+  refundType?: QuoteDepositType;
+  recipientType?: QuoteRecipientType;
+  confidentiality?: ConfidentialityMode;
   depositMode?: 'SIMPLE' | 'MEMO' | null;
   deadlineIso: string;
   slippageBps?: number;

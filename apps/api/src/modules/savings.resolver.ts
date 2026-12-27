@@ -4,6 +4,7 @@ import type { Pool } from 'pg';
 import {
   ConfidentialSavingsRegistry,
   SavingsError,
+  type ConfidentialSavingsProvider,
   type SavingsAccountDescriptor,
   type SavingsContext,
   type SavingsVerb,
@@ -16,6 +17,7 @@ import { PG_POOL, PRIVATE_BALANCES } from '../infra/tokens';
 import { RateLimit } from '../security/decorators';
 import { identityOf, type ObibaRequest } from '../security/request';
 import type { PrivateBalances } from './private-balance.resolver';
+import { NearConfidentialEarnProvider } from './savings/near-confidential.provider';
 import { ConfidentialPayoutRouting, businessSavingsContext, readBusinessActions } from './savings/routing';
 import { StellarSavingsProvider } from './savings/stellar.provider';
 import { Strk20SavingsProvider } from './savings/strk20.provider';
@@ -29,6 +31,7 @@ const TREASURY_DECIMALS = 6;
 @Injectable()
 export class SavingsProviders {
   readonly registry: ConfidentialSavingsRegistry;
+  readonly nearEarn: NearConfidentialEarnProvider;
 
   constructor(
     @Inject(PRIVATE_BALANCES) balances: PrivateBalances,
@@ -37,10 +40,15 @@ export class SavingsProviders {
     @Inject(APP_CONFIG) config: AppConfig,
     routing: ConfidentialPayoutRouting,
   ) {
-    this.registry = new ConfidentialSavingsRegistry([
+    this.nearEarn = new NearConfidentialEarnProvider(config, pool);
+    const list: ConfidentialSavingsProvider[] = [
       new StellarSavingsProvider(balances, config),
       new Strk20SavingsProvider(starknet, pool, config),
-    ]);
+    ];
+    if (config.NEAR_CONFIDENTIAL_EARN_ENABLED) {
+      list.push(this.nearEarn);
+    }
+    this.registry = new ConfidentialSavingsRegistry(list);
     routing.bind(this.registry, pool);
   }
 }
@@ -225,6 +233,117 @@ export class SavingsViewingKeyInput {
   @Field() epk!: string;
   @Field() iv!: string;
   @Field() ct!: string;
+}
+
+@ObjectType()
+export class SavingsEarnKeyCopyView {
+  @Field(() => ID) copyId!: string;
+  @Field() kind!: string;
+  @Field() refId!: string;
+  @Field() wrappedKey!: string;
+  @Field() wrapIv!: string;
+  @Field(() => String, { nullable: true }) ephemeralPub!: string | null;
+  @Field() createdAt!: string;
+}
+
+@ObjectType()
+export class SavingsEarnSignerView {
+  @Field() registered!: boolean;
+  @Field(() => String, { nullable: true }) publicKey!: string | null;
+  @Field(() => [SavingsEarnKeyCopyView]) copies!: SavingsEarnKeyCopyView[];
+}
+
+@ObjectType()
+export class SavingsEarnChallengeView {
+  @Field() challenge!: string;
+  @Field() expiresAt!: string;
+}
+
+@ObjectType()
+export class SavingsEarnUnlockView {
+  @Field() authenticated!: boolean;
+  @Field() expiresAt!: string;
+}
+
+@ObjectType()
+export class SavingsEarnDepositQuoteView {
+  @Field(() => ID, { nullable: true }) operationId!: string | null;
+  @Field() originKey!: string;
+  @Field() amountIn!: string;
+  @Field() quotedOutUnits!: string;
+  @Field() minOutUnits!: string;
+  @Field(() => String, { nullable: true }) depositAddress!: string | null;
+  @Field(() => String, { nullable: true }) depositMemo!: string | null;
+  @Field() deadline!: string;
+  @Field() dry!: boolean;
+}
+
+@ObjectType()
+export class SavingsEarnWithdrawalPreparedView {
+  @Field(() => ID) operationId!: string;
+  @Field() state!: string;
+  @Field() destinationKey!: string;
+  @Field() destinationAddress!: string;
+  @Field() amountIn!: string;
+  @Field() quotedOutUnits!: string;
+  @Field() minOutUnits!: string;
+  @Field() authExpiresAt!: string;
+  @Field() quoteDeadline!: string;
+  @Field() intentStandard!: string;
+  @Field() intentPayload!: string;
+}
+
+@ObjectType()
+export class SavingsEarnWithdrawalSubmittedView {
+  @Field(() => ID) operationId!: string;
+  @Field() state!: string;
+  @Field(() => String, { nullable: true }) intentHash!: string | null;
+}
+
+@ObjectType()
+export class SavingsEarnReconciliationView {
+  @Field() reconciled!: boolean;
+  @Field(() => ID) operationId!: string;
+  @Field(() => String, { nullable: true }) state!: string | null;
+  @Field(() => String, { nullable: true }) txRef!: string | null;
+  @Field() retryable!: boolean;
+  @Field(() => String, { nullable: true }) reason!: string | null;
+}
+
+@InputType()
+export class SavingsEarnKeyCopyInput {
+  @Field() copyId!: string;
+  @Field() kind!: string;
+  @Field() refId!: string;
+  @Field() wrappedKey!: string;
+  @Field() wrapIv!: string;
+  @Field(() => String, { nullable: true }) ephemeralPub?: string | null;
+}
+
+@InputType()
+export class RegisterSavingsEarnSignerInput {
+  @Field() publicKey!: string;
+  @Field() challenge!: string;
+  @Field() signature!: string;
+  @Field(() => SavingsEarnKeyCopyInput) passkeyCopy!: SavingsEarnKeyCopyInput;
+  @Field(() => SavingsEarnKeyCopyInput) kitCopy!: SavingsEarnKeyCopyInput;
+}
+
+@InputType()
+export class SavingsEarnDepositQuoteInput {
+  @Field() originKey!: string;
+  @Field() amountUnits!: string;
+  @Field() refundAddress!: string;
+  @Field({ defaultValue: true }) dry!: boolean;
+  @Field(() => ID, { nullable: true }) requestKey?: string | null;
+}
+
+@InputType()
+export class PrepareSavingsEarnWithdrawalInput {
+  @Field() destinationKey!: string;
+  @Field() shareAmountUnits!: string;
+  @Field() destinationAddress!: string;
+  @Field(() => ID) requestKey!: string;
 }
 
 @Resolver()
@@ -664,6 +783,219 @@ export class SavingsResolver {
     return this.guard(() => provider.executeOperation!(ctx, operationId));
   }
 
+  @Query(() => SavingsEarnSignerView)
+  @RateLimit('savings_read')
+  async savingsEarnSigner(@Context('req') req: ObibaRequest): Promise<SavingsEarnSignerView> {
+    const ctx = this.context(req);
+    const { signer, copies } = await this.guard(() => this.providers.nearEarn.readSignerRecord(ctx));
+    return {
+      registered: signer !== null,
+      publicKey: signer?.publicKey ?? null,
+      copies: copies.map((copy) => ({
+        copyId: copy.copyId,
+        kind: copy.kind,
+        refId: copy.refId,
+        wrappedKey: copy.wrappedKey,
+        wrapIv: copy.wrapIv,
+        ephemeralPub: copy.ephemeralPub,
+        createdAt: copy.createdAt,
+      })),
+    };
+  }
+
+  @Mutation(() => SavingsEarnChallengeView)
+  @RateLimit('money')
+  async requestSavingsEarnSignerChallenge(
+    @Context('req') req: ObibaRequest,
+    @Args('publicKey') publicKey: string,
+  ): Promise<SavingsEarnChallengeView> {
+    const ctx = this.context(req);
+    return this.guard(() => this.providers.nearEarn.issueSignerChallenge(ctx, publicKey.trim()));
+  }
+
+  @Mutation(() => SavingsEarnSignerView)
+  @RateLimit('money')
+  async registerSavingsEarnSigner(
+    @Context('req') req: ObibaRequest,
+    @Args('input') input: RegisterSavingsEarnSignerInput,
+  ): Promise<SavingsEarnSignerView> {
+    const ctx = this.context(req);
+    if (input.passkeyCopy.kind !== 'passkey' || input.kitCopy.kind !== 'kit') {
+      throw appError('BAD_INPUT', 'kind');
+    }
+    await this.guard(() =>
+      this.providers.nearEarn.registerSigner(ctx, {
+        publicKey: input.publicKey.trim(),
+        challenge: input.challenge,
+        signature: input.signature.trim(),
+        passkeyCopy: {
+          copyId: input.passkeyCopy.copyId,
+          kind: 'passkey',
+          refId: input.passkeyCopy.refId,
+          wrappedKey: input.passkeyCopy.wrappedKey,
+          wrapIv: input.passkeyCopy.wrapIv,
+          ephemeralPub: null,
+        },
+        kitCopy: {
+          copyId: input.kitCopy.copyId,
+          kind: 'kit',
+          refId: input.kitCopy.refId,
+          wrappedKey: input.kitCopy.wrappedKey,
+          wrapIv: input.kitCopy.wrapIv,
+          ephemeralPub: input.kitCopy.ephemeralPub ?? null,
+        },
+      }),
+    );
+    await this.audit.record({ actor: ctx.uid, action: 'savings.earn.signer.register', outcome: 'ALLOWED' });
+    return this.savingsEarnSigner(req);
+  }
+
+  @Mutation(() => Boolean)
+  @RateLimit('money')
+  async saveSavingsEarnKeyCopy(
+    @Context('req') req: ObibaRequest,
+    @Args('input') input: SavingsEarnKeyCopyInput,
+  ): Promise<boolean> {
+    const ctx = this.context(req);
+    if (input.kind !== 'passkey' && input.kind !== 'kit') throw appError('BAD_INPUT', 'kind');
+    const saved = await this.guard(() =>
+      this.providers.nearEarn.saveKeyCopy(ctx, {
+        copyId: input.copyId,
+        kind: input.kind as 'passkey' | 'kit',
+        refId: input.refId,
+        wrappedKey: input.wrappedKey,
+        wrapIv: input.wrapIv,
+        ephemeralPub: input.ephemeralPub ?? null,
+      }),
+    );
+    await this.audit.record({ actor: ctx.uid, action: 'savings.earn.key_copy.save', outcome: 'ALLOWED', details: { kind: input.kind } });
+    return saved;
+  }
+
+  @Mutation(() => Boolean)
+  @RateLimit('money')
+  async deleteSavingsEarnKeyCopy(
+    @Context('req') req: ObibaRequest,
+    @Args('copyId') copyId: string,
+  ): Promise<boolean> {
+    const ctx = this.context(req);
+    const deleted = await this.guard(() => this.providers.nearEarn.deleteKeyCopy(ctx, copyId.trim()));
+    if (deleted) {
+      await this.audit.record({ actor: ctx.uid, action: 'savings.earn.key_copy.delete', outcome: 'ALLOWED' });
+    }
+    return deleted;
+  }
+
+  @Mutation(() => SavingsEarnUnlockView)
+  @RateLimit('money')
+  async unlockSavingsEarn(
+    @Context('req') req: ObibaRequest,
+    @Args('signedDataJson') signedDataJson: string,
+  ): Promise<SavingsEarnUnlockView> {
+    const ctx = this.context(req);
+    const signedData = this.parseJson(signedDataJson, 'signedDataJson');
+    const unlocked = await this.guard(() => this.providers.nearEarn.authenticateSession(ctx, signedData));
+    await this.audit.record({ actor: ctx.uid, action: 'savings.earn.unlock', outcome: 'ALLOWED' });
+    return unlocked;
+  }
+
+  @Mutation(() => SavingsEarnDepositQuoteView)
+  @RateLimit('money')
+  async quoteSavingsEarnDeposit(
+    @Context('req') req: ObibaRequest,
+    @Args('input') input: SavingsEarnDepositQuoteInput,
+  ): Promise<SavingsEarnDepositQuoteView> {
+    const ctx = this.context(req);
+    if (!UNITS.test(input.amountUnits) || BigInt(input.amountUnits) <= 0n) throw appError('BAD_INPUT', 'amountUnits');
+    if (input.requestKey && !UUID.test(input.requestKey)) throw appError('BAD_INPUT', 'requestKey');
+    const quote = await this.guard(() =>
+      this.providers.nearEarn.quoteEarnDeposit(ctx, {
+        originKey: input.originKey.trim(),
+        amountUnits: input.amountUnits,
+        refundAddress: input.refundAddress.trim(),
+        dry: input.dry,
+        requestKey: input.requestKey ?? undefined,
+      }),
+    );
+    if (!input.dry && quote.operationId) {
+      await this.audit.record({
+        actor: ctx.uid,
+        action: 'savings.earn.deposit.prepare',
+        target: quote.operationId,
+        outcome: 'ALLOWED',
+      });
+    }
+    return quote;
+  }
+
+  @Mutation(() => SavingsEarnWithdrawalPreparedView)
+  @RateLimit('money')
+  async prepareSavingsEarnWithdrawal(
+    @Context('req') req: ObibaRequest,
+    @Args('input') input: PrepareSavingsEarnWithdrawalInput,
+  ): Promise<SavingsEarnWithdrawalPreparedView> {
+    const ctx = this.context(req);
+    if (!UNITS.test(input.shareAmountUnits) || BigInt(input.shareAmountUnits) <= 0n) throw appError('BAD_INPUT', 'shareAmountUnits');
+    if (!UUID.test(input.requestKey)) throw appError('BAD_INPUT', 'requestKey');
+    const prepared = await this.guard(() =>
+      this.providers.nearEarn.prepareEarnWithdrawal(ctx, {
+        destinationKey: input.destinationKey.trim(),
+        shareAmountUnits: input.shareAmountUnits,
+        destinationAddress: input.destinationAddress.trim(),
+        requestKey: input.requestKey,
+      }),
+    );
+    await this.audit.record({
+      actor: ctx.uid,
+      action: 'savings.earn.withdraw.prepare',
+      target: prepared.operationId,
+      outcome: 'ALLOWED',
+    });
+    return prepared;
+  }
+
+  @Mutation(() => SavingsEarnWithdrawalSubmittedView)
+  @RateLimit('money')
+  async submitSavingsEarnWithdrawal(
+    @Context('req') req: ObibaRequest,
+    @Args('operationId', { type: () => ID }) operationId: string,
+    @Args('signedDataJson') signedDataJson: string,
+  ): Promise<SavingsEarnWithdrawalSubmittedView> {
+    const ctx = this.context(req);
+    if (!UUID.test(operationId)) throw appError('BAD_INPUT', 'operationId');
+    const signedData = this.parseJson(signedDataJson, 'signedDataJson');
+    const result = await this.guard(() => this.providers.nearEarn.submitEarnWithdrawal(ctx, operationId, signedData));
+    await this.audit.record({
+      actor: ctx.uid,
+      action: 'savings.earn.withdraw.submit',
+      target: result.operationId,
+      outcome: 'ALLOWED',
+    });
+    return result;
+  }
+
+  @Mutation(() => SavingsEarnReconciliationView)
+  @RateLimit('savings_read')
+  async reconcileSavingsEarnOperation(
+    @Context('req') req: ObibaRequest,
+    @Args('operationId', { type: () => ID }) operationId: string,
+  ): Promise<SavingsEarnReconciliationView> {
+    const ctx = this.context(req);
+    if (!UUID.test(operationId)) throw appError('BAD_INPUT', 'operationId');
+    const res = await this.guard(() => this.providers.nearEarn.reconcile(ctx, operationId));
+    return res.reconciled
+      ? { reconciled: true, operationId: res.operationId, state: res.state, txRef: res.txRef, retryable: false, reason: null }
+      : { reconciled: false, operationId: res.operationId, state: null, txRef: null, retryable: res.retryable, reason: res.reason };
+  }
+
+  private parseJson(raw: string, field: string): unknown {
+    try {
+      return JSON.parse(raw);
+    } catch {
+      throw appError('BAD_INPUT', field);
+    }
+  }
+
   private verb(raw: string): SavingsVerb {
     if (raw !== 'ADD' && raw !== 'SEND' && raw !== 'WITHDRAW') throw appError('BAD_INPUT', 'verb');
     return raw;
@@ -682,7 +1014,13 @@ export class SavingsResolver {
       return await run();
     } catch (error) {
       if (error instanceof SavingsError) {
-        if (error.code === 'NO_PROVIDER_FOR_VERB' || error.code === 'ACCOUNT_NOT_READY' || error.code === 'NO_PROVIDER_FOR_PAYOUT') {
+        if (
+          error.code === 'NO_PROVIDER_FOR_VERB' ||
+          error.code === 'ACCOUNT_NOT_READY' ||
+          error.code === 'NO_PROVIDER_FOR_PAYOUT' ||
+          error.code === 'PROVIDER_NOT_CONFIGURED' ||
+          error.code === 'BALANCE_UNAVAILABLE'
+        ) {
           throw appError('SERVICE_PAUSED', 'savings');
         }
         if (error.code === 'SCOPE_UNSUPPORTED' || error.code === 'SCOPE_MISMATCH') throw appError('BAD_INPUT', 'businessId');

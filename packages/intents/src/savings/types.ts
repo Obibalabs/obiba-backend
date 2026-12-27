@@ -239,6 +239,7 @@ export interface SavingsAuthorizationChallenge {
 export interface SavingsAuthorizationInput {
   digest: string;
   signature: readonly string[];
+  payloadJson?: string;
 }
 
 export interface SavingsBackgroundSync {
