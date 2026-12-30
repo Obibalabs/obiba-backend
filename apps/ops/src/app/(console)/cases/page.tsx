@@ -11,7 +11,6 @@ import { Amount, Banner, Button, Copyable, cx, Empty, Field, Freshness, KeyValue
 import { api, ApiError, useResource } from '@/lib/api';
 import { EmployerReviews } from '@/features/employer-reviews';
 import { shortId } from '@/lib/format';
-import { approveWithPasskey, createStaffPasskey } from '@/lib/staff-passkey';
 import { HEALTH, SEVERITY, statusLabel } from '@/lib/labels';
 import { age } from '@/lib/time';
 import type { Employer, Incident, IncidentDetail, Overview, ReviewItem } from '@/lib/types';
@@ -57,11 +56,10 @@ interface SupportCase {
   signed: ('support' | 'security')[];
 }
 
-interface Decision {
-  decision: Record<string, unknown>;
-  challenge: string;
-  rpId: string;
-}
+const DESK_WAIT_MS = 10 * 60_000;
+const DESK_POLL_MS = 2_500;
+const WAITING = 'approve on your desk page first';
+const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
 type Desk = 'support' | 'security' | null;
 
@@ -192,34 +190,16 @@ function Restores({ res }: { res: ReturnType<typeof useResource<SupportCase[]>> 
 }
 
 function RecoveryTools() {
-  const { session } = useSession();
-  const me = useResource<{ on: boolean; desk: Desk; rpId: string | null }>('/v1/support-cases/desk/me');
+  const me = useResource<{ on: boolean; desk: Desk; url: string | null }>('/v1/support-cases/desk/me');
   const log = useResource<{ ok: boolean; console: string | null; support: string | null; security: string | null }>(me.data?.on ? '/v1/support-cases/log/check' : null);
-  const [entry, setEntry] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  if (!me.data?.on || !me.data.rpId) return null;
-  const { desk, rpId } = me.data;
-  const create = async () => {
-    setError(null);
-    try {
-      setEntry(JSON.stringify({ email: session.email.toLowerCase(), desk: desk ?? 'support', key: await createStaffPasskey(session.email, rpId) }));
-    } catch {
-      setError('The passkey was not created. Try again.');
-    }
-  };
+  if (!me.data?.on) return null;
+  const { desk, url } = me.data;
   return (
     <div className="mt-6 grid gap-x-10 gap-y-5 border-t border-line pt-5 sm:grid-cols-2">
       <div>
         <h3 className="text-sm font-semibold text-ink">Your approval passkey</h3>
-        <p className="mt-0.5 text-sm text-muted">{desk ? `You are on the ${desk} team. Each approval asks for your own passkey.` : 'You are not on a recovery team, so you cannot approve restores.'}</p>
-        <Button className="mt-3" onClick={create}>{desk ? 'Replace passkey' : 'Create passkey'}</Button>
-        {entry && (
-          <div className="mt-3 text-sm text-muted">
-            Send this line to whoever maintains the recovery roster. It works once both teams have added it.
-            <div className="mt-1.5 break-all font-mono text-[12px] text-ink-2"><Copyable value={entry} /></div>
-          </div>
-        )}
-        {error && <p className="mt-2 text-sm text-critical" role="alert">{error}</p>}
+        <p className="mt-0.5 text-sm text-muted">{desk ? `You are on the ${desk} team. You approve on your team's own page, with your own passkey.` : 'You are not on a recovery team, so you cannot approve restores.'}</p>
+        {url && <a href={url} target="_blank" rel="noreferrer" className="mt-3 inline-block text-sm font-medium text-brand-ink hover:underline">Create or replace your passkey</a>}
       </div>
       <div>
         <h3 className="text-sm font-semibold text-ink">Recovery log</h3>
@@ -272,20 +252,34 @@ function RestoreDrawer({ id, onClose, onChanged }: { id: string; onClose: () => 
     setBusy(kind);
     setError(null);
     try {
-      let signature: unknown;
+      const body = kind === 'verify' ? { checks, notes: text } : kind === 'approve' || kind === 'clear' ? { note: text } : { reason: text };
+      const send = () => api(`/v1/support-cases/${id}/${kind}`, { method: 'POST', body });
       if (c?.needsPasskey && (kind === 'verify' || kind === 'approve' || kind === 'clear')) {
-        const d = await api<Decision>(`/v1/support-cases/${id}/decision`);
-        signature = { decision: d.decision, response: await approveWithPasskey(d.challenge, d.rpId) };
-      }
-      const body = kind === 'verify' ? { checks, notes: text, signature } : kind === 'approve' || kind === 'clear' ? { note: text, signature } : { reason: text };
-      await api(`/v1/support-cases/${id}/${kind}`, { method: 'POST', body });
+        const page = window.open('', '_blank');
+        if (!page) throw new ApiError(0, 'Allow pop-ups for this site, then try again.');
+        page.opener = null;
+        try {
+          page.location.href = (await api<{ url: string }>(`/v1/support-cases/${id}/page`)).url;
+        } catch (e) {
+          page.close();
+          throw e;
+        }
+        for (const until = Date.now() + DESK_WAIT_MS; ; await pause(DESK_POLL_MS)) {
+          try {
+            await send();
+            break;
+          } catch (e) {
+            if (!(e instanceof ApiError) || e.message !== WAITING || Date.now() > until) throw e;
+          }
+        }
+      } else await send();
       toast({ tone: 'positive', title: { verify: 'Verification recorded', approve: 'Restore approved', clear: 'Review cleared', escalate: 'Sent to security', reject: 'Request rejected' }[kind] });
       setText('');
       setRejecting(false);
       res.refresh();
       onChanged();
     } catch (e) {
-      setError(e instanceof ApiError ? e.message : e instanceof DOMException ? 'The passkey was not used. Try again.' : 'The request failed.');
+      setError(e instanceof ApiError ? e.message : 'The request failed.');
       res.refresh();
     } finally {
       setBusy(null);
@@ -351,7 +345,7 @@ function RestoreDrawer({ id, onClose, onChanged }: { id: string; onClose: () => 
           ) : c.status === 'OPEN' ? (
             <section>
               <h3 className="text-sm font-semibold text-ink">Verify the person</h3>
-              <p className="mt-0.5 text-sm text-muted">Confirm every check yourself, then approve with your passkey. Someone on the security team approves after you.</p>
+              <p className="mt-0.5 text-sm text-muted">Confirm every check yourself, then approve on your team&apos;s page with the code from the customer&apos;s new phone. Someone on the security team approves after you.</p>
               <div className="mt-3 divide-y divide-hairline rounded-md border border-line">
                 {c.requiredChecks.map((k) => (
                   <label key={k} className="flex cursor-pointer gap-3 px-3 py-2.5 hover:bg-hover">

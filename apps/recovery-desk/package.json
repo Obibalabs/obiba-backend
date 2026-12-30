@@ -5,6 +5,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "start": "node dist/main.js",
+    "seed": "node dist/seed-cli.js",
     "test": "jest --runInBand",
     "typecheck": "tsc --noEmit"
   },

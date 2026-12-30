@@ -977,6 +977,7 @@ type Mutation {
   cancelWithdrawal(id: ID!): Boolean!
   changeAccountLimit(dailyLimit: String!): AccountChangeView!
   changeHandle(handle: String!): Me!
+  changeRecoveryDesks: AccountChangeView!
   chooseReceiveAccount(personalAccountId: ID!): ReceiveRoute!
   claimPendingPrivatePayment(paymentId: String, token: String): PendingPrivateClaim!
   completePersonalAccountDeletion(accountId: ID!): PersonalAccount!
@@ -2345,6 +2346,7 @@ type RecoverySavingsView {
 
 type RecoveryVaultView {
   accountId: String
+  contactName: String
   contactPhone: String
   guardianBoxKey: String
   needed: [String!]!
