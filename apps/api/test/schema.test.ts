@@ -36,6 +36,7 @@ import { SavingsResolver } from '../src/modules/savings.resolver';
 import { WithdrawalOrdersResolver } from '../src/modules/withdrawal-orders.resolver';
 import { SavingsPasskeyResolver } from '../src/modules/savings-passkey.resolver';
 import { FinancialProofsResolver } from '../src/modules/financial-proofs.resolver';
+import { RecordAccessResolver } from '../src/modules/record-access.resolver';
 import { StatementsResolver } from '../src/modules/statements.resolver';
 import { StarknetResolver } from '../src/modules/starknet.resolver';
 
@@ -45,6 +46,7 @@ const RESOLVERS = [
   FinancialProofsResolver,
   RecoveryVaultResolver,
   StatementsResolver,
+  RecordAccessResolver,
   AccountResolver,
   ActivityResolver,
   CommerceResolver,

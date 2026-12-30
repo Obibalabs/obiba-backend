@@ -21,6 +21,7 @@ import {
   defaultEarnInstrument,
   deriveEd25519SignerId,
   findBnbConfidentialOrigin,
+  rescaleUnits,
   validRefundAddress,
   validateRawEd25519MultiPayload,
   validateWithdrawalIntentPayload,
@@ -44,6 +45,8 @@ import {
   type SavingsProviderCapabilities,
   type SavingsReconciliation,
   type SavingsRecipientResolution,
+  type SavingsStatement,
+  type SavingsStatementRow,
   type VaultRpcClient,
 } from '@obiba/intents';
 import type { AppConfig } from '../../config';
@@ -145,6 +148,7 @@ export interface StoredEarnOperation {
   intentHash: string | null;
   destinationTxHash: string | null;
   preBalanceShares: string | null;
+  settledUnits?: string | null;
   reason: string | null;
   occurredAt: string;
   updatedAt: string;
@@ -170,6 +174,18 @@ export interface ConfidentialRecipient {
   ref: string | null;
   signerId: string | null;
   senderHeld: boolean;
+}
+
+export interface ConfidentialMove {
+  id: string;
+  kind: 'ADD' | 'WITHDRAW' | 'EARN_ON' | 'EARN_OFF' | 'SEND' | 'RECEIVE' | 'SALARY';
+  fromAsset: string | null;
+  toAsset: string | null;
+  amountUnits: string;
+  outUnits: string;
+  decimals: number;
+  label: string | null;
+  at: string;
 }
 
 export type RecipientLookup = { uid: string } | { ref: string } | { query: string };
@@ -206,6 +222,7 @@ export type OperationPatch = Partial<
     | 'intentHash'
     | 'destinationTxHash'
     | 'preBalanceShares'
+    | 'settledUnits'
   >
 > & { updatedAt: string };
 
@@ -223,6 +240,7 @@ const PATCH_COLUMNS: Record<keyof OperationPatch, string> = {
   intentHash: 'intent_hash',
   destinationTxHash: 'destination_tx_hash',
   preBalanceShares: 'pre_balance_shares',
+  settledUnits: 'settled_units',
   updatedAt: 'updated_at',
 };
 
@@ -261,6 +279,52 @@ function depositArrived(op: StoredEarnOperation, all: readonly StoredEarnOperati
   return BigInt(shares) >= required;
 }
 
+interface Bucket {
+  balance: bigint;
+  shares: bigint;
+}
+
+export function statementOf(moves: readonly ConfidentialMove[], from: Date, to: Date): { opening: Bucket; closing: Bucket; now: Bucket; provable: boolean; rows: SavingsStatementRow[] } {
+  const now: Bucket = { balance: 0n, shares: 0n };
+  let opening: Bucket = { ...now };
+  let closing: Bucket = { ...now };
+  let provable = true;
+  const rows: SavingsStatementRow[] = [];
+  for (const m of [...moves].sort((a, b) => Date.parse(a.at) - Date.parse(b.at) || a.id.localeCompare(b.id))) {
+    const amount = BigInt(m.amountUnits);
+    const out = BigInt(m.outUnits);
+    const intoEarn = m.toAsset === placeAsset('EARN');
+    const fromEarn = m.fromAsset === placeAsset('EARN');
+    const lines: Array<[SavingsStatementRow['verb'], bigint]> = [];
+    if (m.kind === 'ADD') {
+      const paid = intoEarn ? BigInt(rescaleUnits(m.amountUnits, m.decimals, PRODUCT_DECIMALS)) : out;
+      lines.push(['ADD', paid]);
+      if (intoEarn) lines.push(['EARN_ON', -paid]);
+      if (intoEarn) now.shares += out;
+    } else if (m.kind === 'WITHDRAW') {
+      const left = fromEarn ? BigInt(rescaleUnits(m.outUnits, m.decimals, PRODUCT_DECIMALS)) : amount;
+      if (fromEarn) lines.push(['EARN_OFF', left]);
+      lines.push(['WITHDRAW', -left]);
+      if (fromEarn) now.shares -= amount;
+    } else if (m.kind === 'EARN_ON') {
+      lines.push(['EARN_ON', -amount]);
+      now.shares += out;
+    } else if (m.kind === 'EARN_OFF') {
+      lines.push(['EARN_OFF', out]);
+      now.shares -= amount;
+    } else lines.push([m.kind, m.kind === 'SEND' ? -amount : amount]);
+    now.balance += lines.reduce((sum, [, units]) => sum + units, 0n);
+    if (now.balance < 0n || now.shares < 0n) provable = false;
+    const at = Date.parse(m.at);
+    if (at < from.getTime()) opening = { ...now };
+    if (at < to.getTime()) closing = { ...now };
+    if (at >= from.getTime() && at < to.getTime()) {
+      lines.forEach(([verb, units], i) => { if (units !== 0n) rows.push({ id: i === 0 ? m.id : `${m.id}:earn`, verb, units: units.toString(), label: m.label, at: m.at }); });
+    }
+  }
+  return { opening, closing, now, provable: provable && opening.shares === 0n && closing.shares === 0n, rows };
+}
+
 export interface NearConfidentialEarnStore {
   getSigner(uid: string): Promise<StoredEarnSigner | null>;
   createSignerWithCopies(uid: string, signer: StoredEarnSigner, copies: readonly StoredEarnKeyCopy[]): Promise<boolean>;
@@ -275,10 +339,11 @@ export interface NearConfidentialEarnStore {
   findOperationByRequestKey(uid: string, requestKey: string): Promise<StoredEarnOperation | null>;
   reserveOperation(uid: string, op: StoredEarnOperation, options: { requireBackups: boolean; staleBefore: string }): Promise<ReserveOutcome>;
   updateOperation(uid: string, id: string, from: readonly SavingsOperationState[], patch: OperationPatch, reservationOnly?: boolean): Promise<StoredEarnOperation | null>;
-  confirmDeposit(uid: string, id: string, shares: string, nowIso: string): Promise<StoredEarnOperation | null>;
+  confirmDeposit(uid: string, id: string, shares: string, nowIso: string, settledUnits?: string): Promise<StoredEarnOperation | null>;
   listOperations(uid: string, limit: number): Promise<StoredEarnOperation[]>;
   findRecipient(uid: string, by: RecipientLookup): Promise<ConfidentialRecipient | null>;
   listPeople(uid: string, limit: number): Promise<ConfidentialPerson[]>;
+  listMoves(uid: string): Promise<ConfidentialMove[]>;
   linkRequest(uid: string, requestId: string, operationId: string): Promise<boolean>;
   linkPending(uid: string, paymentId: string, operationId: string): Promise<boolean>;
   holdSend(uid: string, input: HoldSendInput): Promise<HeldSend>;
@@ -516,6 +581,7 @@ export class PostgresNearConfidentialEarnStore implements NearConfidentialEarnSt
       intentHash: r.intent_hash ? String(r.intent_hash) : null,
       destinationTxHash: r.destination_tx_hash ? String(r.destination_tx_hash) : null,
       preBalanceShares: r.pre_balance_shares === null ? null : String(r.pre_balance_shares),
+      settledUnits: r.settled_units ? String(r.settled_units) : null,
       reason: r.reason ? String(r.reason) : null,
       occurredAt: iso(r.occurred_at)!,
       updatedAt: iso(r.updated_at)!,
@@ -633,7 +699,7 @@ export class PostgresNearConfidentialEarnStore implements NearConfidentialEarnSt
     }
   }
 
-  async confirmDeposit(uid: string, id: string, shares: string, nowIso: string): Promise<StoredEarnOperation | null> {
+  async confirmDeposit(uid: string, id: string, shares: string, nowIso: string, settledUnits?: string): Promise<StoredEarnOperation | null> {
     return withUserTx(this.pool, uid, async (c) => {
       await this.lockSigner(c, uid);
       const { rows } = await c.query<Record<string, unknown>>(
@@ -646,8 +712,8 @@ export class PostgresNearConfidentialEarnStore implements NearConfidentialEarnSt
       const op = all.find((o) => o.id === id);
       if (!op || !depositArrived(op, all, shares)) return null;
       const done = await c.query<Record<string, unknown>>(
-        "update ops.savings_earn_operations set state = 'CONFIRMED', reason = null, updated_at = $3 where uid = $1 and id = $2 returning *",
-        [uid, id, nowIso],
+        "update ops.savings_earn_operations set state = 'CONFIRMED', reason = null, updated_at = $3, settled_units = $4 where uid = $1 and id = $2 returning *",
+        [uid, id, nowIso, settledUnits ?? null],
       );
       return this.mapOp(done.rows[0]!);
     });
@@ -686,6 +752,13 @@ export class PostgresNearConfidentialEarnStore implements NearConfidentialEarnSt
     return withUserTx(this.pool, uid, async (c) => {
       const { rows } = await c.query<{ id: string; received: boolean; units: string; person: string | null; occurred_at: Date }>('select * from ops.my_confidential_people($1)', [limit]);
       return rows.map((r) => ({ id: r.id, received: r.received, units: r.units, person: r.person, occurredAt: r.occurred_at.toISOString() }));
+    });
+  }
+
+  async listMoves(uid: string): Promise<ConfidentialMove[]> {
+    return withUserTx(this.pool, uid, async (c) => {
+      const { rows } = await c.query<{ id: string; kind: ConfidentialMove['kind']; from_asset: string | null; to_asset: string | null; amount_units: string; out_units: string; decimals: number; label: string | null; at: Date }>('select * from ops.my_confidential_moves()');
+      return rows.map((r) => ({ id: r.id, kind: r.kind, fromAsset: r.from_asset, toAsset: r.to_asset, amountUnits: r.amount_units, outUnits: r.out_units, decimals: r.decimals, label: r.label, at: r.at.toISOString() }));
     });
   }
 
@@ -892,12 +965,12 @@ export class InMemoryNearConfidentialEarnStore implements NearConfidentialEarnSt
     return { ...next };
   }
 
-  async confirmDeposit(uid: string, id: string, shares: string, nowIso: string): Promise<StoredEarnOperation | null> {
+  async confirmDeposit(uid: string, id: string, shares: string, nowIso: string, settledUnits?: string): Promise<StoredEarnOperation | null> {
     const op = this.ops.get(id);
     if (!op || op.uid !== uid) return null;
     const all = [...this.ops.values()].filter((o) => o.uid === uid);
     if (!depositArrived(op, all, shares)) return null;
-    const next: StoredEarnOperation = { ...op, state: 'CONFIRMED', reason: null, updatedAt: nowIso };
+    const next: StoredEarnOperation = { ...op, state: 'CONFIRMED', reason: null, updatedAt: nowIso, settledUnits: settledUnits ?? null };
     this.ops.set(id, next);
     return { ...next };
   }
@@ -928,6 +1001,16 @@ export class InMemoryNearConfidentialEarnStore implements NearConfidentialEarnSt
         const other = this.people.get(o.uid === uid ? o.counterpartyUid! : o.uid);
         return { id: o.id, received: o.uid !== uid, units: o.amountUnits, person: other ? `@${other.handle}` : null, occurredAt: o.occurredAt };
       });
+  }
+
+  async listMoves(uid: string): Promise<ConfidentialMove[]> {
+    return [...this.ops.values()]
+      .filter((op) => op.uid === uid && op.state === 'CONFIRMED')
+      .flatMap((op) => op.verb === 'MOVE' ? [] : [{
+        id: op.id, kind: op.verb, fromAsset: op.originAssetId, toAsset: op.destinationAssetId, amountUnits: op.amountUnits,
+        outUnits: op.settledUnits ?? op.quotedOutUnits, decimals: op.decimals, label: null, at: op.updatedAt,
+      }])
+      .sort((a, b) => a.at.localeCompare(b.at));
   }
 
   async linkPending(): Promise<boolean> {
@@ -1394,6 +1477,28 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
       requested: false,
     }]);
     return [...own, ...received].sort((a, b) => Date.parse(b.occurredAt) - Date.parse(a.occurredAt)).slice(0, Math.max(1, limit));
+  }
+
+  async readStatement(ctx: SavingsContext, account: SavingsAccountDescriptor, from: Date, to: Date, limit: number): Promise<SavingsStatement> {
+    assertPersonalScope(ctx);
+    const signer = await this.store.getSigner(ctx.uid);
+    if (!signer || signer.signerId !== account.accountRef) throw new SavingsError('ACCOUNT_NOT_READY', 'no account');
+    const { old } = await this.store.keyState(ctx.uid);
+    const held = await this.fetchHoldings(signer.signerId);
+    const moves = await this.store.listMoves(ctx.uid);
+    const book = statementOf(moves, from, to);
+    const settled = old.every((o) => o.emptiedAt !== null);
+    const emptySince = signer.emptyAt === null ? null : Date.parse(signer.emptyAt);
+    const proven = held.ok
+      ? BigInt(held.units(PRIVATE_USDC_ASSET_ID)) === book.now.balance && BigInt(held.units(defaultEarnInstrument().assetId)) === book.now.shares
+      : emptySince !== null && book.now.balance === 0n && book.now.shares === 0n && moves.every((m) => Date.parse(m.at) <= emptySince);
+    return {
+      decimals: PRODUCT_DECIMALS,
+      complete: settled && proven && book.provable,
+      openingUnits: book.opening.balance.toString(),
+      closingUnits: book.closing.balance.toString(),
+      rows: book.rows.slice(0, limit + 1),
+    };
   }
 
   async resolvePayoutRoute(_ctx: SavingsContext, recipient: SavingsPayoutRecipient): Promise<SavingsPayoutRoute> {
@@ -2352,16 +2457,18 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
       current = moved;
     }
     if (status !== 'SUCCESS') return waiting(status);
+    const arrived = statusRes.swapDetails?.amountOut;
+    const settledUnits = typeof arrived === 'string' && /^[1-9]\d{0,38}$/.test(arrived) ? arrived : undefined;
 
     if (current.verb === 'ADD') {
       const held = await this.fetchHoldings(accountOfOperation(current));
       if (!held.ok) return waiting(held.reason);
-      const confirmed = await this.store.confirmDeposit(ctx.uid, current.id, held.units(current.destinationAssetId), new Date(this.now()).toISOString());
+      const confirmed = await this.store.confirmDeposit(ctx.uid, current.id, held.units(current.destinationAssetId), new Date(this.now()).toISOString(), settledUnits);
       return confirmed ? settled(confirmed) : waiting('awaiting_confidential_balance');
     }
 
     if (current.verb !== 'WITHDRAW') {
-      const moved = await this.move(ctx.uid, current, ['SUBMITTED'], { state: 'CONFIRMED', reason: null });
+      const moved = await this.move(ctx.uid, current, ['SUBMITTED'], { state: 'CONFIRMED', reason: null, settledUnits });
       return moved ? settled(moved) : waiting('state_changed');
     }
 
@@ -2381,7 +2488,7 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
       await this.move(ctx.uid, current, ['SUBMITTED'], { reason: 'receipt_review' });
       return waiting('receipt_review');
     }
-    const confirmed = await this.move(ctx.uid, current, ['SUBMITTED'], { state: 'CONFIRMED', reason: null, destinationTxHash: destTx });
+    const confirmed = await this.move(ctx.uid, current, ['SUBMITTED'], { state: 'CONFIRMED', reason: null, destinationTxHash: destTx, settledUnits });
     return confirmed ? settled(confirmed) : waiting('state_changed');
   }
 }

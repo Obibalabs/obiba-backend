@@ -73,6 +73,8 @@ import { SavingsProviders, SavingsResolver } from './modules/savings.resolver';
 import { ConfidentialPayoutRouting } from './modules/savings/routing';
 import { FinancialProofsResolver } from './modules/financial-proofs.resolver';
 import { StatementsResolver } from './modules/statements.resolver';
+import { RecordAccessResolver } from './modules/record-access.resolver';
+import { RecordAccess } from './modules/record-access/service';
 import { CredentialIssuer } from './modules/financial-proofs/credential';
 import { SalaryEvidence } from './modules/financial-proofs/evidence';
 import { FinancialProofs } from './modules/financial-proofs/service';
@@ -194,6 +196,8 @@ export class AppModule {
       FinancialProofs,
       FinancialProofsResolver,
       StatementsResolver,
+      RecordAccess,
+      RecordAccessResolver,
       StarknetBackendService,
       SavingsPasskeyResolver,
       StarknetResolver,

@@ -57,6 +57,8 @@ export const RULES: Record<string, Rule> = {
   commerce_write: { points: 30, duration: 60, key: 'uid', onStoreFailure: 'deny' },
   invoice_pay_quote: { points: 10, duration: 60, key: 'ip', onStoreFailure: 'deny' },
   account_statement: { points: 20, duration: 60, key: 'uid', onStoreFailure: 'deny' },
+  record_access_change: { points: 20, duration: 3_600, key: 'uid', onStoreFailure: 'deny' },
+  record_access_open: { points: 30, duration: 60, key: 'uid', onStoreFailure: 'deny' },
   financial_proof_check: { points: 30, duration: 60, key: 'uid', onStoreFailure: 'deny' },
   financial_proof_issue: { points: 20, duration: 86_400, key: 'uid', onStoreFailure: 'deny' },
   financial_proof_view: { points: 30, duration: 60, key: 'ip', onStoreFailure: 'deny' },

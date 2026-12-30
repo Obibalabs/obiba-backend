@@ -116,7 +116,7 @@ export interface SavingsHistoryEntry {
 
 export interface SavingsStatementRow {
   id: string;
-  verb: SavingsVerb | 'RECEIVE' | 'PAYOUT' | 'EARN_ON' | 'EARN_OFF';
+  verb: SavingsVerb | 'RECEIVE' | 'PAYOUT' | 'EARN_ON' | 'EARN_OFF' | 'SALARY';
   units: string;
   label: string | null;
   at: string;

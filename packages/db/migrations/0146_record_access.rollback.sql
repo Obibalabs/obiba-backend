@@ -1,0 +1,10 @@
+drop function ops.open_record_access(bytea, text, timestamptz, timestamptz);
+drop function ops.cancel_record_access(uuid);
+drop function ops.my_record_access(text);
+drop function ops.grant_record_access(uuid, text, text, text, text, timestamptz, timestamptz, bytea, text, timestamptz);
+drop function ops.record_access_auditor(text);
+drop function ops.may_share_records(text, text);
+drop table ops.record_access_events;
+drop table ops.record_access;
+drop function ops.record_access_frozen();
+drop function ops.record_access_events_kept();

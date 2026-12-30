@@ -10,6 +10,11 @@ import { PayrollSchedules, ScheduledPayrolls } from './schedules';
 import { Team, TEAM_DEFAULTS } from './team';
 import { TREASURY_ASSET } from './treasury';
 
+interface TreasuryBooks {
+  availableUnits: string;
+  fees: Array<{ runId: string; units: string }>;
+}
+
 export class NearLiveDirectory extends PgLiveDirectory {
   async nearPayoutAccounts(uids: string[]): Promise<Map<string, string>> {
     const { rows } = await this.live.query<{ uid: string; account: string }>('select uid, account from bridge.near_payout_recipients($1::text[])', [uids]);
@@ -20,6 +25,12 @@ export class NearLiveDirectory extends PgLiveDirectory {
     const { rows } = await this.live.query('select * from bridge.near_treasury($1)', [businessId]);
     const r = rows[0];
     return r ? { chainId: r.chain_id, state: r.state, policyVersion: r.policy_version, availableUnits: r.available_units, founderUid: r.founder_uid } : null;
+  }
+
+  async treasuryBooks(businessId: string): Promise<TreasuryBooks> {
+    const { rows } = await this.live.query<{ available_units: string; fees: TreasuryBooks['fees'] }>('select available_units, fees from bridge.treasury_books($1)', [businessId]);
+    if (!rows[0]) throw new Error('treasury not found');
+    return { availableUnits: rows[0].available_units, fees: rows[0].fees };
   }
 
   async draftNearOrder(d: NearOrderDraft): Promise<string> {
@@ -70,9 +81,15 @@ export class NearTreasuryBalance {
         const held = (await c.query<{ available: string; reserved: string }>('SELECT available_units::text AS available, reserved_units::text AS reserved FROM business_treasury_accounts WHERE business_id = $1 FOR UPDATE', [b.id])).rows[0]!;
         const busy = await c.query("SELECT 1 FROM payroll_runs WHERE business_id = $1 AND state IN ('approved', 'executing') LIMIT 1", [b.id]);
         if (busy.rowCount || held.reserved !== '0') return 0;
-        const actual = BigInt((await this.directory.nearTreasury(b.canonical_id))!.availableUnits);
-        const added = actual - BigInt(held.available);
-        if (added === 0n) return 0;
+        const books = await this.directory.treasuryBooks(b.canonical_id);
+        const actual = BigInt(books.availableUnits);
+        let fees = 0n;
+        for (const fee of books.fees) {
+          const noted = await c.query('UPDATE payroll_runs SET return_fee_units = $3, return_fee_at = to_timestamp($4) WHERE id = $1 AND business_id = $2 AND return_fee_units IS NULL', [fee.runId, b.id, fee.units, now]);
+          if (noted.rowCount) fees += BigInt(fee.units);
+        }
+        const added = actual - BigInt(held.available) + fees;
+        if (added === 0n && fees === 0n) return 0;
         await c.query('UPDATE business_treasury_accounts SET available_units = $2, updated_at = to_timestamp($3) WHERE business_id = $1', [b.id, actual.toString(), now]);
         if (added > 0n) {
           const id = randomUUID();

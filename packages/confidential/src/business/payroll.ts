@@ -95,6 +95,8 @@ ALTER TABLE payroll_items ADD COLUMN IF NOT EXISTS stage TEXT;
 ALTER TABLE payroll_items ADD COLUMN IF NOT EXISTS fee_ceiling_units NUMERIC(39, 0) CHECK (fee_ceiling_units >= 0);
 ALTER TABLE payroll_items ADD COLUMN IF NOT EXISTS fee_units NUMERIC(39, 0) CHECK (fee_units >= 0);
 ALTER TABLE payroll_items ADD COLUMN IF NOT EXISTS closed_at TIMESTAMPTZ;
+ALTER TABLE payroll_runs ADD COLUMN IF NOT EXISTS return_fee_units NUMERIC(39, 0) CHECK (return_fee_units > 0);
+ALTER TABLE payroll_runs ADD COLUMN IF NOT EXISTS return_fee_at TIMESTAMPTZ;
 ALTER TABLE payroll_items ADD COLUMN IF NOT EXISTS failure TEXT CHECK (failure IS NULL OR failure ~ '^[a-z_]{2,48}$');
 ALTER TABLE payroll_items ADD COLUMN IF NOT EXISTS provider_id TEXT CHECK (provider_id IS NULL OR provider_id ~ '^[a-z0-9][a-z0-9-]{2,40}$');
 ALTER TABLE payroll_items DROP CONSTRAINT IF EXISTS payroll_items_state_check;

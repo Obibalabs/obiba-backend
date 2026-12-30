@@ -388,6 +388,35 @@ test('a confidential request is paid even when the person asking has no account 
   expect(Number(coins(yaw))).toBe(1_200_000);
 });
 
+test('a statement shows both sides of a payment and only prints balances the records prove', async () => {
+  const [abena, kwame] = ['abena', 'kwame'].map((n) => new Person(() => env, `uid-send-${n}`, newPersonKey())) as [Person, Person];
+  await seedUser(db, abena.uid, { account: 'u-abena00001.obiba.near', handle: 'abena_s' });
+  await seedUser(db, kwame.uid, { account: 'u-kwame00001.obiba.near', handle: 'kwame_s' });
+  for (const p of [abena, kwame]) await p.register();
+  const range = { f: new Date(Date.now() - 3_600_000).toISOString(), t: new Date(Date.now() + 3_600_000).toISOString() };
+  const read = async (p: Person, r = range) =>
+    ((await p.ask('query($f: String!, $t: String!) { accountStatement(from: $f, to: $t) { name confidential decimals openingUnits closingUnits needsDevice rows { kind units label } } }', r)) as Array<Record<string, any>>).find((a) => a.confidential)!;
+  expect(await read(abena)).toMatchObject({ openingUnits: null, closingUnits: null, rows: [] });
+  await db.admin.query(
+    `insert into ops.savings_earn_operations(id, uid, request_key, verb, state, origin_key, origin_asset_id, destination_asset_id, amount_units, quoted_out_units, min_out_units, decimals, recipient_address, refund_address, signed_quote_json, requested_deadline, quote_deadline, settled_units)
+     values ($1, $2, $3, 'ADD', 'CONFIRMED', 'USDT_BNB', 'x', $4, '5000000000000000000', '4990000', '4900000', 18, $5, '0x1', '{}', now(), now(), '4995000')`,
+    [randomUUID(), abena.uid, randomUUID(), PRIVATE_USDC_ASSET_ID, abena.key.signerId]);
+  held.set(abena.key.signerId, 4_995_000n);
+  const p = await abena.prepareSend((await abena.route('@kwame_s')).ref!, '1500000');
+  await abena.submit(p);
+  await later(p.operationId);
+  await worker.run();
+  const rows = [{ kind: 'SAVINGS_ADD', units: '49950000', label: null }, { kind: 'SAVINGS_SEND', units: '-15000000', label: expect.any(String) }];
+  expect(await read(abena)).toMatchObject({ openingUnits: null, closingUnits: null, rows });
+  await abena.unlock();
+  await kwame.unlock();
+  expect(await read(abena)).toEqual({ name: 'Confidential', confidential: true, decimals: 7, needsDevice: false, openingUnits: '0', closingUnits: '34950000', rows });
+  expect(await read(kwame)).toMatchObject({ openingUnits: '0', closingUnits: '15000000', rows: [{ kind: 'SAVINGS_RECEIVE', units: '15000000', label: expect.any(String) }] });
+  expect(await read(abena, { f: new Date(Date.now() - 7_200_000).toISOString(), t: range.f })).toMatchObject({ openingUnits: '0', closingUnits: '0', rows: [] });
+  held.set(kwame.key.signerId, 1_500_001n);
+  expect(await read(kwame)).toMatchObject({ openingUnits: null, closingUnits: null, rows: [{ units: '15000000' }] });
+});
+
 test('is off unless switched on, and stops with the transfers switch', async () => {
   const to = await ref();
   const client = env.app.get<{ set(k: string, v: string): Promise<unknown> }>(REDIS, { strict: false });

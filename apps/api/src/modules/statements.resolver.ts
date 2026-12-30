@@ -69,7 +69,10 @@ export class StatementsResolver {
   @RateLimit('account_statement')
   async accountStatement(@Context('req') req: ObibaRequest, @Args('from') rawFrom: string, @Args('to') rawTo: string): Promise<AccountStatement[]> {
     const { from, to } = statementRange(rawFrom, rawTo);
-    const identity = identityOf(req);
+    return this.read(identityOf(req), from, to);
+  }
+
+  async read(identity: Pick<ReturnType<typeof identityOf>, 'uid' | 'email' | 'emailVerified' | 'authTime'>, from: Date, to: Date): Promise<AccountStatement[]> {
     const { uid } = identity;
     const accounts = await withUserTx(this.pool, uid, async (c) =>
       (await c.query<{ label: string; account_type: string; asset_decimals: number; s: PublicStatement | null }>(

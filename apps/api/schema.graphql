@@ -758,6 +758,12 @@ input FinishPasskeyRegistrationInput {
   wrappedKey: String!
 }
 
+type GrantedRecordAccess {
+  accessId: ID!
+  expiresAt: String!
+  url: String!
+}
+
 type HandleAvailability {
   available: Boolean!
   handle: String!
@@ -965,6 +971,7 @@ type Mutation {
   beginPersonalStarknetWithdrawalApproval(input: PersonalStarknetWithdrawalInput!): PaymentApproval!
   beginPersonalWithdrawalApproval(input: PersonalWithdrawalInput!): PaymentApproval!
   beginPrivateKeyUnlock: PasskeySignInOptions!
+  beginRecordAccessApproval(input: RecordAccessInput!): PaymentApproval!
   beginRecoveryPasskey: RecoveryPasskeyOptions!
   beginSupportPasskey(token: String!): SupportPasskeyOptions!
   beginTreasuryDecisionApproval(businessId: ID!, instructionHash: String!, transferId: ID!): PaymentApproval!
@@ -980,6 +987,7 @@ type Mutation {
   cancelPayroll(businessId: ID!, runId: ID!): Int!
   cancelPendingPrivatePayment(paymentId: String!): String!
   cancelPersonalAccountDeletion(accountId: ID!): PersonalAccount!
+  cancelRecordAccess(accessId: ID!): Boolean!
   cancelRecovery(signedDelegate: String!): RecoveryView!
   cancelRecoveryDelegate(accountId: String!, publicKey: String!): UnsignedDelegateView!
   cancelRecoveryWithDevice(accountId: String!, signedDelegate: String!): Boolean!
@@ -1026,6 +1034,7 @@ type Mutation {
   finishPasskeySignIn(label: String, responseJson: String!): PasskeySignInGrant!
   finishSavingsEarnMove(fromPublicKey: String!): Boolean!
   fundBusinessTreasury(approvalJson: String, businessId: ID!, clientId: String!, note: String, sourceAccountId: ID, units: String!): TreasuryTransfer!
+  grantRecordAccess(approvalJson: String!, input: RecordAccessInput!): GrantedRecordAccess!
   holdSavingsSend(clientId: String!, moneyRequestId: ID, to: String!, units: String!): HeldSavingsSendView!
   initiatePersonalAccountTransfer(input: InitiatePersonalTransferInput!): PersonalAccountTransfer!
   inviteEmployee(businessId: ID!, email: String!, name: String!): InvitationIssued!
@@ -2130,6 +2139,7 @@ type Query {
   receiveActivity(routeId: ID!): [ReceiveActivity!]!
   receiveOptions(businessId: String, personalAccountId: ID): ReceiveOptions!
   recipient(query: String!): Recipient
+  recordAccess(businessId: ID): [RecordAccessSummary!]!
   recovery: RecoveryView
   recoveryAlert(accountId: String!): RecoveryAlert!
   recoveryChallenge(newPublicKey: String!): RecoveryChallenge!
@@ -2155,6 +2165,7 @@ type Query {
   savingsRecipient(query: String!): SavingsRecipientView!
   savingsRecipientRoutes(query: String!): SavingsRoutesView!
   savingsViewingKeyCustody: [SavingsCustodyView!]!
+  sharedRecords(from: String, key: String!, to: String): SharedRecords!
   simulatedOffRamps(first: Int! = 10): [SimulatedOffRampView!]!
   spendingLimit: SpendingLimit!
   spendingPlan(amountUnits: String!, sourceAccountId: ID!): SpendingPlanView!
@@ -2296,6 +2307,26 @@ type RecipientPreview {
   row: Int!
   tag: String
   wallet: String
+}
+
+input RecordAccessInput {
+  auditor: String!
+  businessId: ID
+  from: String!
+  to: String!
+  validDays: Int!
+}
+
+type RecordAccessSummary {
+  accessId: ID!
+  auditor: String!
+  createdAt: String!
+  expiresAt: String!
+  lastViews: [String!]!
+  recordsFrom: String!
+  recordsTo: String!
+  state: String!
+  views: Int!
 }
 
 input RecordStarknetDepositInput {
@@ -2896,6 +2927,15 @@ input SavingsViewingKeyInput {
 enum ScheduleState {
   ACTIVE
   PAUSED
+}
+
+type SharedRecords {
+  accounts: [AccountStatement!]!
+  business: Boolean!
+  expiresAt: String!
+  owner: String!
+  recordsFrom: String!
+  recordsTo: String!
 }
 
 input SimulateOffRampInput {

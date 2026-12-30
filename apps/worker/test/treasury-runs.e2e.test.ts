@@ -2,6 +2,7 @@ import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign } from '
 import type { Server as HttpServer } from 'node:http';
 import { base58 } from '@scure/base';
 import { Pool } from 'pg';
+import { withUserTx } from '@obiba/db';
 import pino from 'pino';
 import { approvalByKey, buildNearPayroll, businessId, nearPayrollOrderId, orderDigest, verifyApprovalByKey, type TreasuryOrder } from '@obiba/domain';
 import {
@@ -13,6 +14,7 @@ import { SCHEMA } from '../../../packages/confidential/src/schema';
 import { BUSINESS_SCHEMA } from '../../../packages/confidential/src/business/schema';
 import { PERSONAL_SCHEMA } from '../../../packages/confidential/src/personal/schema';
 import { startDb, type Harness } from '../../../packages/db/test/harness';
+import { matchEvidence, type SettledPayout } from '../../api/src/modules/financial-proofs/evidence';
 import { SignerKeys } from '../../treasury-signer/src/keys';
 import { signerServer } from '../../treasury-signer/src/server';
 import { TreasurySignerService } from '../../treasury-signer/src/signer';
@@ -554,7 +556,68 @@ describe('from the business screens to paid salaries', () => {
     await squares(biz);
     await steps();
     expect(await mirror(biz.id)).toEqual({ free: '25000000', held: '0' });
+    expect(await statement(biz)).toMatchObject({ openingUnits: '0', closingUnits: '25000000', rows: [{ kind: 'deposit_to_business', units: '40000000' }, { kind: 'payroll', units: '-15000000' }] });
+    const moves = (await withUserTx(h.as.app, people[0]!.uid, (c) => c.query('select kind, amount_units, label from ops.my_confidential_moves()'))).rows;
+    expect(moves).toEqual([{ kind: 'SALARY', amount_units: '9000000', label: 'Shop' }]);
   });
+
+  async function evidence(uid: string) {
+    const payouts = (await withUserTx(h.as.app, uid, (c) => c.query<SettledPayout>("select payout_id, business_id, destination, units::text as units, settled_at, problem, employer, employer_legal from ops.my_salary_evidence('{}')"))).rows;
+    const found = matchEvidence(uid, payouts, await business.desk.salaryRecords(as(uid), payouts.map((p) => p.payout_id)));
+    return { paid: found.payments.map((p) => p.units.toString()), problems: [...found.problems] };
+  }
+
+  test('a salary counts as income only from a confirmed employer, with every record in place', async () => {
+    const { biz, people, lines } = await team(40_000_000n, ['9000000']);
+    const { uid } = people[0]!;
+    const run = await business.desk.prepare(as(biz.uid), biz.id, today(), lines, false, undefined, 'confidential') as { runId: string; instructionHash: string };
+    await sign(biz, run);
+    await business.desk.decide(as(biz.uid), biz.id, run.runId, 'APPROVED', run.instructionHash);
+    expect(await finish(biz, run.runId)).toBe('settled');
+    for (let i = 0; i < 5; i++) { clock += 5_000; await steps(); await runner.run(); }
+    expect(await evidence(uid)).toEqual({ paid: [], problems: ['employer_unverified'] });
+    await h.admin.query("select ops.review_employer($1, 'VERIFIED', 'Checked by call', 'staff@obiba.test')", [biz.id]);
+    expect(await evidence(uid)).toEqual({ paid: ['9000000'], problems: [] });
+
+    const order = (await one('select order_id from ops.treasury_orders where run_id = $1', [run.runId])).order_id;
+    const chainId = (await one('select chain_id from ops.treasury_businesses where business_id = $1', [biz.id])).chain_id;
+    const broken: Array<[string, string, string]> = [
+      ["update ops.treasury_moves set state = 'SENT' where order_id = $1 and kind = 'line'", "update ops.treasury_moves set state = 'SETTLED' where order_id = $1 and kind = 'line'", 'ledger'],
+      ["update ops.treasury_moves set amount_out = amount_out - 1 where order_id = $1 and kind = 'line'", "update ops.treasury_moves set amount_out = amount_out + 1 where order_id = $1 and kind = 'line'", 'ledger'],
+      ["update ops.treasury_order_approvals set key = repeat('A', 44) where order_id = $1", `update ops.treasury_order_approvals set key = '${biz.owner.key}' where order_id = $1`, 'ledger'],
+      ["update ops.treasury_order_lines set state = 'FAILED' where order_id = $1", "update ops.treasury_order_lines set state = 'PAID' where order_id = $1", 'ledger'],
+    ];
+    for (const [breakIt, mend, problem] of broken) {
+      await h.admin.query(breakIt, [order]);
+      expect(await evidence(uid)).toEqual({ paid: [], problems: [problem] });
+      await h.admin.query(mend, [order]);
+    }
+    expect((await evidence(uid)).paid).toEqual(['9000000']);
+    const account = `u-${randomBytes(5).toString('hex')}.obiba.testnet`;
+    await h.admin.query("insert into chain.accounts(account_id, uid, status) values ($1, $2, 'active')", [account, uid]);
+    await h.admin.query("insert into ops.business_members(business_id, uid, role, added_by) values ($1, $2, 'treasury_operator', $3)", [biz.id, uid, biz.uid]);
+    const { id } = await one(
+      `insert into ops.deposits(uid, account_id, origin_asset, deposit_address, amount_in, min_amount_out, quote, status, business_id, destination_chain, created_at)
+       values ($1, $2, 'USDC_BASE', $3, 1000000, 1000000, '{}', 'AWAITING_DEPOSIT', $4, 'near', (select completed_at - interval '1 day' from ops.payroll_payouts where run_id = $5)) returning id`,
+      [uid, account, randomBytes(20).toString('hex'), biz.id, run.runId]);
+    expect((await evidence(uid)).paid).toEqual(['9000000']);
+    await h.admin.query("update ops.deposits set status = 'COMPLETED' where id = $1", [id]);
+    expect(await evidence(uid)).toEqual({ paid: [], problems: ['self_funded'] });
+    await h.admin.query('delete from ops.deposits where id = $1', [id]);
+    const op = randomBytes(16).toString('hex');
+    await h.admin.query('alter table ops.withdrawals disable trigger all');
+    await h.admin.query(
+      `insert into ops.withdrawals(uid, account_id, op_id, destination, recipient, deposit_address, amount_in, amount_out, min_amount_out, quote, status, created_at)
+       values ($1, $2, $3, 'TREASURY', $4, $3, 1000000, '1000000', '1000000', $5, 'COMPLETED', (select completed_at - interval '1 day' from ops.payroll_payouts where run_id = $6))`,
+      [uid, account, op, TREASURY, JSON.stringify({ quoteRequest: { customRecipientMsg: `business:${chainId}` } }), run.runId]);
+    expect(await evidence(uid)).toEqual({ paid: [], problems: ['self_funded'] });
+    await h.admin.query('delete from ops.withdrawals where op_id = $1', [op]);
+    await h.admin.query('alter table ops.withdrawals enable trigger all');
+  });
+
+  async function statement(biz: { uid: string; id: string }) {
+    return business.desk.businessStatement(as(biz.uid), biz.id, new Date(clock - 40 * 86_400_000), new Date(clock + 86_400_000), 100);
+  }
 
   test('a person who cannot be paid is reported and both balances still agree', async () => {
     const { biz, people, lines } = await team(40_000_000n, ['9000000', '6000000']);
@@ -568,6 +631,11 @@ describe('from the business screens to paid salaries', () => {
     await steps();
     expect(await mirror(biz.id)).toEqual({ free: chain.money.get(biz.chainId)!.toString(), held: '0' });
     expect(chain.money.get(biz.chainId)).toBe(31_000_000n - 3_064n);
+    const found = await statement(biz);
+    expect(found).toMatchObject({ openingUnits: '0', closingUnits: '30996936' });
+    expect(found.rows.map((r) => [r.kind, r.units])).toEqual([['deposit_to_business', '40000000'], ['payroll', '-9000000'], ['fee', '-3064']]);
+    await steps();
+    expect(await statement(biz)).toMatchObject({ closingUnits: '30996936', rows: found.rows });
   });
 
   test('refuses public payroll and an approval far ahead of the pay date', async () => {

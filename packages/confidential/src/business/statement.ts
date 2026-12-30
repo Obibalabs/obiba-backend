@@ -49,12 +49,15 @@ const MOVES = `
          coalesce(i.closed_at, r.finished_at, 'infinity')
     FROM payroll_items i JOIN payroll_runs r ON r.id = i.run_id
    WHERE r.business_id = $1 AND r.funding = 'treasury'
-     AND (i.state = 'settled' OR i.fee_units > 0 OR (i.state = 'failed' AND i.closed_at IS NULL AND i.recipient_kind = 'external_wallet'))`;
+     AND (i.state = 'settled' OR i.fee_units > 0 OR (i.state = 'failed' AND i.closed_at IS NULL AND i.recipient_kind = 'external_wallet'))
+  UNION ALL
+  SELECT r.id::text, 'payroll', r.period, 0, r.return_fee_units, 0, r.return_fee_at
+    FROM payroll_runs r WHERE r.business_id = $1 AND r.return_fee_units > 0`;
 
 export class TreasuryStatements {
   constructor(private readonly team: Team, private readonly decimals: number) {}
 
-  async read(caller: VerifiedCaller, businessId: string, from: Date, to: Date, limit: number): Promise<TreasuryStatement> {
+  async read(caller: VerifiedCaller, businessId: string, from: Date, to: Date, limit: number, action = 'treasury.statement'): Promise<TreasuryStatement> {
     const ctx = await this.team.provision(caller, businessId);
     const can = (list: string[]) => list.some((a) => (ctx.actions as string[]).includes(a));
     if (!can(VIEWERS) || !can(PAY_VIEWERS)) {
@@ -79,7 +82,7 @@ export class TreasuryStatements {
     const after = (when: Date) => sum(moves.filter((m) => m.at >= when).map((m) => m.units - m.fee));
     const listed = this.rows(moves.filter((m) => m.at >= from && m.at < to));
     if (listed.length > limit) throw new BusinessError('LIMIT_EXCEEDED', 'Choose a shorter period');
-    await this.team.audit(this.team.db, ctx.id, caller.uid, 'treasury.statement');
+    await this.team.audit(this.team.db, ctx.id, caller.uid, action);
     return {
       name: ctx.name,
       decimals: this.decimals,

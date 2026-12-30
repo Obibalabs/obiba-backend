@@ -226,8 +226,8 @@ export class PayrollDesk {
     return new BusinessTreasuryService(this.team).summary(caller, businessId);
   }
 
-  async businessStatement(caller: VerifiedCaller, businessId: string, from: Date, to: Date, limit: number) {
-    return new TreasuryStatements(this.team, TREASURY_DECIMALS).read(caller, businessId, from, to, limit);
+  async businessStatement(caller: VerifiedCaller, businessId: string, from: Date, to: Date, limit: number, action?: string) {
+    return new TreasuryStatements(this.team, TREASURY_DECIMALS).read(caller, businessId, from, to, limit, action);
   }
 
   async fundBusinessTreasury(caller: VerifiedCaller, businessId: string, units: string, clientId: string, note?: string | null, sourceAccountId?: string | null) {
