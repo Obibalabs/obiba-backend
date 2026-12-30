@@ -15,6 +15,7 @@ import {
   type TidepoolCatalog,
 } from '@obiba/intents';
 import { swapHashes } from './core';
+import type { TreasuryArrivals } from './treasury-arrival';
 
 const ACTIVE_WITHDRAWALS = ['PREPARED', 'SUBMITTED', 'SENT', 'PROCESSING', 'VERIFYING'];
 const ACTIVE_INVOICE_PAYMENTS = ['AWAITING_DEPOSIT', 'DETECTED', 'CONVERTING', 'DELIVERED', 'INCOMPLETE', 'REFUND_PENDING'];
@@ -37,14 +38,18 @@ interface WithdrawalRow {
   relay_tx_hashes: string[];
   amount_in: string;
   amount_out_formatted: string | null;
+  message?: string | null;
 }
 
+export const TREASURY_DESTINATION = 'TREASURY';
+const TREASURY_LABEL = 'Business Treasury';
 const USDC_DECIMALS = 6;
 const UNCOMMITTED_FAILURES = new Set(['not_signed', 'op_expired']);
 
 export function withdrawalEmail(w: Pick<WithdrawalRow, 'id' | 'uid' | 'status' | 'destination' | 'recipient' | 'amount_in' | 'amount_out_formatted'>, to: states.WithdrawalState, label: string, evidence?: Record<string, unknown>, at = new Date().toISOString()): TypedEmailJob | null {
   const facts = { withdrawalId: w.id, units: w.amount_in, decimals: USDC_DECIMALS, currency: 'USDC', destination: label, recipient: w.recipient, received: w.amount_out_formatted && /^\d{1,30}(\.\d{1,24})?$/.test(w.amount_out_formatted) ? w.amount_out_formatted : null, at };
   const target = { uid: w.uid };
+  if (w.destination === TREASURY_DESTINATION && ['SENT', 'PROCESSING', 'COMPLETED'].includes(to)) return null;
   switch (to) {
     case 'SENT':
     case 'PROCESSING':
@@ -67,6 +72,7 @@ export class WithdrawalTracker {
   private readonly destinations: Map<string, DestinationAsset>;
   private readonly catalog: Pick<TidepoolCatalog, 'destination'> | null;
   private readonly stellarHorizonUrl: string | null;
+  private readonly treasury: TreasuryArrivals | null;
 
   constructor(
     private readonly pool: Pool,
@@ -75,11 +81,12 @@ export class WithdrawalTracker {
     private readonly evm: Map<string, Pick<EvmRpc, 'call'>>,
     private readonly log: Logger,
     private readonly publisher: EventPublisher,
-    options: { catalog?: Pick<TidepoolCatalog, 'destination'> | null; stellarHorizonUrl?: string | null } = {},
+    options: { catalog?: Pick<TidepoolCatalog, 'destination'> | null; stellarHorizonUrl?: string | null; treasury?: TreasuryArrivals | null } = {},
   ) {
     this.destinations = new Map(destinations.map((d) => [d.key, d]));
     this.catalog = options.catalog ?? null;
     this.stellarHorizonUrl = options.stellarHorizonUrl ?? null;
+    this.treasury = options.treasury ?? null;
   }
 
   private async resolveDestination(key: string): Promise<DestinationAsset | undefined> {
@@ -91,6 +98,7 @@ export class WithdrawalTracker {
     const rows = (
       await this.pool.query<WithdrawalRow>(
         `select w.id, w.uid, w.status, w.deposit_address, w.destination, w.recipient, w.min_amount_out, w.tx_hashes, w.amount_in::text, w.quote->'quote'->>'amountOutFormatted' as amount_out_formatted,
+                w.quote->'quoteRequest'->>'customRecipientMsg' as message,
                 w.updated_at < now() - make_interval(mins => $2) as stale,
                 p.status as op_status, p.expires_at_ns < (extract(epoch from now()) * 1000000000)::numeric as op_expired, p.relay_tx_hashes
            from ops.withdrawals w join ops.prepared_ops p on p.op_id = w.op_id
@@ -125,6 +133,11 @@ export class WithdrawalTracker {
       const hashes = { ...w.tx_hashes, destination: h.near.length ? h.near : w.tx_hashes.destination, origin: h.origin };
       if (!to || to === w.status) return null;
       return { to, hashes, evidence: to === 'REVIEW_REQUIRED' ? { reason: `oneclick_${st.status.toLowerCase()}` } : undefined };
+    }
+    if (w.status === 'VERIFYING' && w.destination === TREASURY_DESTINATION) {
+      const kept = await this.treasury?.find(w.tx_hashes.destination ?? [], w.message, BigInt(w.min_amount_out));
+      if (kept) return { to: 'COMPLETED', evidence: { tx_hash: kept.txHash, amount: kept.units.toString() } };
+      return w.stale ? { to: 'REVIEW_REQUIRED', evidence: { reason: 'verification_timeout' } } : null;
     }
     if (w.status === 'VERIFYING') {
       const dest = await this.resolveDestination(w.destination);
@@ -179,7 +192,7 @@ export class WithdrawalTracker {
         ]);
       }
       if (r.rowCount) {
-        const email = withdrawalEmail(w, to, this.destinations.get(w.destination)?.label ?? w.destination, evidence);
+        const email = withdrawalEmail(w, to, w.destination === TREASURY_DESTINATION ? TREASURY_LABEL : (this.destinations.get(w.destination)?.label ?? w.destination), evidence);
         if (email) await enqueueEmail(c, email);
       }
       return (r.rowCount ?? 0) > 0;

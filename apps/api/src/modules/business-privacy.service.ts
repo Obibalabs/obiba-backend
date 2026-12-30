@@ -222,7 +222,7 @@ export class BusinessPrivacyService {
     const businessId = ctx.business_id;
     const fromMode = ctx.privacy_mode;
 
-    const desk = this.balances?.service?.desk ?? null;
+    const desk = this.balances?.desk ?? null;
     const confState = desk
       ? await desk.inspectBusinessPrivacy(businessId)
       : {
@@ -318,7 +318,7 @@ export class BusinessPrivacyService {
         privacyMode: ctx.privacy_mode,
         confidentialAccountRef: ctx.confidential_account_ref,
         canSwitch: Boolean(ctx.can_switch),
-        confidentialRailReady: Boolean(this.balances?.service?.desk),
+        confidentialRailReady: Boolean(this.balances?.desk),
         activeTransition: active ? toTransitionData(active) : null,
         preflight,
         transitions: transitions.map(toTransitionData),
@@ -333,7 +333,7 @@ export class BusinessPrivacyService {
     requestId?: string,
   ): Promise<BusinessPrivacyTransitionData> {
     let confRef: string | null = transition.confidential_account_ref ?? business.confidential_account_ref;
-    const desk = this.balances?.service?.desk ?? null;
+    const desk = this.balances?.desk ?? null;
 
     if (transition.to_mode === 'CONFIDENTIAL') {
       if (desk) {

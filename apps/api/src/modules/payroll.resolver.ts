@@ -1,10 +1,11 @@
+import { randomBytes } from 'node:crypto';
 import { Inject, Optional } from '@nestjs/common';
 import { Args, Context, ID, Int, Mutation, Query, Resolver } from '@nestjs/graphql';
 import { GraphQLError } from 'graphql';
 import type Redis from 'ioredis';
 import type { Pool } from 'pg';
 import { withUserTx } from '@obiba/db';
-import { publishUserEvents } from '@obiba/domain';
+import { businessId as treasuryBusinessId, publishUserEvents } from '@obiba/domain';
 import {
   BusinessError,
   RelayRejected,
@@ -21,14 +22,14 @@ import {
   quoteExactPayrollRoute,
 } from '@obiba/intents';
 import {
-  BusinessContact, BusinessContactInput, BusinessPayoutQuote, PaymentApproval, BusinessTreasury, MyPayroll, PayrollDraft, PayrollDraftLine, PayrollDraftRevision, PersonalContact, PersonalContactInput, RecipientInput, RecipientPreview, AcceptResult, AuditEntry, Decision, Employee, InvitationIssued, PayrollLineInput, PayrollRun, PayrollSchedule, PayrollScheduleInput, PayrollTerms,
+  BusinessContact, BusinessContactInput, BusinessPayoutQuote, PaymentApproval, BusinessTreasury, BusinessTreasuryAccount, MyPayroll, PayrollDraft, PayrollDraftLine, PayrollDraftRevision, PersonalContact, PersonalContactInput, RecipientInput, RecipientPreview, AcceptResult, AuditEntry, Decision, Employee, InvitationIssued, PayrollLineInput, PayrollRun, PayrollSchedule, PayrollScheduleInput, PayrollTerms,
   PreparedPayroll, PrivacyMode, ScheduleState, TreasuryTransfer, TreasuryTransferKind, WithdrawReason,
 } from '../graphql/types';
 import { APP_CONFIG, type AppConfig } from '../config';
 import { appError } from '../errors';
 import { AuditService } from '../infra/audit';
 import { PG_POOL, PRIVATE_BALANCES, REDIS } from '../infra/tokens';
-import { Approvals } from '../security/approvals';
+import { Approvals, accountKey } from '../security/approvals';
 import { AddsMoney, RateLimit, RequireFreshSession } from '../security/decorators';
 import { identityOf, type ObibaRequest } from '../security/request';
 import { ONECLICK } from './deposits.resolver';
@@ -415,7 +416,13 @@ export class PayrollResolver {
     @Args('instructionHash') instructionHash: string,
   ): Promise<PaymentApproval> {
     await this.requireBusinessAction(req, businessId, ['payroll.approve']);
-    return { optionsJson: await this.approvals.paymentOptions(req, binding('payroll_decide', businessId, runId, instructionHash)) };
+    const bound = binding('payroll_decide', businessId, runId, instructionHash);
+    if (this.config?.TREASURY_CONTRACT) {
+      await this.run(req, 'approve_begin', (d, c) => d.draftNearOrder(c, businessId, runId, instructionHash));
+      const order = await this.nearOrder(req, runId, instructionHash);
+      if (order) return { optionsJson: await this.approvals.signingOptions(identityOf(req).uid, bound, order.digest, order.founder_key) };
+    }
+    return { optionsJson: await this.approvals.paymentOptions(req, bound) };
   }
 
   @Mutation(() => PaymentApproval)
@@ -549,7 +556,7 @@ export class PayrollResolver {
 
   @Query(() => MyPayroll)
   async myPayroll(@Context('req') req: ObibaRequest): Promise<MyPayroll> {
-    if (!this.balances.service) {
+    if (!this.balances.desk) {
       return {
         involved: false,
         today: new Date().toISOString().slice(0, 10),
@@ -781,20 +788,58 @@ export class PayrollResolver {
     @Args('approvalJson', { type: () => String, nullable: true }) approvalJson: string | null,
   ): Promise<boolean> {
     if (decision === Decision.APPROVED) {
-      await this.approvals.requirePayment(req, binding('payroll_decide', businessId, runId, instructionHash), approvalJson ?? null, 'payroll.decide_approve');
+      const bound = binding('payroll_decide', businessId, runId, instructionHash);
+      const order = this.config?.TREASURY_CONTRACT ? await this.nearOrder(req, runId, instructionHash) : null;
+      if (order) {
+        const { uid } = identityOf(req);
+        const approval = await this.approvals.requireSignature(req, bound, order.digest, order.founder_key, approvalJson ?? null, 'payroll.decide_approve');
+        const { rows } = await withUserTx(this.pool, uid, (c) =>
+          c.query<{ s: string }>('select ops.approve_treasury_order($1, $2, $3, $4, $5) as s', [runId, uid, order.digest, order.founder_key, JSON.stringify(approval)]));
+        if (rows[0]?.s !== 'OK') throw appError('CONFLICT');
+      } else {
+        await this.approvals.requirePayment(req, bound, approvalJson ?? null, 'payroll.decide_approve');
+      }
     }
     const out = await this.run(req, 'decide', (d, c) => d.decide(c, businessId, runId, decision, instructionHash, externalApproved));
     await this.notifyBusinessMembers(req, businessId, runId, decision);
     return out;
   }
 
+  private async nearOrder(req: ObibaRequest, runId: string, instructionHash: string): Promise<{ digest: string; founder_key: string } | null> {
+    if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(runId)) throw appError('BAD_INPUT', 'runId');
+    const { uid } = identityOf(req);
+    const { rows } = await withUserTx(this.pool, uid, (c) =>
+      c.query<{ digest: string; instruction_hash: string; founder_key: string }>('select * from ops.treasury_order_challenge($1, $2)', [runId, uid]));
+    return rows[0]?.instruction_hash === instructionHash ? rows[0] : null;
+  }
+
+  @Mutation(() => BusinessTreasuryAccount, { nullable: true })
+  @RateLimit('money')
+  async openBusinessTreasury(@Context('req') req: ObibaRequest, @Args('businessId', { type: () => ID }) businessId: string): Promise<BusinessTreasuryAccount | null> {
+    const contract = this.config?.TREASURY_CONTRACT;
+    if (!contract) return null;
+    const { uid } = identityOf(req);
+    const view = async () => (await withUserTx(this.pool, uid, (c) => c.query<{ chain_id: string; state: string }>('select chain_id, state from ops.near_treasury_view($1, $2)', [businessId, uid]))).rows[0];
+    let found = await view();
+    if (!found) {
+      const key = (await this.approvals.passkeys(uid)).map(accountKey).find((k): k is string => k !== null);
+      if (!key) throw appError('PASSKEY_REJECTED');
+      const salt = randomBytes(16).toString('hex');
+      await withUserTx(this.pool, uid, (c) => c.query('select ops.register_near_treasury($1, $2, $3, $4, $5)', [businessId, uid, treasuryBusinessId(this.config!.NEAR_NETWORK, contract, key, salt), key, salt]));
+      found = await view();
+      if (!found) throw appError('NOT_FOUND');
+      await this.audit.record({ actor: uid, action: 'treasury.open', target: businessId, outcome: 'ALLOWED', requestId: req.requestId });
+    }
+    return { ready: found.state === 'ACTIVE', contract, depositMessage: `business:${found.chain_id}` };
+  }
+
   private async run<T>(req: ObibaRequest, action: string, fn: (desk: PayrollDesk, caller: VerifiedCaller) => Promise<T>): Promise<T> {
     const identity = identityOf(req);
-    const service = this.balances.service;
-    if (!service) throw new GraphQLError('Payroll is not available right now', { extensions: { code: 'UNAVAILABLE' } });
+    const desk = this.balances.desk;
+    if (!desk) throw new GraphQLError('Payroll is not available right now', { extensions: { code: 'UNAVAILABLE' } });
     const caller: VerifiedCaller = { uid: identity.uid, email: identity.email, emailVerified: identity.emailVerified, authTime: identity.authTime };
     try {
-      return await fn(service.desk, caller);
+      return await fn(desk, caller);
     } catch (error) {
       if (error instanceof BusinessError) {
         if (error.code === 'SUSPICIOUS') {

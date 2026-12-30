@@ -75,7 +75,7 @@ export class SalaryEvidence {
   ) {}
 
   async load(caller: VerifiedCaller): Promise<Evidence> {
-    const desk = this.balances.service?.desk;
+    const desk = this.balances.desk;
     if (!desk) throw appError('SERVICE_PAUSED');
     const wallets = await desk.ownWallets(caller);
     const payouts = await withUserTx(this.pool, caller.uid, async (c) =>

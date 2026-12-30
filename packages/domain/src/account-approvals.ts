@@ -70,6 +70,14 @@ export interface ProvenLine extends PayoutLine {
   path: string[];
 }
 
+export interface IntentsPayoutLine {
+  recipientType: 'CONFIDENTIAL_INTENTS' | 'INTENTS' | 'DESTINATION_CHAIN';
+  destinationAsset: string;
+  recipient: string;
+  amount: string;
+  confidentiality?: 'basic' | 'advanced';
+}
+
 const MAX_LINES = 1024;
 const MAX_AUTHENTICATOR_DATA = 512;
 const MAX_CLIENT_DATA = 1024;
@@ -261,6 +269,25 @@ export function payoutTree(lines: readonly PayoutLine[]): { root: string; total:
     total: lines.reduce((sum, l) => sum + BigInt(l.amount), 0n).toString(),
     lines: lines.map((l, index) => ({ index, receiver: l.receiver, amount: l.amount, path: paths[index]! })),
   };
+}
+
+export function intentsLineReceiver(line: IntentsPayoutLine): string {
+  if (!line.destinationAsset || !line.recipient) throw new EncodingError('line destination and recipient are required');
+  if (line.recipientType === 'CONFIDENTIAL_INTENTS') {
+    if (line.confidentiality !== 'basic' && line.confidentiality !== 'advanced') throw new EncodingError('confidentiality mode is required');
+  } else if (line.confidentiality !== undefined) {
+    throw new EncodingError('confidentiality mode is only valid for confidential recipients');
+  }
+  return JSON.stringify([line.recipientType, line.destinationAsset, line.recipient, line.confidentiality ?? null]);
+}
+
+export function intentsOrderRoot(saltHex: string, treeRootHex: string): string {
+  return sha256(new Bytes().text('obiba-intents-root/v1').hex(saltHex, 32).hex(treeRootHex, 32).done()).toString('hex');
+}
+
+export function intentsPayoutTree(lines: readonly IntentsPayoutLine[], saltHex: string): { root: string; total: string; lines: ProvenLine[] } {
+  const tree = payoutTree(lines.map((line) => ({ receiver: intentsLineReceiver(line), amount: line.amount })));
+  return { root: intentsOrderRoot(saltHex, tree.root), total: tree.total, lines: tree.lines };
 }
 
 const COSE_P256_HEAD = Buffer.from('a5010203262001215820', 'hex');

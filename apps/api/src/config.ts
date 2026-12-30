@@ -43,6 +43,7 @@ const Schema = z
     ONECLICK_APP_FEE_BPS: z.coerce.number().int().min(0).max(300).default(0),
     ONECLICK_FEE_RECIPIENT: z.string().optional(),
     NEAR_CONFIDENTIAL_EARN_ENABLED: bool.default(false),
+    NEAR_CONFIDENTIAL_SENDS_ENABLED: bool.default(false),
     BASE_RPC_PRIMARY_URL: z.string().url().default('https://mainnet.base.org'),
     BASE_RPC_SECONDARY_URL: z.string().url().default('https://base-rpc.publicnode.com'),
     BSC_RPC_URL: z.string().url().default('https://bsc-dataseed.binance.org'),
@@ -52,6 +53,12 @@ const Schema = z
     INVOICE_CROSSCHAIN: bool.default(false),
     COMMERCE_WALLET_PAYMENTS: bool.default(false),
     APP_ORIGIN: z.string().url().optional(),
+    BUSINESS_DATABASE_URL: z.string().min(1).optional(),
+    BUSINESS_BRIDGE_DATABASE_URL: z.string().min(1).optional(),
+    TREASURY_CONTRACT: z.string().regex(/^[a-z0-9._-]{2,64}$/).optional(),
+    TREASURY_TOKEN: z.string().regex(/^[a-z0-9._-]{2,64}$/).optional(),
+    TREASURY_SIGNER_URL: z.string().url().optional(),
+    TREASURY_SIGNER_READ_TOKEN: z.string().min(32).optional(),
     NEAR_EXPLORER_URL: z.string().url().optional(),
     EXTRA_DISPOSABLE_DOMAINS: csv.default([]),
     SIGN_IN_PROVIDERS: csv.pipe(z.array(z.enum(['password', 'google.com'])).min(1)).default(['password', 'google.com']),
@@ -135,6 +142,11 @@ const Schema = z
     if (c.STRK20_AGENT_URL && !/^https:|^http:\/\/(127\.0\.0\.1|localhost)(:|$)/.test(c.STRK20_AGENT_URL)) fail('STRK20_AGENT_URL must be loopback or https');
     const priv = [c.PRIVATE_BALANCE_DATABASE_URL, c.PRIVATE_BALANCE_BRIDGE_DATABASE_URL, c.PRIVATE_BALANCE_NETWORK, c.PRIVATE_BALANCE_RPC_URL,
       c.PRIVATE_BALANCE_TOKEN, c.PRIVATE_BALANCE_AUDITOR, c.PRIVATE_BALANCE_GROUP, c.PRIVATE_BALANCE_VIEW_ACCOUNT];
+    const treasury = [c.BUSINESS_DATABASE_URL, c.BUSINESS_BRIDGE_DATABASE_URL, c.TREASURY_CONTRACT, c.TREASURY_TOKEN, c.TREASURY_SIGNER_URL, c.TREASURY_SIGNER_READ_TOKEN];
+    if (treasury.some(Boolean) && !treasury.every(Boolean)) fail('the business Treasury needs every BUSINESS_* and TREASURY_* setting');
+    if (c.TREASURY_CONTRACT && c.PRIVATE_BALANCE_DATABASE_URL) fail('one database serves one business Treasury: choose TREASURY_* or PRIVATE_BALANCE_*');
+    if (c.TREASURY_CONTRACT && c.PASSKEY_ACCOUNTS !== 'on') fail('the business Treasury needs PASSKEY_ACCOUNTS');
+    if (c.TREASURY_TOKEN && c.TREASURY_TOKEN !== c.USDC_CONTRACT) fail('TREASURY_TOKEN must be the USDC contract');
     if (priv.some((v) => v !== undefined) && priv.some((v) => v === undefined)) fail('private balances need every PRIVATE_BALANCE_* setting');
     if (c.PRIVATE_BALANCE_NETWORK === 'testnet' && !c.PRIVATE_BALANCE_RPC_URL?.startsWith('https://')) fail('PRIVATE_BALANCE_RPC_URL must be https on testnet');
     if (c.NODE_ENV === 'production') {

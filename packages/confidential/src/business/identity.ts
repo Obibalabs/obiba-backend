@@ -104,6 +104,28 @@ export interface LiveDirectory {
   setPayrollPayoutProvider(payoutId: string, providerId: string): Promise<string>;
   payrollPayoutStates(runId: string): Promise<PayrollPayoutState[]>;
   cancelPayrollPayout(payoutId: string): Promise<string>;
+  nearPayoutAccounts?(uids: string[]): Promise<Map<string, string>>;
+  nearTreasury?(businessId: string): Promise<NearTreasuryState | null>;
+  draftNearOrder?(input: NearOrderDraft): Promise<string>;
+  nearOrderApproved?(runId: string, instructionHash: string): Promise<boolean>;
+}
+
+export interface NearTreasuryState {
+  chainId: string;
+  state: string;
+  policyVersion: number;
+  availableUnits: string;
+  founderUid: string;
+}
+
+export interface NearOrderDraft {
+  runId: string;
+  businessId: string;
+  instructionHash: string;
+  body: unknown;
+  digest: string;
+  salt: string;
+  lines: unknown[];
 }
 
 export type PayrollRail = 'CONFIDENTIAL' | 'PUBLIC_ACCOUNT' | 'EXTERNAL_WALLET';
@@ -161,7 +183,7 @@ interface ProfileRow { uid: string; handle: string | null; display_name: string;
 const toProfile = (r: ProfileRow): LiveProfile => ({ uid: r.uid, handle: r.handle, displayName: r.display_name, active: r.active });
 
 export class PgLiveDirectory implements LiveDirectory {
-  constructor(private readonly live: Pool) {}
+  constructor(protected readonly live: Pool) {}
 
   async network(): Promise<string | null> {
     return (await this.live.query<{ n: string | null }>('select bridge.network() as n')).rows[0]?.n ?? null;

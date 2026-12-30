@@ -300,6 +300,7 @@ export class Relayer {
     });
   }
 }
+import type { TreasuryArrivals } from './treasury-arrival';
 
 const NO_PUBLISH: EventPublisher = { publish: async () => 0 };
 
@@ -340,6 +341,7 @@ interface DepositPollRow {
   requires_shielding?: boolean;
   privacy_mode?: string | null;
   business_id?: string | null;
+  message?: string | null;
 }
 
 const REFUND_STATES = new Set(['INCOMPLETE', 'REFUND_PENDING', 'REFUNDED']);
@@ -390,7 +392,37 @@ export class DepositPoller {
     private readonly log: Logger,
     private readonly publisher: EventPublisher = NO_PUBLISH,
     private readonly stellar: StellarDepositVerifyOptions = {},
+    private readonly treasury: TreasuryArrivals | null = null,
   ) {}
+
+  private async settleTreasury(d: DepositPollRow, hashes: string[]): Promise<boolean> {
+    const kept = await this.treasury?.find(hashes, d.message, BigInt(d.min_amount_out ?? '1'));
+    if (!kept || !d.business_id) return false;
+    const settled = await withTx(this.pool, async (c) => {
+      const r = await c.query(
+        `update ops.deposits set status = 'CREDITED', destination_tx_hash = $2, actual_settled_amount = $3::numeric, updated_at = now()
+          where id = $1 and status = 'VERIFYING_SETTLEMENT' and business_id is not null and destination_chain = 'near'`,
+        [d.id, kept.txHash, kept.units.toString()],
+      );
+      if (!r.rowCount) return false;
+      await c.query(
+        "insert into ops.deposit_events(deposit_id, uid, from_status, to_status, source, reference, details) values ($1, $2, 'VERIFYING_SETTLEMENT', 'CREDITED', 'destination_adapter', $3, $4)",
+        [d.id, d.uid, kept.txHash, JSON.stringify({ destination_network: d.destination_network ?? 'near', settled_units: kept.units.toString() })],
+      );
+      await c.query(
+        "select ops.record_notification($1, 'DEPOSIT_CONFIRMED', $2, 'Treasury deposit completed', 'Funds have been added to your Business Treasury.', $3, 'deposit', 'business')",
+        [d.uid, d.id, `/business/treasury?b=${encodeURIComponent(d.business_id!)}`],
+      );
+      return true;
+    });
+    if (settled) {
+      await publishUserEvents(this.publisher, [
+        { uid: d.uid, kind: 'deposit', id: d.id, status: 'CREDITED' },
+        { uid: d.uid, kind: 'notification', id: d.id, status: 'DEPOSIT_CONFIRMED' },
+      ]);
+    }
+    return settled;
+  }
 
   private async verifyAndSettleStellar(d: DepositPollRow, txHash: string): Promise<'credited' | 'shielding_pending' | 'review' | 'pending'> {
     const destNet = (d.destination_network ?? 'stellar-testnet').toLowerCase();
@@ -492,7 +524,7 @@ export class DepositPoller {
         `select id, uid, deposit_address, deposit_memo, status, tx_hashes, origin_asset, quote->'quote'->>'amountInFormatted' as amount_formatted,
                 source_chain_id::text, source_network, source_asset, refund_address, provider_status, check_failures,
                 destination_network, destination_chain, destination_address, destination_usdc_contract, destination_tx_hash,
-                min_amount_out::text, requires_shielding, privacy_mode, checkout_id, business_id,
+                min_amount_out::text, requires_shielding, privacy_mode, checkout_id, business_id, quote->'quoteRequest'->>'customRecipientMsg' as message,
                 updated_at < now() - make_interval(mins => $2) as stale,
                 coalesce(deadline, created_at + interval '1 hour') + make_interval(hours => $3) < now() as expired
            from ops.deposits where status = any($1) and coalesce(provider, '') <> 'starknet_direct' and (next_check_at is null or next_check_at <= now())
@@ -536,6 +568,7 @@ export class DepositPoller {
           await publishUserEvents(this.publisher, [{ uid: d.uid, kind: 'deposit', id: d.id, status: d.status }]);
         }
         const destChain = (d.destination_chain ?? (d.destination_network?.startsWith('stellar') ? 'stellar' : 'near')).toLowerCase();
+        if (d.status === 'VERIFYING_SETTLEMENT' && destChain === 'near' && d.business_id && (await this.settleTreasury(d, hashes.near))) moved++;
         if (d.status === 'VERIFYING_SETTLEMENT' && destChain === 'stellar') {
           const stellarHash =
             (st.swapDetails?.destinationChainTxHashes ?? []).map((x) => x.hash).find((h) => typeof h === 'string' && /^[0-9a-fA-F]{64}$/.test(h)) ??
@@ -599,7 +632,9 @@ export class DepositPoller {
         }
         if (next === 'VERIFYING_SETTLEMENT') {
           const destNet = (d.destination_network ?? 'near').toLowerCase();
-          if (destNet === 'near' || destNet.startsWith('near-')) {
+          if (d.business_id && (destNet === 'near' || destNet.startsWith('near-'))) {
+            this.log.debug({ deposit: d.id }, 'treasury deposit waits for its receipt');
+          } else if (destNet === 'near' || destNet.startsWith('near-')) {
             for (const h of st.swapDetails?.destinationChainTxHashes ?? []) {
               if (typeof h.hash !== 'string' || !/^[1-9A-HJ-NP-Za-km-z]{32,64}$/.test(h.hash)) continue;
               await c.query('insert into infra.outbox(topic, payload) values ($1, $2)', [TOPICS.ingest, JSON.stringify({ tx_hash: h.hash, sender: this.intentsSender, deposit_id: d.id })]);
@@ -626,6 +661,7 @@ export class DepositPoller {
       ]);
       moved++;
       const destChain = (d.destination_chain ?? (d.destination_network?.startsWith('stellar') ? 'stellar' : 'near')).toLowerCase();
+      if (next === 'VERIFYING_SETTLEMENT' && destChain === 'near' && d.business_id) await this.settleTreasury(d, hashes.near);
       if (next === 'VERIFYING_SETTLEMENT' && destChain === 'stellar') {
         const stellarHash = (st.swapDetails?.destinationChainTxHashes ?? []).map((x) => x.hash).find((h) => typeof h === 'string' && /^[0-9a-fA-F]{64}$/.test(h));
         if (stellarHash) {

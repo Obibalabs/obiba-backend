@@ -1,7 +1,7 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { StrKey } from '@stellar/stellar-sdk';
 import type { Pool, PoolClient } from 'pg';
-import { emailJob, type BusinessRole } from '@obiba/domain';
+import { buildNearPayroll, emailJob, NEAR_PAYROLL_PROVIDER, nearPayrollOrderId, type BusinessRole } from '@obiba/domain';
 import type { AlertSink } from '../alerts';
 import { authorizers, type RelayCaller, type RelayJob } from '../relayer';
 import type { InvocationRequest } from '../soroban';
@@ -63,6 +63,14 @@ export interface PayrollOptions {
   maxUnits: bigint;
   funding?: PayrollFunding;
   confidentialRoutes?: PayrollConfidentialRoutes | null;
+  near?: NearPayrollRail | null;
+}
+
+export interface NearPayrollRail {
+  networkId: string;
+  treasury: string;
+  token: string;
+  accounts(business: string, orderId: string, count: number): Promise<string[]>;
 }
 
 export type PayrollFunding = 'account' | 'treasury';
@@ -120,6 +128,7 @@ const RAILS: Record<string, PayrollRail> = {
   intents_withdrawal: 'EXTERNAL_WALLET',
 };
 const FIRST_STAGE: Record<PayrollRail, string> = { CONFIDENTIAL: 'shielding', PUBLIC_ACCOUNT: 'sending', EXTERNAL_WALLET: 'sending' };
+const NEAR_APPROVAL_DAYS = 5;
 const treasuryRef = (businessId: string) => `treasury:${businessId}`;
 export const toTreasuryUnits = (units: string | bigint) => BigInt(units) / 10n;
 
@@ -526,6 +535,7 @@ export class Payroll {
       const privacy = (privacyChoice ?? b.rows[0]?.privacy_mode) as PaymentPrivacy;
       const route = TREASURY_ROUTES[privacy];
       if (!route) throw new BusinessError('INVALID_INPUT', 'Choose public or confidential payroll');
+      if (this.opts.near && privacy !== 'confidential') throw new BusinessError('ROUTE_UNAVAILABLE', 'Choose confidential payroll');
       const today = todayIn(b.rows[0].timezone, new Date(this.opts.now() * 1000));
       if (payDate && payDate < today && !autoApprove) throw new BusinessError('INVALID_INPUT', 'Choose a pay date from today', 'payDate');
       const approvalCfg = autoApprove ? { requiredApprovals: 1, approverUids: [] as string[], prepareOn: null, approveBy: null } : await this.checkApprovalConfig(c, businessId, caller.uid, payDate, today, approvalConfig);
@@ -587,6 +597,7 @@ export class Payroll {
         throw new BusinessError('NO_PAYEES', 'Nobody on this payroll is ready to be paid');
       }
       if (ready.some((i) => i.recipient_kind === 'external_wallet') && (!publicConfirmed || !lines)) throw new BusinessError('INVALID_INPUT', 'Confirm the public payroll payouts');
+      if (this.opts.near && ready.some((i) => i.recipient_kind === 'external_wallet')) throw new BusinessError('ROUTE_UNAVAILABLE', 'Everyone on this payroll needs an Obiba account');
       if (privacy === 'confidential') await this.routeConfidential(c, ready, String(b.rows[0].canonical_id), caller.uid);
       const schedule = payDate ? await activeRule(c, businessId) : null;
       const scheduled = !!schedule && isOccurrence(schedule, payDate!);
@@ -611,7 +622,9 @@ export class Payroll {
       }
       await this.team.audit(c, businessId, caller.uid, 'payroll.prepared', runId);
       await this.team.audit(c, businessId, caller.uid, `payroll.route.treasury_${privacy}`, runId);
-      if (autoApprove) {
+      if (autoApprove && this.opts.near) {
+        await queueEmail(c, emailJob('PAYROLL_APPROVAL_REQUIRED', { uid: autoApprove.approverUid }, `confidential:payroll:${runId}:approval:${autoApprove.approverUid}`, { businessName: name, runId, period: periodLabel(period), payees: ready.length }), this.opts.now());
+      } else if (autoApprove) {
         await this.approveLocked(c, businessId, runId, autoApprove.approverUid, hash, autoApprove.publicConfirmed, name, true);
       } else {
         const facts = { businessName: name, runId, period: periodLabel(period) };
@@ -695,6 +708,7 @@ export class Payroll {
         return;
       }
     }
+    if (this.opts.near && !(await this.team.funding.nearOrderApproved?.(runId, run.instruction_hash))) throw new BusinessError('FORBIDDEN', 'The business owner must approve this payroll');
     if (funded) await this.reserve(c, businessId, runId, items);
     await c.query("UPDATE payroll_runs SET state = 'approved', decided_by = $2, decided_at = to_timestamp($3), public_approved = $4, self_approved = $5 WHERE id = $1", [runId, approverUid, this.opts.now(), publicConfirmed, own]);
     await this.team.audit(c, businessId, approverUid, 'payroll.approved', runId);
@@ -717,6 +731,37 @@ export class Payroll {
       const facts = { businessName: name, runId, period: periodLabel(run.period) };
       const to = new Set([run.prepared_by as string, ...(await this.team.recipients(c, businessId, ['admin'], [caller.uid]))]);
       for (const uid of to) await queueEmail(c, emailJob('PAYROLL_DECIDED', { uid }, `confidential:payroll:${runId}:decided:${uid}`, { ...facts, decision: 'REJECTED' }), this.opts.now());
+    });
+  }
+
+  async draftNearOrder(caller: VerifiedCaller, businessId: string, runId: string, reviewedHash: string): Promise<void> {
+    const near = this.opts.near;
+    if (!near) return;
+    await this.team.tx(async (c) => {
+      await this.team.require(c, businessId, caller, 'payroll.approve');
+      const { run, items } = await this.verifyPendingLocked(c, businessId, runId, caller.uid, reviewedHash);
+      if (run.funding !== 'treasury' || items.some((i) => i.provider_id !== NEAR_PAYROLL_PROVIDER || !i.uid)) throw new BusinessError('ROUTE_UNAVAILABLE', 'Prepare this payroll again');
+      const { rows } = await c.query("SELECT b.canonical_id, b.timezone, to_char(r.pay_date, 'YYYY-MM-DD') AS pay_day FROM payroll_runs r JOIN businesses b ON b.id = r.business_id WHERE r.id = $1", [runId]);
+      const { canonical_id: canonicalId, timezone, pay_day: payDay } = rows[0];
+      if (payDay && payDay > addDays(todayIn(timezone, new Date(this.opts.now() * 1000)), NEAR_APPROVAL_DAYS)) {
+        throw new BusinessError('TOO_EARLY', `Approve this payroll within ${NEAR_APPROVAL_DAYS} days of the pay date`);
+      }
+      const treasury = await this.team.funding.nearTreasury?.(canonicalId);
+      if (treasury?.state !== 'ACTIVE') throw new BusinessError('ROUTE_UNAVAILABLE', 'Your Treasury is still being set up');
+      const accounts = await this.team.funding.nearPayoutAccounts!(items.map((i) => i.uid!));
+      const { rows: ids } = await c.query('SELECT employee_id, payout_id FROM payroll_items WHERE run_id = $1', [runId]);
+      const payouts = new Map(ids.map((r) => [r.employee_id as string, r.payout_id as string]));
+      const payees = items.map((i) => ({ payoutId: payouts.get(i.employee_id)!, employeeId: i.employee_id, uid: i.uid!, account: accounts.get(i.uid!) ?? '', units: toTreasuryUnits(i.units).toString() }));
+      if (payees.some((p) => !p.account)) throw new BusinessError('RECIPIENT_NOT_READY', 'Someone on this payroll is no longer ready');
+      const orderId = nearPayrollOrderId(runId, run.instruction_hash);
+      const runAccount = await near.accounts(treasury.chainId, orderId, 1).then((a) => a[0], () => undefined);
+      if (!runAccount) throw new BusinessError('ROUTE_UNAVAILABLE', 'Payroll is unavailable right now');
+      const draft = buildNearPayroll({
+        networkId: near.networkId, treasury: near.treasury, token: near.token, business: treasury.chainId, orderId, runAccount,
+        policyVersion: treasury.policyVersion, salt: randomBytes(32).toString('hex'), payees, nowMs: this.opts.now() * 1000,
+      });
+      const status = await this.team.funding.draftNearOrder!({ runId, businessId: canonicalId, instructionHash: run.instruction_hash, body: draft.order, digest: draft.digest, salt: draft.salt, lines: draft.lines });
+      if (status !== 'OK' && status !== 'KEPT') throw new BusinessError('STALE_REVIEW', 'This payroll changed. Review it again');
     });
   }
 

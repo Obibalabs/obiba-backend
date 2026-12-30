@@ -46,6 +46,11 @@ const Schema = z
     PASSKEY_RP_ID: z.string().regex(/^[a-z0-9.-]{4,253}$/).optional(),
     RECOVERY_DESKS: recoveryDesks.optional(),
     GOVERNANCE_CONTRACT: account.optional(),
+    TREASURY_CONTRACT: account.optional(),
+    TREASURY_TOKEN: account.optional(),
+    TREASURY_SIGNER_URL: z.string().url().optional(),
+    TREASURY_SIGNER_TOKEN: z.string().min(32).optional(),
+    TREASURY_RUNS_INTERVAL_MS: z.coerce.number().int().min(1_000).max(60_000).default(3_000),
     ACCOUNT_DAILY_LIMIT_USD: z.coerce.number().int().min(0).max(100_000).default(0),
     ACCOUNT_CODE_HASH: z.string().regex(/^[1-9A-HJ-NP-Za-km-z]{43,44}$/).optional(),
     ACCOUNT_WASM_PATH: z.string().optional(),
@@ -153,6 +158,11 @@ const Schema = z
       if (c.RECOVERY_DESKS && insecureDesk(c.RECOVERY_DESKS)) fail('the recovery desks must use https');
     }
     if (c.RECOVERY_DESKS?.some((v) => v.publicKey === c.GUARDIAN_PUBLIC_KEY)) fail('the recovery desks cannot share a key with the guardian');
+    const treasury = [c.TREASURY_CONTRACT, c.TREASURY_TOKEN, c.TREASURY_SIGNER_URL, c.TREASURY_SIGNER_TOKEN];
+    if (treasury.some(Boolean) && !treasury.every(Boolean)) fail('TREASURY_CONTRACT, TREASURY_TOKEN, TREASURY_SIGNER_URL and TREASURY_SIGNER_TOKEN go together');
+    if (c.TREASURY_CONTRACT && !c.ONECLICK_QUOTE_PUBLIC_KEY) fail('ONECLICK_QUOTE_PUBLIC_KEY is required for the Treasury');
+    if (c.TREASURY_SIGNER_URL && !/^https:\/\//.test(c.TREASURY_SIGNER_URL) && !/^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(c.TREASURY_SIGNER_URL)) fail('TREASURY_SIGNER_URL must be https or local');
+    if (c.NEAR_NETWORK === 'mainnet' && [c.TREASURY_CONTRACT, c.TREASURY_TOKEN].some((v) => v && /\.(testnet|sandbox)$/.test(v))) fail('the Treasury contract does not match mainnet');
     if (!c.ACCOUNT_CODE_HASH && !c.ACCOUNT_WASM_PATH) fail('ACCOUNT_CODE_HASH or ACCOUNT_WASM_PATH is required');
     if (c.NEAR_NETWORK === 'mainnet' && !c.ACCOUNT_CODE_HASH) fail('mainnet accounts must reference the immutable global contract hash');
     if (c.ACCOUNT_FUNDING_YOCTO > MAX_ACCOUNT_FLOAT_YOCTO) fail('accounts are zero-balance; ACCOUNT_FUNDING_YOCTO is only the 1-yocto float for token calls');

@@ -458,6 +458,13 @@ export class PaymentApproval {
 }
 
 @ObjectType()
+export class BusinessTreasuryAccount {
+  @Field() ready!: boolean;
+  @Field() contract!: string;
+  @Field() depositMessage!: string;
+}
+
+@ObjectType()
 export class CommercePayoutView {
   @Field() payoutId!: string;
   @Field() units!: string;

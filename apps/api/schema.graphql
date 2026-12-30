@@ -293,6 +293,12 @@ type BusinessTreasury {
   transfers: [TreasuryTransfer!]!
 }
 
+type BusinessTreasuryAccount {
+  contract: String!
+  depositMessage: String!
+  ready: Boolean!
+}
+
 type BusinessView {
   businessId: ID!
   category: String!
@@ -759,6 +765,11 @@ type HandleAvailability {
   suggestions: [String!]!
 }
 
+type HeldSavingsSendView {
+  expiresAt: Int!
+  paymentId: ID!
+}
+
 type IncomeEmployer {
   legalName: String!
   name: String!
@@ -1015,6 +1026,7 @@ type Mutation {
   finishPasskeySignIn(label: String, responseJson: String!): PasskeySignInGrant!
   finishSavingsEarnMove(fromPublicKey: String!): Boolean!
   fundBusinessTreasury(approvalJson: String, businessId: ID!, clientId: String!, note: String, sourceAccountId: ID, units: String!): TreasuryTransfer!
+  holdSavingsSend(clientId: String!, moneyRequestId: ID, to: String!, units: String!): HeldSavingsSendView!
   initiatePersonalAccountTransfer(input: InitiatePersonalTransferInput!): PersonalAccountTransfer!
   inviteEmployee(businessId: ID!, email: String!, name: String!): InvitationIssued!
   issueFinancialProof(approvalJson: String, input: FinancialProofInput!, reviewHash: String!): IssuedFinancialProof!
@@ -1023,6 +1035,7 @@ type Mutation {
   markNotificationsRead(upToId: String!): Int!
   mergePrivateBalance(clientId: String!, invocation: InvocationInput!): PrivatePayment!
   openAccountWithPasskey(input: FinishPasskeyRegistrationInput!): Boolean!
+  openBusinessTreasury(businessId: ID!): BusinessTreasuryAccount
   openRecoveryVault(approvalJson: String!, releaseJson: String!): OpenedVaultView!
   openSupportRecovery(newPublicKey: String!, passkey: FinishPasskeyRegistrationInput): SupportCaseView!
   payCheckout(approvalJson: String, checkoutId: String!, sourceAccountId: String): CheckoutPayResult!
@@ -1040,6 +1053,7 @@ type Mutation {
   prepareSavingsOperation(input: SavingsOperationInput!): SavingsOperationView!
   prepareSavingsPasskeyMove(devicePublicKey: String!): SavingsPasskeyMoveView!
   prepareSavingsReturn(input: PrepareSavingsReturnInput!): SavingsReturnChallengeView!
+  prepareSavingsSend(input: PrepareSavingsSendInput!): SavingsEarnWithdrawalPreparedView!
   prepareSavingsWithdrawal(id: ID!): SavingsOperationView!
   prepareStarknetSavings(input: StarknetSavingsProofInput!): StarknetSavingsChallengeView!
   prepareStellarRoute(id: String!): StellarTrustlineDraft
@@ -1048,6 +1062,7 @@ type Mutation {
   prepareStrk20Operation(input: Strk20OperationInput!): Strk20OperationView!
   prepareTokenEnable(token: String!): AccountCall!
   prepareTransfer(input: PrepareTransferInput!): PreparedOp!
+  prepareTreasuryFunding(amount: String!, businessId: ID!): PreparedWithdrawal!
   prepareWithdrawal(input: PrepareWithdrawalInput!): PreparedWithdrawal!
   previewRecipients(businessId: ID!, rows: [RecipientInput!]!): [RecipientPreview!]!
   provisionBusiness(businessId: ID!): Boolean!
@@ -1898,6 +1913,14 @@ input PrepareSavingsReturnInput {
   accountId: ID!
   amountUnits: String!
   walletAddress: String!
+}
+
+input PrepareSavingsSendInput {
+  amountUnits: String!
+  moneyRequestId: ID
+  pendingPaymentId: ID
+  recipientAccountRef: ID!
+  requestKey: ID!
 }
 
 input PrepareTransferInput {

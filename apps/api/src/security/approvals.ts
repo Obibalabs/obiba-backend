@@ -2,6 +2,7 @@ import { Inject, Injectable } from '@nestjs/common';
 import type { AuthenticationResponseJSON } from '@simplewebauthn/server';
 import type { Pool } from 'pg';
 import { withUserTx } from '@obiba/db';
+import { approvalByKey, passkeyFromCose, verifyApprovalByKey, type PasskeyApproval } from '@obiba/domain';
 import { APP_CONFIG, type AppConfig } from '../config';
 import { appError } from '../errors';
 import { AuditService } from '../infra/audit';
@@ -22,6 +23,14 @@ export interface CredentialRow {
 
 export function storedCredential(p: CredentialRow): StoredCredential {
   return { credentialId: p.credential_id, publicKey: p.public_key, counter: Number(p.counter), transports: p.transports };
+}
+
+export function accountKey(p: CredentialRow): string | null {
+  try {
+    return passkeyFromCose(Buffer.from(p.public_key, 'base64url'));
+  } catch {
+    return null;
+  }
 }
 
 export function parseCeremonyResponse<T>(raw: string): T {
@@ -82,6 +91,21 @@ export class Approvals {
     }
     await withUserTx(this.pool, uid, (c) => c.query('update identity.passkeys set counter = $2, last_used_at = now() where id = $1', [passkey.id, counter]));
     return true;
+  }
+
+  async signingOptions(uid: string, bound: string, digest: string, key: string): Promise<string> {
+    const rows = (await this.passkeys(uid)).filter((p) => accountKey(p) === key);
+    if (rows.length === 0) throw appError('PASSKEY_REJECTED');
+    return JSON.stringify(await this.webauthn.authenticationOptions(uid, rows.map(storedCredential), `${bound}|${digest}`, 'approve', new Uint8Array(Buffer.from(digest, 'hex'))));
+  }
+
+  async requireSignature(req: ObibaRequest, bound: string, digest: string, key: string, approvalJson: string | null, action: string): Promise<PasskeyApproval> {
+    const { uid } = identityOf(req);
+    if (!(await this.verify(req, uid, `${bound}|${digest}`, approvalJson, action))) throw appError('PASSKEY_REJECTED');
+    const { response } = parseCeremonyResponse<AuthenticationResponseJSON>(approvalJson!);
+    const approval = approvalByKey(key, response);
+    if (!verifyApprovalByKey(approval, this.webauthn.rpId, Buffer.from(digest, 'hex'))) throw appError('PASSKEY_REJECTED');
+    return approval;
   }
 
   async paymentOptions(req: ObibaRequest, bound: string): Promise<string | null> {

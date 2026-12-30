@@ -200,6 +200,7 @@ export interface SavingsOperationRequest {
   requestKey: string;
   recipientAccountRef: string | null;
   destinationAddress: string | null;
+  moneyRequestId?: string | null;
 }
 
 export interface SavingsOperationHandle {

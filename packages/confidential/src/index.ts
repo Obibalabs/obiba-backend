@@ -24,6 +24,7 @@ export { BusinessTreasuryService, TREASURY_SCHEMA } from './business/treasury';
 export type { BusinessTreasuryView, TreasuryTransferKind, TreasuryTransferView } from './business/treasury';
 export { activePayoutEnvironment, externalNetworkSpec, listExternalNetworks, maxFeeUnits6For, moveFeeCeilingUnits6, validateExternalPayout } from './business/payout-networks';
 export type { ExternalNetworkSpec, PayoutEnvironment } from './business/payout-networks';
+export { openBusinessService, signerAccounts, type BusinessService } from './business/near';
 export { BusinessError } from './business/errors';
 export type {
   PayrollApprovalConfig,

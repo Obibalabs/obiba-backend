@@ -11,6 +11,7 @@ import {
   OneClickClient,
   OneClickError,
   TidepoolCatalog,
+  checkExactInputAmounts,
   checkSignedQuote,
   parseDestinations,
   validRefundAddress,
@@ -29,6 +30,7 @@ import { KillSwitch } from '../security/kill-switch';
 import { identityOf, type ObibaRequest } from '../security/request';
 import { ONECLICK } from './deposits.resolver';
 import { activeAccount, nowNs, storePreparedOp } from './payments.resolver';
+import { TREASURY_DESTINATION, treasuryMessage } from './treasury-funding';
 import { amount } from './validation';
 import { readSpendingPlan } from './network-draws.resolver';
 import { PersonalWithdrawalResult, toWithdrawal, type WithdrawalJson } from './personal-money.resolver';
@@ -117,9 +119,9 @@ function toView(w: WithdrawalRow, appFeeBps: number, dest?: DestinationAsset): W
     timeEstimateSeconds: typeof w.quote?.quote?.timeEstimate === 'number' ? w.quote.quote.timeEstimate : null,
     createdAt: new Date(w.created_at).toISOString(),
     fees: feesOf(w.quote?.quote, appFeeBps),
-    destinationSymbol: dest?.symbol ?? w.destination.split('_')[0] ?? null,
-    destinationDecimals: dest?.decimals ?? null,
-    destinationNetwork: dest?.networkName ?? dest?.network ?? null,
+    destinationSymbol: w.destination === TREASURY_DESTINATION ? 'USDC' : (dest?.symbol ?? w.destination.split('_')[0] ?? null),
+    destinationDecimals: w.destination === TREASURY_DESTINATION ? USDC_DECIMALS : (dest?.decimals ?? null),
+    destinationNetwork: w.destination === TREASURY_DESTINATION ? 'Business Treasury' : (dest?.networkName ?? dest?.network ?? null),
     destinationChain: dest?.chain ?? null,
   };
 }
@@ -308,6 +310,72 @@ export class WithdrawalsResolver {
       }
       await this.audit.record({ actor: uid, action: 'withdrawal.prepare', target: row.id, outcome: 'ALLOWED', requestId: req.requestId, details: { op_id: op.op_id } }, c);
       return { withdrawal: toView(row, this.config.ONECLICK_APP_FEE_BPS, dest), op: prepared };
+    });
+  }
+
+  @Mutation(() => PreparedWithdrawal)
+  @RateLimit('quote')
+  @KillSwitch('withdrawals')
+  async prepareTreasuryFunding(
+    @Context('req') req: ObibaRequest,
+    @Args('businessId', { type: () => ID }) businessId: string,
+    @Args('amount') value: string,
+  ): Promise<PreparedWithdrawal> {
+    const { uid } = identityOf(req);
+    if (!/^[0-9a-f]{24}$/.test(businessId)) throw appError('BAD_INPUT', 'businessId');
+    const treasury = this.config.TREASURY_CONTRACT;
+    if (!treasury) throw appError('SERVICE_PAUSED');
+    const units = amount(value, USDC_DECIMALS, UNCAPPED_USD);
+    const { accountId, message } = await withUserTx(this.pool, uid, async (c) => ({ message: await treasuryMessage(c, uid, businessId), accountId: await activeAccount(c, uid) }));
+    const asset = `nep141:${this.config.USDC_CONTRACT}`;
+    const body: QuoteRequest = {
+      dry: false,
+      swapType: 'EXACT_INPUT',
+      slippageTolerance: 0,
+      originAsset: asset,
+      depositType: 'ORIGIN_CHAIN',
+      destinationAsset: asset,
+      amount: units.toString(),
+      refundTo: accountId,
+      refundType: 'ORIGIN_CHAIN',
+      recipient: treasury,
+      recipientType: 'DESTINATION_CHAIN',
+      customRecipientMsg: message,
+      deadline: new Date(Date.now() + DEADLINE_MS).toISOString(),
+    };
+    const res = await this.fetchQuote(body);
+    const signed = checkSignedQuote(res, body, { signedAssetIds: [asset] }, this.config.ONECLICK_QUOTE_PUBLIC_KEY);
+    const exact = checkExactInputAmounts(res, body);
+    const depositAddress = String(res.quote.depositAddress ?? '');
+    const whole = String(res.quote.amountOut) === units.toString() && String(res.quote.minAmountOut) === units.toString();
+    if (!signed.ok || !exact.ok || !whole || !isNearAccountId(depositAddress) || res.quote.depositMemo) {
+      const reason = !signed.ok ? signed.reason : !exact.ok ? exact.reason : 'quote_shape';
+      await this.audit.record({ actor: uid, action: 'treasury.fund_prepare', target: businessId, outcome: 'DENIED', requestId: req.requestId, details: { reason } });
+      throw appError('SERVICE_PAUSED');
+    }
+    const registered = await this.chain.storageRegistered(this.config.USDC_CONTRACT, depositAddress).catch(() => false);
+    if (!registered) throw appError('SERVICE_PAUSED');
+    return withUserTx(this.pool, uid, async (c) => {
+      if ((await activeAccount(c, uid)) !== accountId) throw appError('CONFLICT');
+      const op: Op = {
+        op_id: newHexId(),
+        kind: 'Transfer',
+        token: this.config.USDC_CONTRACT,
+        receiver: depositAddress,
+        amount: units.toString(),
+        expires_at_ns: (nowNs() + OP_TTL_NS).toString(),
+        memo: null,
+      };
+      const prepared = await storePreparedOp(c, this.config, uid, accountId, op, 'execute', { op, guardian_sig: null }, null);
+      const row = (
+        await c.query<WithdrawalRow>(
+          `insert into ops.withdrawals(uid, account_id, op_id, destination, recipient, deposit_address, amount_in, amount_out, min_amount_out, quote, status)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9, 'PREPARED') returning ${COLUMNS}`,
+          [uid, accountId, op.op_id, TREASURY_DESTINATION, treasury, depositAddress, units.toString(), units.toString(), JSON.stringify(res)],
+        )
+      ).rows[0]!;
+      await this.audit.record({ actor: uid, action: 'treasury.fund_prepare', target: businessId, outcome: 'ALLOWED', requestId: req.requestId, details: { op_id: op.op_id } }, c);
+      return { withdrawal: toView(row, 0), op: prepared };
     });
   }
 

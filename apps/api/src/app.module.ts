@@ -54,7 +54,7 @@ import { KillSwitchGuard } from './security/kill-switch';
 import { Approvals } from './security/approvals';
 import { RecoveryPasskeys } from './security/recovery-passkey';
 import { WebAuthnService } from './security/webauthn';
-import { PASSPHRASES, openPersonalService } from '@obiba/confidential';
+import { PASSPHRASES, openBusinessService, openPersonalService, signerAccounts } from '@obiba/confidential';
 import { PRIVATE_BALANCES } from './infra/tokens';
 import { PrivateBalanceResolver, PrivateBalances } from './modules/private-balance.resolver';
 import { RecoveryVaultResolver } from './modules/recovery-vault.resolver';
@@ -170,6 +170,19 @@ export class AppModule {
                   viewAccount: config.PRIVATE_BALANCE_VIEW_ACCOUNT!,
                   appOrigin: config.APP_ORIGIN ?? 'https://app.obibajk.com',
                   confidentialRoutes: (request) => confidentialRouting.resolve(request),
+                })
+              : null,
+            config.TREASURY_CONTRACT
+              ? openBusinessService({
+                  databaseUrl: config.BUSINESS_DATABASE_URL!,
+                  bridgeDatabaseUrl: config.BUSINESS_BRIDGE_DATABASE_URL!,
+                  appOrigin: config.APP_ORIGIN ?? 'https://app.obibajk.com',
+                  near: {
+                    networkId: config.NEAR_NETWORK,
+                    treasury: config.TREASURY_CONTRACT,
+                    token: config.TREASURY_TOKEN!,
+                    accounts: signerAccounts(config.TREASURY_SIGNER_URL!, config.TREASURY_SIGNER_READ_TOKEN!),
+                  },
                 })
               : null,
           ),

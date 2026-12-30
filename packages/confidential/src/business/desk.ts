@@ -5,13 +5,12 @@ import { Recipients, type RecipientInput } from './recipients';
 import { TreasuryStatements } from './statement';
 import { BusinessTreasuryService, TREASURY_DECIMALS } from './treasury';
 import { feeCeilingTotal, payoutFeeRules } from './payout-networks';
-import type { Relayer } from '../relayer';
 import type { InvocationRequest } from '../soroban';
 import { parseInvocation } from '../submit';
 import type { Action } from './access';
 import { BusinessError } from './errors';
 import { normalizeEmail, type VerifiedCaller } from './identity';
-import { PAYROLL_APPROVERS, summarize, toTreasuryUnits, type PaymentPrivacy, type Payroll, type PayrollApprovalConfig, type PayrollLine, type PayrollSummary } from './payroll';
+import { PAYROLL_APPROVERS, summarize, toTreasuryUnits, type PaymentPrivacy, type Payroll, type PayrollApprovalConfig, type PayrollLine, type PayrollSummary, type RelaySubmitter } from './payroll';
 import type { PayrollSchedules, ScheduleInput, ScheduleView } from './schedules';
 import type { BusinessContext, Team } from './team';
 
@@ -106,7 +105,7 @@ export class PayrollDesk {
     readonly team: Team,
     private readonly payroll: Payroll,
     private readonly schedules: PayrollSchedules,
-    private readonly relayer: Relayer,
+    private readonly relayer: RelaySubmitter,
   ) {}
 
   private get db() {
@@ -663,6 +662,10 @@ export class PayrollDesk {
   async removeSchedule(caller: VerifiedCaller, businessId: string, version: number): Promise<boolean> {
     await this.schedules.remove(caller, await this.inside(businessId, caller), version);
     return true;
+  }
+
+  async draftNearOrder(caller: VerifiedCaller, businessId: string, runId: string, instructionHash: string): Promise<void> {
+    await this.payroll.draftNearOrder(caller, await this.inside(businessId, caller), id(runId), instructionHash);
   }
 
   async decide(caller: VerifiedCaller, businessId: string, runId: string, decision: 'APPROVED' | 'REJECTED', instructionHash: string, publicConfirmed = false): Promise<boolean> {

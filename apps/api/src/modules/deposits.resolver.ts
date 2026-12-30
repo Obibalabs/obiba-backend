@@ -51,6 +51,7 @@ import { FEE_BPS, QUOTE_SECONDS } from './commerce.resolver';
 import { activeAccount } from './payments.resolver';
 import type { PrivateBalances } from './private-balance.resolver';
 import { StarknetBackendService } from './starknet.service';
+import { treasuryMessage } from './treasury-funding';
 import { amount } from './validation';
 import { QuoteFees, QuoteView, feesOf, quoteView } from './quotes';
 
@@ -671,11 +672,21 @@ export class DepositsResolver {
     }
   }
 
+  private async treasuryDestination(uid: string, businessId: string): Promise<{ destination: DestinationPoolDescriptor; accountId: string | null; message: string }> {
+    if (!BUSINESS_ID.test(businessId)) throw appError('BAD_INPUT', 'businessId');
+    const message = await withUserTx(this.pool, uid, (c) => treasuryMessage(c, uid, businessId));
+    const ctx = await this.accountContext(uid, true);
+    const near = this.registry.discoverDestinations(ctx).find((d) => d.chain === 'near' && d.eligible && d.routingAssetId === `nep141:${this.config.USDC_CONTRACT}`);
+    if (!near) throw appError('SERVICE_PAUSED');
+    return { destination: { ...near, settlementRecipient: this.config.TREASURY_CONTRACT! }, accountId: ctx.nearAccountId ?? null, message };
+  }
+
   private async quoteBody(
     uid: string,
     input: StartDepositInput,
     dry: boolean,
   ): Promise<{ body: QuoteRequest; origin: OriginAsset; destination: DestinationPoolDescriptor; units: bigint; accountId: string | null; refund: string; source: string | null }> {
+    const treasury = input.businessId && this.config.TREASURY_CONTRACT ? await this.treasuryDestination(uid, input.businessId) : null;
     const origin = await this.resolveOrigin(input.origin);
     if (!origin) throw appError('BAD_INPUT', 'origin');
     const source = input.sourceAddress ?? null;
@@ -685,7 +696,7 @@ export class DepositsResolver {
     if (!refund || !validRefundAddress(origin.chain, refund)) throw appError('BAD_INPUT', 'refundAddress');
     const units = amount(input.amount, origin.decimals, MAX_UNITS * 10n ** BigInt(origin.decimals));
     const forcePublic = Boolean(input.businessId || input.personalAccountId);
-    const { destination, accountId } = await this.resolveDestination(uid, input.destinationId, input.settlementNetwork, forcePublic);
+    const { destination, accountId } = treasury ?? (await this.resolveDestination(uid, input.destinationId, input.settlementNetwork, forcePublic));
     if (!destination.routingAssetId || !destination.settlementRecipient) throw appError('BAD_INPUT', 'destinationId');
     if (origin.assetId === destination.routingAssetId) throw appError('BAD_INPUT', 'origin');
     const body: QuoteRequest = {
@@ -701,6 +712,7 @@ export class DepositsResolver {
       refundType: 'ORIGIN_CHAIN',
       recipient: destination.settlementRecipient,
       recipientType: 'DESTINATION_CHAIN',
+      ...(treasury ? { customRecipientMsg: treasury.message } : {}),
       deadline: new Date(Date.now() + DEADLINE_MS).toISOString(),
       ...(this.config.ONECLICK_APP_FEE_BPS > 0 ? { appFees: [{ recipient: this.config.ONECLICK_FEE_RECIPIENT!, fee: this.config.ONECLICK_APP_FEE_BPS }] } : {}),
     };
@@ -992,7 +1004,7 @@ export class DepositsResolver {
       if (prior) return prior;
     }
     const { body, origin, destination, units, accountId, refund, source } = await this.quoteBody(uid, input, false);
-    if ((businessId !== null || personalAccountId !== null) && (destination.chain !== 'stellar' || destination.requiresShielding || destination.privacyMode !== 'public')) {
+    if ((businessId !== null || personalAccountId !== null) && !body.customRecipientMsg && (destination.chain !== 'stellar' || destination.requiresShielding || destination.privacyMode !== 'public')) {
       throw appError('BAD_INPUT', 'destinationId');
     }
     const res = await this.fetchQuote(body);

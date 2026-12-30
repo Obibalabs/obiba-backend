@@ -1,7 +1,7 @@
 import { Inject, Injectable, type OnModuleDestroy } from '@nestjs/common';
 import { Args, Context, Mutation, Query, Resolver } from '@nestjs/graphql';
 import { GraphQLError } from 'graphql';
-import { BusinessError, RelayRejected, parseInvocation, type PersonalAccounts, type PersonalService, type StellarWallets, type VerifiedCaller } from '@obiba/confidential';
+import { type BusinessService, type PayrollDesk, BusinessError, RelayRejected, parseInvocation, type PersonalAccounts, type PersonalService, type StellarWallets, type VerifiedCaller } from '@obiba/confidential';
 import type { Pool } from 'pg';
 import { withUserTx } from '@obiba/db';
 import {
@@ -29,10 +29,17 @@ import { identityOf, type ObibaRequest } from '../security/request';
 
 @Injectable()
 export class PrivateBalances implements OnModuleDestroy {
-  constructor(readonly service: PersonalService | null) {}
+  constructor(
+    readonly service: PersonalService | null,
+    private readonly business: BusinessService | null = null,
+  ) {}
+
+  get desk(): PayrollDesk | null {
+    return this.service?.desk ?? this.business?.desk ?? null;
+  }
 
   async onModuleDestroy(): Promise<void> {
-    await this.service?.close();
+    await Promise.all([this.service?.close(), this.business?.close()]);
   }
 }
 
@@ -134,12 +141,22 @@ export class PrivateBalanceResolver {
     @Args('token', { type: () => String, nullable: true }) token: string | null,
     @Args('paymentId', { type: () => String, nullable: true }) paymentId: string | null,
   ): Promise<PendingPrivateClaim> {
-    return this.run(req, 'pending_claim', (p, caller) => p.claimPending(caller, { token: token ?? null, paymentId: paymentId ?? null }));
+    if (this.balances.service) return this.run(req, 'pending_claim', (p, caller) => p.claimPending(caller, { token: token ?? null, paymentId: paymentId ?? null }));
+    if (!token === !paymentId) throw new GraphQLError('This link is no longer valid', { extensions: { code: 'INVALID_CLAIM' } });
+    const { uid } = identityOf(req);
+    const out = await withUserTx(this.pool, uid, async (c) =>
+      (await c.query<{ status: string; payment_id: string | null; state: string | null }>('select * from ops.claim_confidential_pending($1, $2)', [token ?? null, paymentId ?? null])).rows[0]);
+    if (out?.status === 'EXPIRED') throw new GraphQLError('This payment has expired', { extensions: { code: 'PENDING_EXPIRED' } });
+    if (out?.status === 'CLOSED') throw new GraphQLError('This payment is closed', { extensions: { code: 'PENDING_CLOSED' } });
+    if (!out?.payment_id || !out.state) throw new GraphQLError('This link is no longer valid', { extensions: { code: 'INVALID_CLAIM' } });
+    return { status: out.status, paymentId: out.payment_id, state: out.state };
   }
 
   @Query(() => [PendingPrivateItem])
   async pendingPrivatePayments(@Context('req') req: ObibaRequest): Promise<PendingPrivateItem[]> {
-    return this.run(req, 'pending_list', (p, caller) => p.pendingPayments(caller));
+    if (this.balances.service) return this.run(req, 'pending_list', (p, caller) => p.pendingPayments(caller));
+    const { uid } = identityOf(req);
+    return withUserTx(this.pool, uid, async (c) => (await c.query<{ items: PendingPrivateItem[] }>('select ops.my_confidential_pending() as items')).rows[0]!.items);
   }
 
   @Query(() => PendingPrivateTarget)
@@ -161,6 +178,11 @@ export class PrivateBalanceResolver {
   @Mutation(() => String)
   @RateLimit('private_claim')
   async cancelPendingPrivatePayment(@Context('req') req: ObibaRequest, @Args('paymentId') paymentId: string): Promise<string> {
+    const { uid } = identityOf(req);
+    const state = await withUserTx(this.pool, uid, async (c) => (await c.query<{ state: string }>('select ops.cancel_confidential_pending($1) as state', [paymentId])).rows[0]!.state);
+    if (state === 'SETTLING') throw new GraphQLError('This payment is already being sent', { extensions: { code: 'PENDING_SETTLING' } });
+    if (state !== 'NOT_FOUND') return state;
+    if (!this.balances.service) throw new GraphQLError('Payment not found', { extensions: { code: 'NOT_FOUND' } });
     return this.run(req, 'pending_cancel', (p, caller) => p.cancelPending(caller, paymentId));
   }
 

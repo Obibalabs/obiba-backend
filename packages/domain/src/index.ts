@@ -14,5 +14,6 @@ export * from './recovery-staff';
 export * from './handle';
 export * from './country-config';
 export * from './account-approvals';
+export * from './near-payroll';
 export * from './recovery-vault';
 export * from './test-rails';

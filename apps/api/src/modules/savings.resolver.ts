@@ -1,5 +1,6 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { Args, Context, Field, ID, InputType, Int, Mutation, ObjectType, Query, Resolver } from '@nestjs/graphql';
+import { classifyRecipient } from './recipients';
 import type { Pool } from 'pg';
 import {
   OneClickError,
@@ -18,6 +19,8 @@ import { PG_POOL, PRIVATE_BALANCES } from '../infra/tokens';
 import { AddsMoney, RateLimit } from '../security/decorators';
 import { identityOf, type ObibaRequest } from '../security/request';
 import type { PrivateBalances } from './private-balance.resolver';
+import { isHexId } from '@obiba/domain';
+import { KillSwitch } from '../security/kill-switch';
 import { NearConfidentialEarnProvider, type EarnKeyCopyInput } from './savings/near-confidential.provider';
 import { ConfidentialPayoutRouting, businessSavingsContext, readBusinessActions } from './savings/routing';
 import { StellarSavingsProvider } from './savings/stellar.provider';
@@ -347,6 +350,21 @@ export class PrepareSavingsEarnMoveInput {
   @Field() fromPublicKey!: string;
   @Field() place!: string;
   @Field(() => ID) requestKey!: string;
+}
+
+@InputType()
+export class PrepareSavingsSendInput {
+  @Field(() => ID) recipientAccountRef!: string;
+  @Field() amountUnits!: string;
+  @Field(() => ID) requestKey!: string;
+  @Field(() => ID, { nullable: true }) moneyRequestId?: string | null;
+  @Field(() => ID, { nullable: true }) pendingPaymentId?: string | null;
+}
+
+@ObjectType()
+export class HeldSavingsSendView {
+  @Field(() => ID) paymentId!: string;
+  @Field(() => Int) expiresAt!: number;
 }
 
 @InputType()
@@ -820,6 +838,53 @@ export class SavingsResolver {
     const provider = this.provider(providerId);
     if (!provider.executeOperation) throw appError('BAD_INPUT', 'providerId');
     return this.guard(() => provider.executeOperation!(ctx, operationId));
+  }
+
+  @Mutation(() => SavingsEarnWithdrawalPreparedView)
+  @KillSwitch('transfers')
+  @RateLimit('money')
+  async prepareSavingsSend(
+    @Context('req') req: ObibaRequest,
+    @Args('input') input: PrepareSavingsSendInput,
+  ): Promise<SavingsEarnWithdrawalPreparedView> {
+    const ctx = this.context(req);
+    if (!UNITS.test(input.amountUnits) || BigInt(input.amountUnits) <= 0n) throw appError('BAD_INPUT', 'amountUnits');
+    if (!UUID.test(input.requestKey)) throw appError('BAD_INPUT', 'requestKey');
+    if (!UUID.test(input.recipientAccountRef)) throw appError('BAD_INPUT', 'recipientAccountRef');
+    if (input.moneyRequestId && !isHexId(input.moneyRequestId)) throw appError('BAD_INPUT', 'moneyRequestId');
+    if (input.pendingPaymentId && !isHexId(input.pendingPaymentId)) throw appError('BAD_INPUT', 'pendingPaymentId');
+    const prepared = await this.guard(() =>
+      this.providers.nearEarn.prepareSend(ctx, {
+        recipientRef: input.recipientAccountRef,
+        amountUnits: input.amountUnits,
+        requestKey: input.requestKey,
+        moneyRequestId: input.moneyRequestId ?? null,
+        pendingPaymentId: input.pendingPaymentId ?? null,
+      }),
+    );
+    await this.audit.record({ actor: ctx.uid, action: 'savings.send.prepare', target: prepared.operationId, outcome: 'ALLOWED' });
+    return prepared;
+  }
+
+  @Mutation(() => HeldSavingsSendView)
+  @KillSwitch('transfers')
+  @RateLimit('money')
+  async holdSavingsSend(
+    @Context('req') req: ObibaRequest,
+    @Args('clientId') clientId: string,
+    @Args('to') to: string,
+    @Args('units') units: string,
+    @Args('moneyRequestId', { type: () => ID, nullable: true }) moneyRequestId: string | null,
+  ): Promise<HeldSavingsSendView> {
+    const ctx = this.context(req);
+    if (!/^[A-Za-z0-9_-]{16,64}$/.test(clientId)) throw appError('BAD_INPUT', 'clientId');
+    if (!UNITS.test(units) || BigInt(units) <= 0n) throw appError('BAD_INPUT', 'units');
+    if (moneyRequestId && !isHexId(moneyRequestId)) throw appError('BAD_INPUT', 'moneyRequestId');
+    const asked = classifyRecipient(to);
+    if (asked.by !== 'handle') throw appError('BAD_INPUT', 'to');
+    const held = await this.guard(() => this.providers.nearEarn.holdSend(ctx, { clientId, to: asked.value, units, moneyRequestId: moneyRequestId ?? null }));
+    await this.audit.record({ actor: ctx.uid, action: 'savings.send.hold', target: held.paymentId, outcome: 'ALLOWED' });
+    return held;
   }
 
   @Query(() => SavingsEarnSignerView)

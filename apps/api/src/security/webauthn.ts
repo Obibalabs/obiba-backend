@@ -145,8 +145,9 @@ export class WebAuthnService {
     };
   }
 
-  async authenticationOptions(uid: string, allow: StoredCredential[], bound: string, ceremony: 'signin' | 'approve' = 'signin'): Promise<PublicKeyCredentialRequestOptionsJSON> {
+  async authenticationOptions(uid: string, allow: StoredCredential[], bound: string, ceremony: 'signin' | 'approve' = 'signin', challenge?: Uint8Array<ArrayBuffer>): Promise<PublicKeyCredentialRequestOptionsJSON> {
     const options = await generateAuthenticationOptions({
+      ...(challenge ? { challenge } : {}),
       rpID: this.rpId,
       allowCredentials: allow.map((c) => ({ id: c.credentialId, transports: toTransports(c.transports) })),
       userVerification: 'required',

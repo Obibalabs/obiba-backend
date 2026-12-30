@@ -337,6 +337,22 @@ export function checkExactInputAmounts(res: QuoteResponse, sent: Pick<QuoteReque
   return { ok: true };
 }
 
+export function checkExactOutputAmounts(res: QuoteResponse, sent: Pick<QuoteRequest, 'amount' | 'slippageTolerance'>): QuoteCheck {
+  if (res.quoteRequest.slippageTolerance !== sent.slippageTolerance) return { ok: false, reason: 'field:slippageTolerance' };
+  const whole = /^[1-9]\d*$/;
+  const amountIn = String(res.quote.amountIn ?? '');
+  const amountOut = String(res.quote.amountOut ?? '');
+  const minAmountOut = String(res.quote.minAmountOut ?? '');
+  if (!whole.test(amountIn)) return { ok: false, reason: 'amount_in' };
+  if (res.quote.maxAmountIn !== undefined) {
+    const maxAmountIn = String(res.quote.maxAmountIn);
+    if (!whole.test(maxAmountIn) || BigInt(maxAmountIn) < BigInt(amountIn)) return { ok: false, reason: 'max_amount_in' };
+  }
+  if (!whole.test(amountOut) || BigInt(amountOut) < BigInt(sent.amount)) return { ok: false, reason: 'amount_out' };
+  if (!whole.test(minAmountOut) || BigInt(minAmountOut) < BigInt(sent.amount)) return { ok: false, reason: 'min_amount_out' };
+  return { ok: true };
+}
+
 export function depositState(oneClickStatus: string): states.DepositState | null {
   switch (oneClickStatus) {
     case 'PENDING_DEPOSIT':

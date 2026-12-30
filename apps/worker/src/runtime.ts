@@ -48,6 +48,10 @@ import { RpcConsolidationSource } from './consolidation-chain';
 import { WithdrawalConsolidations } from './consolidations';
 import { ReturnMoves } from './return-moves';
 import { PrivatePayouts } from './private-payouts';
+import { HttpTreasurySigner, NearTreasuryChain } from './treasury-clients';
+import { ConfidentialSends } from './confidential-sends';
+import { TreasuryArrivals } from './treasury-arrival';
+import { TreasuryRuns } from './treasury-runs';
 import { ForwardedPayouts } from './forwarded-payouts';
 
 const STARKNET_ASSET_DECIMALS = 6;
@@ -148,6 +152,12 @@ export class WorkerRuntime {
   private readonly privatePayouts: PrivatePayouts | null;
   private privatePayoutTimer: NodeJS.Timeout | null = null;
   private privatePayoutBusy = false;
+  private readonly treasuryRuns: TreasuryRuns | null;
+  private treasuryRunTimer: NodeJS.Timeout | null = null;
+  private treasuryRunBusy = false;
+  private readonly confidentialSends: ConfidentialSends;
+  private confidentialSendTimer: NodeJS.Timeout | null = null;
+  private confidentialSendBusy = false;
   private forwardedPayouts: ForwardedPayouts | null = null;
   private consolidationTimer: NodeJS.Timeout | null = null;
   private starknetPayoutTimer: NodeJS.Timeout | null = null;
@@ -300,7 +310,8 @@ export class WorkerRuntime {
     this.sourceWatcher = new EvmSourceWatcher(this.pool, watched, this.log);
     const oneclick = new OneClickClient(cfg.ONECLICK_BASE_URL, cfg.ONECLICK_API_KEY);
     const stellarHorizonUrl = cfg.STELLAR_HORIZON_URL ?? (cfg.NEAR_NETWORK === 'mainnet' ? 'https://horizon.stellar.org' : 'https://horizon-testnet.stellar.org');
-    this.deposits = new DepositPoller(this.pool, oneclick, cfg.INTENTS_TX_SENDER, this.log, this.redis, { horizonUrl: stellarHorizonUrl });
+    const treasury = cfg.TREASURY_CONTRACT && cfg.TREASURY_TOKEN ? new TreasuryArrivals(rpc, cfg.INTENTS_TX_SENDER, cfg.TREASURY_CONTRACT, cfg.TREASURY_TOKEN) : null;
+    this.deposits = new DepositPoller(this.pool, oneclick, cfg.INTENTS_TX_SENDER, this.log, this.redis, { horizonUrl: stellarHorizonUrl }, treasury);
     const destinations = cfg.WITHDRAW_DESTINATIONS ? parseDestinations(cfg.WITHDRAW_DESTINATIONS) : cfg.NEAR_NETWORK === 'mainnet' ? MAINNET_DESTINATIONS : [];
     const evm = new Map(Object.entries(cfg.EVM_RPC_URLS).map(([network, url]) => [network, new EvmRpc(url)]));
     const usdcContract = cfg.TOKENS.find((t) => t.currency === 'USDC')?.token ?? TIDEPOOL_NEAR_USDC;
@@ -313,7 +324,7 @@ export class WorkerRuntime {
             fallbackDestinations: destinations,
           })
         : null;
-    this.withdrawals = new WithdrawalTracker(this.pool, oneclick, destinations, evm, this.log, this.redis, { catalog, stellarHorizonUrl });
+    this.withdrawals = new WithdrawalTracker(this.pool, oneclick, destinations, evm, this.log, this.redis, { catalog, stellarHorizonUrl, treasury });
     this.invoicePayments = new InvoicePaymentTracker(this.pool, oneclick, cfg.INTENTS_TX_SENDER, this.log, this.redis);
     this.recoveryBackups = cfg.RECOVERY_DESKS ? new RecoveryBackups(this.pool, cfg.RECOVERY_DESKS) : null;
     this.recoveries = new RecoveryRunner(
@@ -536,6 +547,26 @@ export class WorkerRuntime {
     });
     this.consolidations = this.buildConsolidations(oneclick);
     this.privatePayouts = this.buildPrivatePayouts();
+    this.confidentialSends = new ConfidentialSends(this.pool, oneclick, this.log, this.redis);
+    this.treasuryRuns = cfg.TREASURY_CONTRACT && cfg.TREASURY_TOKEN && cfg.TREASURY_SIGNER_URL && cfg.TREASURY_SIGNER_TOKEN && cfg.ONECLICK_QUOTE_PUBLIC_KEY
+      ? new TreasuryRuns(this.pool, this.log, {
+          chain: new NearTreasuryChain(rpc, relayer, nonces, cfg.RELAYER_ACCOUNT, cfg.TREASURY_CONTRACT, cfg.TREASURY_TOKEN),
+          signer: new HttpTreasurySigner(cfg.TREASURY_SIGNER_URL, cfg.TREASURY_SIGNER_TOKEN),
+          oneclick,
+          quoteKey: cfg.ONECLICK_QUOTE_PUBLIC_KEY,
+          treasury: cfg.TREASURY_CONTRACT,
+          token: cfg.TREASURY_TOKEN,
+          depositEveryMs: 15_000,
+          publisher: this.redis,
+          paused: async () => {
+            try {
+              return (await this.redis.exists(killSwitchKey('withdrawals'))) > 0;
+            } catch {
+              return true;
+            }
+          },
+        })
+      : null;
     this.payrollIntentsQuoter = cfg.STELLAR_ROUTING_USDC_ASSET
       ? new PayrollIntentsQuoter(this.pool, oneclick, this.log, {
           originAsset: cfg.STELLAR_ROUTING_USDC_ASSET,
@@ -1053,6 +1084,28 @@ export class WorkerRuntime {
         this.privatePayoutBusy = false;
       }
     };
+    const treasuryRunTick = async () => {
+      if (this.treasuryRunBusy) return;
+      this.treasuryRunBusy = true;
+      try {
+        await this.treasuryRuns!.run();
+      } catch (err) {
+        this.log.error({ err: (err as Error).message.slice(0, 120) }, 'treasury payroll failed');
+      } finally {
+        this.treasuryRunBusy = false;
+      }
+    };
+    this.confidentialSendTimer = setInterval(() => {
+      if (this.confidentialSendBusy) return;
+      this.confidentialSendBusy = true;
+      void this.confidentialSends
+        .run()
+        .catch((err: Error) => this.log.error({ err: err.message.slice(0, 120) }, 'confidential sends failed'))
+        .finally(() => {
+          this.confidentialSendBusy = false;
+        });
+    }, 5_000);
+    if (this.treasuryRuns) this.treasuryRunTimer = setInterval(() => void treasuryRunTick(), this.cfg.TREASURY_RUNS_INTERVAL_MS);
     if (this.privatePayouts) this.privatePayoutTimer = setInterval(() => void privatePayoutTick(), 5_000);
     if (this.strk20Loop) this.strk20Timer = setInterval(() => void strk20Tick(), this.cfg.STRK20_INTERVAL_MS);
   }
@@ -1075,6 +1128,8 @@ export class WorkerRuntime {
     if (this.starknetTimer) clearInterval(this.starknetTimer);
     if (this.strk20Timer) clearInterval(this.strk20Timer);
     if (this.privatePayoutTimer) clearInterval(this.privatePayoutTimer);
+    if (this.treasuryRunTimer) clearInterval(this.treasuryRunTimer);
+    if (this.confidentialSendTimer) clearInterval(this.confidentialSendTimer);
     if (this.starknetDepositTimer) clearInterval(this.starknetDepositTimer);
     if (this.starknetDepositScanTimer) clearInterval(this.starknetDepositScanTimer);
     if (this.starknetBusinessScanTimer) clearInterval(this.starknetBusinessScanTimer);
