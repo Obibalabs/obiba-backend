@@ -30,6 +30,8 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Pool } from 'pg';
 
+const LIVE_BALANCE_FILTER =
+  'imt:51e8f94d77b5e90dc9852ca6113771e11e8382ce69473a75e313e41665de7cbe:nep141:base-0x0bb69b79bc829e1cfcc34a740110886d98d2bd14.omft.near';
 const host = process.env.EARN_TEST_PG_HOST;
 const port = Number(process.env.EARN_TEST_PG_PORT ?? 5432);
 const app = host ? new Pool({ host, port, user: 'obiba_app', database: 'postgres' }) : null;
@@ -213,13 +215,14 @@ function makeHarness(overrides: {
         refreshExpiresIn: 604800,
       };
     },
-    async accountBalances() {
+    async accountBalances(_token: string, tokenIds?: readonly string[]) {
       calls.balances += 1;
       if (balancesBehavior === 'expired') {
         throw new OneClickError('Unauthorized', 'SESSION_EXPIRED');
       }
+      const matches = !tokenIds?.length || tokenIds.includes(LIVE_BALANCE_FILTER);
       return {
-        balances: [{ tokenId: gt.assetId, available: currentShares, source: 'private' }],
+        balances: matches ? [{ tokenId: gt.assetId, available: currentShares, source: 'private' }] : [],
       };
     },
     async quote(body) {

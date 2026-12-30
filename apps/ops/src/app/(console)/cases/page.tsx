@@ -11,6 +11,7 @@ import { Amount, Banner, Button, Copyable, cx, Empty, Field, Freshness, KeyValue
 import { api, ApiError, useResource } from '@/lib/api';
 import { EmployerReviews } from '@/features/employer-reviews';
 import { shortId } from '@/lib/format';
+import { approveWithPasskey, createStaffPasskey } from '@/lib/staff-passkey';
 import { HEALTH, SEVERITY, statusLabel } from '@/lib/labels';
 import { age } from '@/lib/time';
 import type { Employer, Incident, IncidentDetail, Overview, ReviewItem } from '@/lib/types';
@@ -46,10 +47,30 @@ interface SupportCase {
   phone: string;
   accountId: string;
   createdAt: string;
-  earliestAt: string;
+  dueAt: string;
+  late: boolean;
   verifiedBy: string | null;
   approvedBy: string | null;
+  customerTold: boolean;
+  escalatedReason: string | null;
+  clearedBy: string | null;
+  signed: ('support' | 'security')[];
 }
+
+interface Decision {
+  decision: Record<string, unknown>;
+  challenge: string;
+  rpId: string;
+}
+
+type Desk = 'support' | 'security' | null;
+
+const ESCALATED: Record<string, string> = {
+  disputed: 'The account holder, or staff, disputed this request.',
+  credentials_changed: 'The password or sign-in details changed shortly before this request.',
+  earlier_dispute: 'An earlier recovery on this account was cancelled or disputed in the last 30 days.',
+  account_changed: 'The account changed on chain while this request was open.',
+};
 
 interface SupportCaseDetail extends SupportCase {
   newPublicKey: string;
@@ -60,8 +81,9 @@ interface SupportCaseDetail extends SupportCase {
   closedBy: string | null;
   closedReason: string | null;
   requiredChecks: string[];
-  reviewHours: number;
-  singleStaffAllowed: boolean;
+  needsPasskey: boolean;
+  desksOn: boolean;
+  yourDesk: Desk;
   user: { uid: string; handle: string | null; status: string; joinedAt: string; phoneVerifiedAt: string | null };
   account: { accountId: string; status: string };
   devices: { publicKey: string; status: string; initial: boolean; createdAt: string }[];
@@ -157,23 +179,72 @@ function Restores({ res }: { res: ReturnType<typeof useResource<SupportCase[]>> 
     { key: 'stage', header: 'Stage', cell: (r) => <Stage c={r} /> },
     { key: 'verified', header: 'Verified by', cell: (r) => r.verifiedBy ?? <span className="text-subtle">Not yet</span> },
     { key: 'opened', header: 'Opened', cell: (r) => <Time iso={r.createdAt} short className="text-ink-3" />, sort: (r) => r.createdAt },
-    { key: 'earliest', header: 'Earliest move', cell: (r) => <Time iso={r.earliestAt} short className="text-ink-3" />, sort: (r) => r.earliestAt },
+    { key: 'due', header: 'Due by', cell: (r) => <Time iso={r.dueAt} short className={r.late ? 'font-medium text-critical' : 'text-ink-3'} />, sort: (r) => r.dueAt },
   ];
   return (
     <>
       <DataTable caption="Account restores" columns={columns} rows={res.data} rowKey={(r) => r.id} onRowClick={(r) => setOpen(r.id)} selectedKey={open} loading={res.loading} error={res.error} onRetry={res.refresh} empty={<Empty title="No open restore cases">Customers who lose every device and recovery factor open a case from the app or an emailed link.</Empty>} />
-      <p className="mt-2 text-xs text-muted">One admin can verify and approve accounts holding up to 500 USDC. Larger accounts need a second admin. The move then waits for the 48-hour review and 24 hours on chain (48 on older accounts), and the customer can cancel from any signed-in device.</p>
+      <p className="mt-2 max-w-3xl text-xs text-muted">Support verifies the person, then someone else on the security team approves. The move starts at once and waits 12 hours on chain (48 on older accounts), so decide within 8 hours to finish inside 24. The customer can stop it at any time.</p>
+      <RecoveryTools />
       {open && <RestoreDrawer id={open} onClose={() => setOpen(null)} onChanged={res.refresh} />}
     </>
   );
 }
 
+function RecoveryTools() {
+  const { session } = useSession();
+  const me = useResource<{ on: boolean; desk: Desk; rpId: string | null }>('/v1/support-cases/desk/me');
+  const log = useResource<{ ok: boolean; console: string | null; support: string | null; security: string | null }>(me.data?.on ? '/v1/support-cases/log/check' : null);
+  const [entry, setEntry] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  if (!me.data?.on || !me.data.rpId) return null;
+  const { desk, rpId } = me.data;
+  const create = async () => {
+    setError(null);
+    try {
+      setEntry(JSON.stringify({ email: session.email.toLowerCase(), desk: desk ?? 'support', key: await createStaffPasskey(session.email, rpId) }));
+    } catch {
+      setError('The passkey was not created. Try again.');
+    }
+  };
+  return (
+    <div className="mt-6 grid gap-x-10 gap-y-5 border-t border-line pt-5 sm:grid-cols-2">
+      <div>
+        <h3 className="text-sm font-semibold text-ink">Your approval passkey</h3>
+        <p className="mt-0.5 text-sm text-muted">{desk ? `You are on the ${desk} team. Each approval asks for your own passkey.` : 'You are not on a recovery team, so you cannot approve restores.'}</p>
+        <Button className="mt-3" onClick={create}>{desk ? 'Replace passkey' : 'Create passkey'}</Button>
+        {entry && (
+          <div className="mt-3 text-sm text-muted">
+            Send this line to whoever maintains the recovery roster. It works once both teams have added it.
+            <div className="mt-1.5 break-all font-mono text-[12px] text-ink-2"><Copyable value={entry} /></div>
+          </div>
+        )}
+        {error && <p className="mt-2 text-sm text-critical" role="alert">{error}</p>}
+      </div>
+      <div>
+        <h3 className="text-sm font-semibold text-ink">Recovery log</h3>
+        <p className="mt-0.5 text-sm text-muted">Every recovery step is chained to the one before it, here and at both teams, so a changed or missing entry shows up.</p>
+        <div className="mt-3">
+          {log.data ? (
+            log.data.ok ? <Status tone="positive">Complete and unchanged</Status> : <Status tone="critical">Changed or missing: {(['console', 'support', 'security'] as const).filter((k) => log.data![k]).join(', ')}</Status>
+          ) : log.error ? (
+            <Status tone="caution">Could not be checked</Status>
+          ) : (
+            <Skeleton className="h-5 w-40" />
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function Stage({ c }: { c: { status: string } }) {
-  const map: Record<string, [string, 'caution' | 'info' | 'positive' | 'neutral']> = {
-    OPEN: ['Needs verification', 'caution'],
-    VERIFIED: ['Needs second approval', 'caution'],
-    APPROVED: ['In review period', 'info'],
-    SUBMITTED: ['Submitted to guardian', 'positive'],
+  const map: Record<string, [string, 'critical' | 'caution' | 'info' | 'positive' | 'neutral']> = {
+    OPEN: ['Needs support', 'caution'],
+    VERIFIED: ['Needs security', 'caution'],
+    APPROVED: ['Starting', 'info'],
+    SUBMITTED: ['Moving on chain', 'positive'],
+    ESCALATED: ['Security review', 'critical'],
     REJECTED: ['Rejected', 'neutral'],
     CANCELLED: ['Cancelled', 'neutral'],
   };
@@ -191,20 +262,31 @@ function RestoreDrawer({ id, onClose, onChanged }: { id: string; onClose: () => 
   const [error, setError] = useState<string | null>(null);
   const [rejecting, setRejecting] = useState(false);
   const c = res.data;
-  const mine = !!c?.verifiedBy && c.verifiedBy.toLowerCase() === session.email.toLowerCase() && !c.singleStaffAllowed;
-  const act = async (kind: 'verify' | 'approve' | 'reject') => {
+  const me = session.email.toLowerCase();
+  const isMe = (who: string | null) => who?.toLowerCase() === me;
+  const canVerify = !!c && can('cases.verify') && (!c.desksOn || c.yourDesk === 'support');
+  const onSecurity = !!c && (c.desksOn ? c.yourDesk === 'security' : can('cases.approve'));
+  const blocked = !c ? null : isMe(c.verifiedBy) ? 'You verified this case, so someone else must approve it.' : isMe(c.clearedBy) ? 'You cleared the review, so someone else must approve it.' : null;
+  const canReject = !!c && (c.status === 'ESCALATED' ? onSecurity : !c.desksOn || c.yourDesk !== null);
+  const act = async (kind: 'verify' | 'approve' | 'clear' | 'escalate' | 'reject') => {
     setBusy(kind);
     setError(null);
     try {
-      const body = kind === 'verify' ? { checks, notes: text } : kind === 'approve' ? { note: text } : { reason: text };
+      let signature: unknown;
+      if (c?.needsPasskey && (kind === 'verify' || kind === 'approve' || kind === 'clear')) {
+        const d = await api<Decision>(`/v1/support-cases/${id}/decision`);
+        signature = { decision: d.decision, response: await approveWithPasskey(d.challenge, d.rpId) };
+      }
+      const body = kind === 'verify' ? { checks, notes: text, signature } : kind === 'approve' || kind === 'clear' ? { note: text, signature } : { reason: text };
       await api(`/v1/support-cases/${id}/${kind}`, { method: 'POST', body });
-      toast({ tone: 'positive', title: kind === 'verify' ? 'Verification recorded' : kind === 'approve' ? 'Restore approved' : 'Request rejected', body: kind === 'approve' ? 'The guardian is asked to start the move after the review period.' : undefined });
+      toast({ tone: 'positive', title: { verify: 'Verification recorded', approve: 'Restore approved', clear: 'Review cleared', escalate: 'Sent to security', reject: 'Request rejected' }[kind] });
       setText('');
       setRejecting(false);
       res.refresh();
       onChanged();
     } catch (e) {
-      setError(e instanceof ApiError ? e.message : 'The request failed.');
+      setError(e instanceof ApiError ? e.message : e instanceof DOMException ? 'The passkey was not used. Try again.' : 'The request failed.');
+      res.refresh();
     } finally {
       setBusy(null);
     }
@@ -218,7 +300,7 @@ function RestoreDrawer({ id, onClose, onChanged }: { id: string; onClose: () => 
       title={c ? c.displayName : 'Account restore'}
       subtitle={c ? <span className="flex items-center gap-2"><Stage c={c} /> · opened <Time iso={c.createdAt} short /></span> : undefined}
       footer={
-        c && ['OPEN', 'VERIFIED', 'APPROVED'].includes(c.status) ? (
+        c && ['OPEN', 'VERIFIED', 'APPROVED', 'ESCALATED'].includes(c.status) && (canReject || canVerify || onSecurity) ? (
           rejecting ? (
             <>
               <Button onClick={() => setRejecting(false)}>Back</Button>
@@ -228,16 +310,28 @@ function RestoreDrawer({ id, onClose, onChanged }: { id: string; onClose: () => 
             </>
           ) : (
             <>
-              <Button variant="danger" onClick={() => { setRejecting(true); setText(''); }}>
-                Reject
-              </Button>
-              {c.status === 'OPEN' && can('cases.verify') && (
+              {canReject && (
+                <Button variant="danger" onClick={() => { setRejecting(true); setText(''); }}>
+                  Reject
+                </Button>
+              )}
+              {c.status !== 'ESCALATED' && (
+                <Button busy={busy === 'escalate'} disabled={text.trim().length < 3} onClick={() => act('escalate')}>
+                  Send to security
+                </Button>
+              )}
+              {c.status === 'ESCALATED' && onSecurity && (
+                <Button variant="primary" busy={busy === 'clear'} disabled={text.trim().length < 3} onClick={() => act('clear')}>
+                  Clear and restart
+                </Button>
+              )}
+              {c.status === 'OPEN' && canVerify && (
                 <Button variant="primary" busy={busy === 'verify'} disabled={!allChecked || text.trim().length < 3} onClick={() => act('verify')}>
                   Mark verified
                 </Button>
               )}
-              {c.status === 'VERIFIED' && (
-                <Button variant="primary" busy={busy === 'approve'} disabled={mine || !can('cases.approve') || text.trim().length < 3} onClick={() => act('approve')}>
+              {c.status === 'VERIFIED' && onSecurity && (
+                <Button variant="primary" busy={busy === 'approve'} disabled={!!blocked || text.trim().length < 3} onClick={() => act('approve')}>
                   Approve restore
                 </Button>
               )}
@@ -257,7 +351,7 @@ function RestoreDrawer({ id, onClose, onChanged }: { id: string; onClose: () => 
           ) : c.status === 'OPEN' ? (
             <section>
               <h3 className="text-sm font-semibold text-ink">Verify the person</h3>
-              <p className="mt-0.5 text-sm text-muted">Confirm every check yourself. A different admin approves after you.</p>
+              <p className="mt-0.5 text-sm text-muted">Confirm every check yourself, then approve with your passkey. Someone on the security team approves after you.</p>
               <div className="mt-3 divide-y divide-hairline rounded-md border border-line">
                 {c.requiredChecks.map((k) => (
                   <label key={k} className="flex cursor-pointer gap-3 px-3 py-2.5 hover:bg-hover">
@@ -277,15 +371,15 @@ function RestoreDrawer({ id, onClose, onChanged }: { id: string; onClose: () => 
             </section>
           ) : c.status === 'VERIFIED' ? (
             <section>
-              {mine ? (
-                <Banner tone="caution" title="You verified this case">This account holds more than 500 USDC, so a different admin must approve it. The server enforces this.</Banner>
-              ) : !can('cases.approve') ? (
-                <Banner tone="neutral" title="Approval needs the admin role">Your role can verify and reject, but not approve.</Banner>
+              {blocked ? (
+                <Banner tone="caution" title="Someone else must approve">{blocked}</Banner>
+              ) : !onSecurity ? (
+                <Banner tone="neutral" title="Waiting for the security team">Support has verified this person. The security team makes the final decision.</Banner>
               ) : (
                 <>
                   <h3 className="text-sm font-semibold text-ink">Approve the restore</h3>
                   <p className="mt-0.5 text-sm text-muted">
-                    Verified by {c.verifiedBy}. The move starts after <Time iso={c.earliestAt} /> and then waits 24 hours on NEAR (48 on older accounts). The holder can cancel from any signed-in device.
+                    Verified by {c.verifiedBy}. Your approval starts the move at once. It completes after 12 hours on chain (48 on older accounts) unless the customer stops it.
                   </p>
                   <div className="mt-3">
                     <Field label="Approval note" required htmlFor="approve-note">
@@ -295,8 +389,21 @@ function RestoreDrawer({ id, onClose, onChanged }: { id: string; onClose: () => 
                 </>
               )}
             </section>
+          ) : c.status === 'ESCALATED' ? (
+            <section>
+              <Banner tone="critical" title="Stopped for security review">{ESCALATED[c.escalatedReason ?? ''] ?? 'This request needs a closer look.'}</Banner>
+              {onSecurity ? (
+                <div className="mt-3">
+                  <Field label="Review note" required htmlFor="clear-note" description="How you confirmed the request is genuine. Clearing restarts it from the first check, and someone else must approve it.">
+                    <TextArea id="clear-note" value={text} onChange={(e) => setText(e.target.value)} maxLength={300} />
+                  </Field>
+                </div>
+              ) : (
+                <p className="mt-3 text-sm text-muted">Only the security team can clear or reject it.</p>
+              )}
+            </section>
           ) : c.status === 'APPROVED' ? (
-            <Banner tone="info" title="Waiting for the review period">The guardian is asked to start the move after <Time iso={c.earliestAt} />. It re-checks approvals, session history and the on-chain account.</Banner>
+            <Banner tone="info" title="Starting the move">Both teams approved. The move is retried automatically until it starts.</Banner>
           ) : null}
           {error && <p className="text-sm text-critical" role="alert">{error}</p>}
 
@@ -307,6 +414,8 @@ function RestoreDrawer({ id, onClose, onChanged }: { id: string; onClose: () => 
                 { label: 'New device key', value: <Copyable value={c.newPublicKey} display={shortId(c.newPublicKey, 16, 6)} /> },
                 { label: 'Verified by', value: c.verifiedBy ? <>{c.verifiedBy}, <Time iso={c.verifiedAt} short /></> : null },
                 { label: 'Approved by', value: c.approvedBy ? <>{c.approvedBy}, <Time iso={c.approvedAt} short /></> : null },
+                ...(c.clearedBy ? [{ label: 'Review cleared by', value: c.clearedBy }] : []),
+                ...(c.needsPasskey ? [{ label: 'Customer told', value: c.customerTold ? 'Yes, with a link to stop it' : 'Not yet' }, { label: 'Desk signatures', value: c.signed.length ? c.signed.join(' and ') : 'None yet' }] : []),
                 { label: 'Notes', value: c.notes },
               ]}
             />

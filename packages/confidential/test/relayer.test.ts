@@ -1,4 +1,5 @@
-import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql';
+import { nativePostgres, type Server as Database } from '../../db/test/harness';
+import { PostgreSqlContainer } from '@testcontainers/postgresql';
 import { Pool } from 'pg';
 import { MemorySink } from '../src/alerts';
 import { DEFAULT_OPTIONS, Relayer, RelayRejected, type RelayerOptions } from '../src/relayer';
@@ -10,11 +11,11 @@ import { FakeChain, FakeFactory, FakeRpc, includeHeld } from './fakes';
 const TOKEN = 'CTOKEN';
 const ALLOW = { [TOKEN]: ['confidential_transfer', 'withdraw', 'merge', 'fails_simulation', 'fails_on_chain'] };
 
-let container: StartedPostgreSqlContainer;
+let container: Database;
 let db: Pool;
 
 beforeAll(async () => {
-  container = await new PostgreSqlContainer('postgres:16').start();
+  container = process.env.OBIBA_NATIVE_SERVICES ? await nativePostgres() : await new PostgreSqlContainer('postgres:16').start();
   db = new Pool({ connectionString: container.getConnectionUri() });
   await db.query(SCHEMA);
 });

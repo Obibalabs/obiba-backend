@@ -29,7 +29,7 @@ import { formatUsdUnits, notifyUser } from '../infra/notify';
 import { Approvals } from '../security/approvals';
 import { FxRates } from '../infra/fx';
 import { PG_POOL, REDIS } from '../infra/tokens';
-import { Public, RateLimit, RequireFreshSession } from '../security/decorators';
+import { AddsMoney, Public, RateLimit, RequireFreshSession } from '../security/decorators';
 import { identityOf, type ObibaRequest } from '../security/request';
 import { activeAccount } from './payments.resolver';
 
@@ -420,6 +420,7 @@ export class CommerceResolver {
 
   @Mutation(() => CheckoutView)
   @RateLimit('commerce_write')
+  @AddsMoney()
   async createPaymentLink(@Context('req') req: ObibaRequest, @Args('input') input: CreatePaymentLinkInput): Promise<CheckoutView> {
     const { uid } = identityOf(req);
     const b = businessId(input.businessId);

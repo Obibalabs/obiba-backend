@@ -89,6 +89,7 @@ function rpcUrl(value: string, network: string): string {
 }
 
 function setup() {
+  if (process.env.NEAR_NETWORK === 'mainnet') throw new ConfigurationError('This service holds test money only and cannot run on mainnet');
   const manifest = JSON.parse(readFileSync(required('CONFIDENTIAL_MANIFEST'), 'utf8'));
   if (manifest.network !== 'local' && manifest.network !== 'testnet') {
     throw new ConfigurationError('Manifest network must be local or testnet');
@@ -311,6 +312,7 @@ async function main(): Promise<void> {
       live = new Pool({ connectionString: b.liveDatabaseUrl, connectionTimeoutMillis: 5_000, statement_timeout: 10_000, max: 5 });
       live.on('error', () => undefined);
       const directory = new PgLiveDirectory(live);
+      if ((await directory.network()) === 'mainnet') throw new ConfigurationError('This service holds test money only and cannot use a mainnet database');
       const team = new Team(db, directory, { ...TEAM_DEFAULTS, now, appOrigin: b.appOrigin, anyAccount: payrollFunding() === 'treasury' });
       const refusing: TxFactory = {
         build: () => { throw new Error('submit only'); },

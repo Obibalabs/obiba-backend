@@ -3,18 +3,20 @@ import { NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import helmet from 'helmet';
 import Redis from 'ioredis';
-import { createPool } from '@obiba/db';
+import { createPool, useNetwork } from '@obiba/db';
 import { AdminService } from './admin';
 import { AdminModule } from './app';
 import { loadAdminConfig } from './config';
 import { DevIapVerifier, GoogleIapVerifier } from './iap';
 import { OpsService } from './ops';
+import { HttpDesk } from './desks';
 import { FirebaseIdentityAdmin } from './identity';
-import { DevSupportGuardian, HttpSupportGuardian, SupportService, type SupportGuardian } from './support';
+import { DevSupportGuardian, HttpSupportGuardian, SupportService, type RecoveryTeam, type SupportGuardian } from './support';
 
 async function main() {
   const cfg = loadAdminConfig();
   const pool = createPool({ connectionString: cfg.DATABASE_URL });
+  if (cfg.NEAR_NETWORK) await useNetwork(pool, cfg.NEAR_NETWORK);
   const redis = new Redis(cfg.REDIS_URL, { maxRetriesPerRequest: 1, enableOfflineQueue: false });
   redis.on('error', () => process.stderr.write('redis connection error\n'));
   const guardian: SupportGuardian | null = cfg.GUARDIAN_URL
@@ -24,7 +26,14 @@ async function main() {
         ? new HttpSupportGuardian(cfg.GUARDIAN_URL, cfg.GUARDIAN_AUDIENCE)
         : null
     : null;
-  const support = new SupportService(pool, redis, guardian, cfg.IDP_PROJECT_ID ? new FirebaseIdentityAdmin(cfg.IDP_PROJECT_ID) : null);
+  const team: RecoveryTeam | null = cfg.RECOVERY_DESKS
+    ? {
+        desks: { support: new HttpDesk(cfg.RECOVERY_DESKS[0]!, cfg.SUPPORT_DESK_TOKEN!), security: new HttpDesk(cfg.RECOVERY_DESKS[1]!, cfg.SECURITY_DESK_TOKEN!) },
+        staff: cfg.RECOVERY_STAFF!,
+        network: cfg.NEAR_NETWORK!,
+      }
+    : null;
+  const support = new SupportService(pool, redis, guardian, cfg.IDP_PROJECT_ID ? new FirebaseIdentityAdmin(cfg.IDP_PROJECT_ID) : null, team);
   const devLogin = cfg.DEV_STAFF_LOGIN === 'on' && cfg.NODE_ENV !== 'production';
   const iap = devLogin ? new DevIapVerifier(new Set(cfg.STAFF_ROLES.keys())) : new GoogleIapVerifier(cfg.IAP_AUDIENCE);
   const ops = new OpsService(pool, redis, {
@@ -51,8 +60,7 @@ async function main() {
     void (async () => {
       try {
         if ((await redis.set('lock:support-submit', instance, 'PX', 55_000, 'NX')) !== 'OK') return;
-        await support.submitDue();
-        await support.activateCompleted();
+        await support.tick();
       } catch {
         process.stderr.write('support recovery submission failed\n');
       }

@@ -17,7 +17,8 @@ const runtime = boot();
 
 @Module({ providers: [{ provide: WorkerRuntime, useValue: runtime }] })
 class WorkerModule implements OnApplicationBootstrap, OnApplicationShutdown {
-  onApplicationBootstrap() {
+  async onApplicationBootstrap() {
+    await runtime.checkNetwork();
     runtime.start();
   }
   async onApplicationShutdown() {

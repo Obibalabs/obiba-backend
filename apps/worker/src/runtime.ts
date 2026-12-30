@@ -6,7 +6,7 @@ import { DelayedError, Queue, Worker, type ConnectionOptions, UnrecoverableError
 import Redis from 'ioredis';
 import pino, { type Logger } from 'pino';
 import type { Pool } from 'pg';
-import { createPool } from '@obiba/db';
+import { createPool, useNetwork } from '@obiba/db';
 import { INGEST_QUEUE, MAIL_QUEUE, MAIN_QUEUE, TOPICS, emailJob, enqueueEmail, killSwitchKey, publishUserEvents, UNCAPPED_USD, type KillSwitchName, type AccountCallJob, type NotifyEmailJob, type ProvisionJob, type RecoveryJob, type RelayJob } from '@obiba/domain';
 import { FastNearTxIndex, KmsSigner, LocalSigner, NearRpc, RedisNonceSource, StorageSponsor, TX_INDEX_URLS, type ExpectedCode, type Signer } from '@obiba/near';
 import { base58 } from '@scure/base';
@@ -16,6 +16,8 @@ import { CONSOLIDATION_NETWORKS, ConsolidationQuoter, FORWARD_DESTINATIONS, RETU
 import { EvmSourceWatcher, JsonRpcEvm, type WatchedNetwork } from './evm-watcher';
 import { InvoicePaymentTracker, SandboxSettler, WithdrawalTracker } from './tracking';
 import { RecoveryRunner } from './recovery';
+import { RecoveryBackups } from './recovery-backups';
+import { guardianCosigner, deskCosigner } from './savings-cosigners';
 import { AccountCallRunner } from './calls';
 import { initializeApp } from 'firebase-admin/app';
 import { GmailMailer, LogMailer, MailProviderError, ResendMailer, type Mailer } from './mailer';
@@ -108,6 +110,7 @@ export class WorkerRuntime {
   readonly withdrawals: WithdrawalTracker;
   readonly invoicePayments: InvoicePaymentTracker;
   readonly recoveries: RecoveryRunner;
+  readonly recoveryBackups: RecoveryBackups | null;
   readonly calls: AccountCallRunner;
   readonly sandbox: SandboxSettler;
   readonly mailer: Mailer;
@@ -115,6 +118,7 @@ export class WorkerRuntime {
   readonly watcher: AccountWatcher | null;
   private watchTimer: NodeJS.Timeout | null = null;
   private trackTimer: NodeJS.Timeout | null = null;
+  private backupTimer: NodeJS.Timeout | null = null;
   private reconcileTimer: NodeJS.Timeout | null = null;
   private callSweepTimer: NodeJS.Timeout | null = null;
   private sourceWatchTimer: NodeJS.Timeout | null = null;
@@ -253,6 +257,16 @@ export class WorkerRuntime {
         code,
         expectedCode,
         dailyProvisionCap: cfg.DAILY_PROVISION_CAP,
+        passkeyAccounts:
+          cfg.PASSKEY_ACCOUNTS === 'on'
+            ? {
+                rpId: cfg.PASSKEY_RP_ID!,
+                deskPublicKeys: cfg.RECOVERY_DESKS!.map((v) => v.publicKey),
+                governanceContract: cfg.GOVERNANCE_CONTRACT!,
+                intentsContract: cfg.INTENTS_TX_SENDER,
+                dailyLimitUsd: BigInt(cfg.ACCOUNT_DAILY_LIMIT_USD) * 1_000_000n,
+              }
+            : null,
       },
       this.log,
     );
@@ -301,6 +315,7 @@ export class WorkerRuntime {
         : null;
     this.withdrawals = new WithdrawalTracker(this.pool, oneclick, destinations, evm, this.log, this.redis, { catalog, stellarHorizonUrl });
     this.invoicePayments = new InvoicePaymentTracker(this.pool, oneclick, cfg.INTENTS_TX_SENDER, this.log, this.redis);
+    this.recoveryBackups = cfg.RECOVERY_DESKS ? new RecoveryBackups(this.pool, cfg.RECOVERY_DESKS) : null;
     this.recoveries = new RecoveryRunner(
       this.pool,
       rpc,
@@ -425,6 +440,14 @@ export class WorkerRuntime {
               depositScanFromBlock: cfg.STARKNET_DEPOSIT_SCAN_FROM_BLOCK,
               provisioning: cfg.STARKNET_PROVISIONING_CLASS_HASH
                 ? { classHash: cfg.STARKNET_PROVISIONING_CLASS_HASH, appOrigin: cfg.APP_ORIGIN, admission }
+                : undefined,
+              recovery: cfg.STARKNET_RECOVERY_COUNCIL
+                ? {
+                    chainId: cfg.STARKNET_CHAIN_ID ?? STARKNET_SEPOLIA_CHAIN_ID,
+                    council: cfg.STARKNET_RECOVERY_COUNCIL,
+                    guardian: guardianCosigner({ url: cfg.GUARDIAN_URL!, audience: cfg.GUARDIAN_AUDIENCE, devToken: cfg.GUARDIAN_DEV_TOKEN, starkKey: cfg.GUARDIAN_STARK_KEY! }),
+                    desks: cfg.RECOVERY_DESKS!.map(deskCosigner),
+                  }
                 : undefined,
             },
             this.log,
@@ -722,6 +745,10 @@ export class WorkerRuntime {
     }
   }
 
+  checkNetwork(): Promise<void> {
+    return useNetwork(this.pool, this.cfg.NEAR_NETWORK);
+  }
+
   start(): void {
     const connection = this.redis.duplicate() as unknown as ConnectionOptions;
     this.worker = new Worker(
@@ -786,6 +813,16 @@ export class WorkerRuntime {
       }
     };
     this.trackTimer = setInterval(() => void track(), 15_000);
+    const checkBackups = async () => {
+      try {
+        if (!this.recoveryBackups || (await this.redis.set('lock:recovery-backups', process.pid.toString(), 'PX', 59_000, 'NX')) !== 'OK') return;
+        const r = await this.recoveryBackups.run(6);
+        if (r.unavailable > 0) this.log.warn(r, 'recovery backups could not be checked');
+      } catch (err) {
+        this.log.error({ err: (err as Error).message }, 'recovery backup check failed');
+      }
+    };
+    this.backupTimer = setInterval(() => void checkBackups(), 60_000);
     const sourceWatch = async () => {
       try {
         const leader = await this.redis.set('lock:evm-watch', process.pid.toString(), 'PX', 29_000, 'NX');
@@ -1024,6 +1061,7 @@ export class WorkerRuntime {
     if (this.timer) clearInterval(this.timer);
     if (this.depositTimer) clearInterval(this.depositTimer);
     if (this.trackTimer) clearInterval(this.trackTimer);
+    if (this.backupTimer) clearInterval(this.backupTimer);
     if (this.reconcileTimer) clearInterval(this.reconcileTimer);
     if (this.callSweepTimer) clearInterval(this.callSweepTimer);
     if (this.sourceWatchTimer) clearInterval(this.sourceWatchTimer);

@@ -2,9 +2,10 @@ import { Inject } from '@nestjs/common';
 import { Args, Context, Mutation, Resolver } from '@nestjs/graphql';
 import type { Pool, PoolClient } from 'pg';
 import { withUserTx } from '@obiba/db';
-import { deviceOpPreimage, emailJob, enqueueEmail, isHexId, newHexId, originLabel, sha256, UNCAPPED_USD, USDC_DECIMALS, type Op } from '@obiba/domain';
-import { checkSignedDelegate } from '@obiba/near';
-import { APP_CONFIG, type AppConfig } from '../config';
+import { deviceOpPreimage, passkeyApproval, paymentDigest, verifyPasskeyApproval, type OpV2, type PasskeyApproval, type SignedInvoiceV2, emailJob, enqueueEmail, isHexId, newHexId, originLabel, sha256, usdUnits, UNCAPPED_USD, USDC_DECIMALS, type Op } from '@obiba/domain';
+import type { AuthenticationResponseJSON } from '@simplewebauthn/server';
+import { checkSignedDelegate, type AccountCallV2 } from '@obiba/near';
+import { APP_CONFIG, appOrigin, type AppConfig } from '../config';
 import { appError } from '../errors';
 import { PreparedOp, PrepareTransferInput, SubmitResult } from '../graphql/types';
 import { AuditService } from '../infra/audit';
@@ -12,6 +13,7 @@ import { NearChain } from '../infra/near-chain';
 import { PG_POOL, REDIS } from '../infra/tokens';
 import type Redis from 'ioredis';
 import { switchedOff } from '../security/kill-switch';
+import { USABLE_PASSKEY, parseCeremonyResponse } from '../security/approvals';
 import { RateLimit, RequireFreshSession } from '../security/decorators';
 import { GuardianClient } from '../infra/guardian-client';
 import { IdempotencyService } from '../security/idempotency';
@@ -34,7 +36,21 @@ interface Canonical {
   method: 'execute' | 'pay_invoice';
   args_b64: string;
   op: Op;
+  invoice?: SignedInvoiceV2 | null;
 }
+
+interface SubmittableRow {
+  account_id: string;
+  amount: string;
+  expires_at_ns: string;
+  status: string;
+  canonical: Canonical;
+  invoice_id: string | null;
+  contract_version: number;
+}
+
+const SUBMITTABLE = `select p.account_id, p.amount::text, p.expires_at_ns::text, p.status, p.canonical, p.invoice_id, a.contract_version
+  from ops.prepared_ops p join chain.accounts a on a.account_id = p.account_id where p.op_id = $1`;
 
 export async function activeAccount(c: PoolClient, uid: string): Promise<string> {
   const r = await c.query<{ account_id: string; status: string }>('select account_id, status from chain.accounts where uid = $1', [uid]);
@@ -54,8 +70,14 @@ export async function storePreparedOp(
   invoiceId: string | null,
   moneyRequestId: string | null = null,
 ): Promise<PreparedOp> {
-  const argsBytes = Buffer.from(JSON.stringify(args));
-  const canonical: Canonical = { method, args_b64: argsBytes.toString('base64'), op };
+  const version = (await c.query<{ contract_version: number }>('select contract_version from chain.accounts where account_id = $1', [accountId])).rows[0]?.contract_version ?? 1;
+  const invoice = (args.invoice as SignedInvoiceV2 | undefined) ?? null;
+  const canonical: Canonical =
+    version === 2
+      ? { method: 'execute', args_b64: Buffer.from(JSON.stringify(invoice ? { op, invoice } : { op })).toString('base64'), op, invoice }
+      : { method, args_b64: Buffer.from(JSON.stringify(args)).toString('base64'), op };
+  const approvers =
+    version === 2 ? await c.query<{ credential_id: string }>(`select credential_id from identity.passkeys where uid = $1 and ${USABLE_PASSKEY} order by created_at`, [uid]) : null;
   await c.query(
     `insert into ops.prepared_ops(op_id, uid, account_id, kind, receiver, amount, expires_at_ns, canonical, needs_guardian, status, invoice_id, money_request_id)
      values ($1, $2, $3, $4, $5, $6, $7, $8, false, 'PREPARED', $9, $10)`,
@@ -64,9 +86,11 @@ export async function storePreparedOp(
   return {
     opId: op.op_id,
     accountId,
-    methodName: method,
+    methodName: canonical.method,
     argsBase64: canonical.args_b64,
-    deviceOpHash: sha256(deviceOpPreimage(config.NEAR_NETWORK, accountId, op)).toString('hex'),
+    accountVersion: version,
+    approverIds: approvers?.rows.map((p) => p.credential_id) ?? [],
+    deviceOpHash: (version === 2 ? paymentDigest(config.NEAR_NETWORK, accountId, config.PAY_CONTRACT, op as OpV2, invoice?.invoice ?? null) : sha256(deviceOpPreimage(config.NEAR_NETWORK, accountId, op))).toString('hex'),
     receiver: op.receiver,
     amount: op.amount,
     expiresAtNs: op.expires_at_ns,
@@ -134,6 +158,8 @@ export class PaymentsResolver {
         accountId: row.account_id,
         methodName: canonical.method,
         argsBase64: canonical.args_b64,
+        accountVersion: 1,
+        approverIds: [],
         deviceOpHash: sha256(deviceOpPreimage(this.config.NEAR_NETWORK, row.account_id, op)).toString('hex'),
         receiver: op.receiver,
         amount: op.amount,
@@ -219,14 +245,7 @@ export class PaymentsResolver {
       let denial: string | null = null;
       try {
         return await withUserTx(this.pool, uid, async (c) => {
-          const r = await c.query<{ account_id: string; amount: string; expires_at_ns: string; status: string; canonical: Canonical; invoice_id: string | null }>(
-            'select account_id, amount::text, expires_at_ns::text, status, canonical, invoice_id from ops.prepared_ops where op_id = $1 for update',
-            [opId],
-          );
-          const op = r.rows[0];
-          if (!op) throw appError('NOT_FOUND', 'opId');
-          if (op.status !== 'PREPARED' && op.status !== 'COSIGNED') throw appError('CONFLICT', 'opId');
-          if (BigInt(op.expires_at_ns) <= nowNs()) throw appError('EXPIRED');
+          const op = await this.submittable(c, opId, 1);
           const devices = await c.query<{ public_key: string }>("select public_key from identity.devices where uid = $1 and status = 'active'", [uid]);
           const check = checkSignedDelegate(signedDelegate, {
             account: op.account_id,
@@ -241,44 +260,7 @@ export class PaymentsResolver {
             denial = check.reason;
             throw appError('SIGNED_OP_MISMATCH');
           }
-          if (op.invoice_id) {
-            const reserved = await c.query<{ ok: boolean }>('select ops.reserve_invoice($1) as ok', [op.invoice_id]);
-            if (!reserved.rows[0]?.ok) throw appError('CONFLICT', 'invoiceId');
-          }
-          const payable = await c.query<{ ok: boolean }>('select ops.money_request_submittable($1) as ok', [opId]);
-          if (!payable.rows[0]?.ok) throw appError('CONFLICT', 'requestId');
-          const wallet = await c.query<{ id: string }>(
-            "select ledger.ensure_account('REAL', 'WALLET', $1, 'USDC') as id",
-            [`wallet:${op.account_id}`],
-          );
-          try {
-            await c.query('select ledger.place_hold($1, $2, $3, now() + $4::interval)', [`op:${opId}`, wallet.rows[0]!.id, op.amount, HOLD_TTL]);
-          } catch (err) {
-            if ((err as { code?: string }).code === '23514') throw appError('INSUFFICIENT_FUNDS');
-            throw err;
-          }
-          await c.query("update ops.prepared_ops set status = 'SUBMITTED', signed_delegate = $2, updated_at = now() where op_id = $1", [opId, signedDelegate]);
-          await c.query("insert into infra.outbox(topic, payload) values ('relay.submit', $1)", [JSON.stringify({ op_id: opId })]);
-          const requested = await c.query<{ id: string; destination: string; recipient: string; amount_in: string; amount_out_formatted: string | null }>(
-            "select id, destination, recipient, amount_in::text, quote->'quote'->>'amountOutFormatted' as amount_out_formatted from ops.withdrawals where op_id = $1",
-            [opId],
-          );
-          const w = requested.rows[0];
-          if (w) {
-            await enqueueEmail(
-              c,
-              emailJob('WITHDRAWAL_REQUESTED', { uid }, `withdrawal:${w.id}:REQUESTED`, {
-                withdrawalId: w.id,
-                units: w.amount_in,
-                decimals: USDC_DECIMALS,
-                currency: 'USDC',
-                destination: originLabel(w.destination),
-                recipient: w.recipient,
-                received: w.amount_out_formatted && /^\d{1,30}(\.\d{1,24})?$/.test(w.amount_out_formatted) ? w.amount_out_formatted : null,
-                at: new Date().toISOString(),
-              }),
-            );
-          }
+          await this.commit(c, uid, opId, op, { signed_delegate: signedDelegate });
           await this.audit.record(
             { actor: uid, action: 'op.submit', target: opId, outcome: 'ALLOWED', requestId: req.requestId, details: { delegate_hash: check.delegateHash } },
             c,
@@ -292,5 +274,137 @@ export class PaymentsResolver {
         throw err;
       }
     });
+  }
+
+  @Mutation(() => SubmitResult)
+  @RateLimit('money', 'money_daily')
+  @KillSwitch('transfers')
+  async submitApprovedOp(
+    @Context('req') req: ObibaRequest,
+    @Args('opId') opId: string,
+    @Args('approvalJson') approvalJson: string,
+    @Args('idempotencyKey') idempotencyKey: string,
+  ): Promise<SubmitResult> {
+    const { uid } = identityOf(req);
+    if (!/^[0-9a-f]{32}$/.test(opId)) throw appError('BAD_INPUT', 'opId');
+    const response = parseCeremonyResponse<AuthenticationResponseJSON>(approvalJson);
+    return this.idempotency.run(uid, idempotencyKey, { opId, approvalJson }, async () => {
+      const withdrawal = await withUserTx(this.pool, uid, (c) => c.query('select 1 from ops.withdrawals where op_id = $1', [opId]));
+      if (withdrawal.rowCount && (await switchedOff(this.redis, ['withdrawals']))) throw appError('SERVICE_PAUSED');
+      const { op, passkey } = await withUserTx(this.pool, uid, async (c) => ({
+        op: await this.submittable(c, opId, 2),
+        passkey: (
+          await c.query<{ id: string; public_key: string }>(`select id, public_key from identity.passkeys where uid = $1 and credential_id = $2 and ${USABLE_PASSKEY}`, [uid, response.id])
+        ).rows[0],
+      }));
+      const deny = async (reason: string, err = appError('PASSKEY_REJECTED')) => {
+        await this.audit.record({ actor: uid, action: 'op.submit', target: opId, outcome: 'DENIED', requestId: req.requestId, details: { reason: reason.slice(0, 200) } });
+        return err;
+      };
+      if (!passkey) throw await deny('credential');
+      const invoice = op.canonical.invoice ?? null;
+      const digest = paymentDigest(this.config.NEAR_NETWORK, op.account_id, this.config.PAY_CONTRACT, op.canonical.op as OpV2, invoice?.invoice ?? null);
+      const cose = Buffer.from(passkey.public_key, 'base64url');
+      let approval: PasskeyApproval;
+      try {
+        approval = passkeyApproval(cose, response.response);
+      } catch {
+        throw await deny('assertion');
+      }
+      if (!verifyPasskeyApproval(cose, approval, new URL(appOrigin(this.config)).hostname, digest)) throw await deny('assertion');
+      const guardian = await this.guardianFor(req, opId, op, approval, deny);
+      const call: AccountCallV2 = {
+        method: 'execute',
+        args: { op: op.canonical.op as OpV2, ...(invoice ? { invoice } : {}), approval, ...(guardian ? { proofs: { guardian } } : {}) },
+      };
+      return withUserTx(this.pool, uid, async (c) => {
+        const current = await this.submittable(c, opId, 2);
+        await this.commit(c, uid, opId, current, { signed_call: call });
+        await c.query('update identity.passkeys set last_used_at = now() where id = $1', [passkey.id]);
+        await this.audit.record({ actor: uid, action: 'op.submit', target: opId, outcome: 'ALLOWED', requestId: req.requestId, details: { guardian: guardian !== null } }, c);
+        return { opId, status: 'SUBMITTED', delegateHash: digest.toString('hex') };
+      });
+    });
+  }
+
+  private async guardianFor(
+    req: ObibaRequest,
+    opId: string,
+    op: SubmittableRow,
+    approval: PasskeyApproval,
+    deny: (reason: string, err?: ReturnType<typeof appError>) => Promise<Error>,
+  ): Promise<string | null> {
+    let policy;
+    try {
+      policy = await this.chain.passkeyPolicy(op.account_id);
+    } catch {
+      throw appError('SERVICE_PAUSED');
+    }
+    const token = policy.tokens.find((t) => t.token === op.canonical.op.token);
+    const left = BigInt(policy.daily_limit) - BigInt(policy.spent_24h);
+    if (token && usdUnits(BigInt(op.amount), token.decimals) <= left) return null;
+    const age = Math.floor(Date.now() / 1000) - identityOf(req).authTime;
+    if (!(age >= 0 && age <= this.config.STEP_UP_MAX_AGE_SECONDS)) throw appError('STEP_UP_REQUIRED');
+    const idToken = /^Bearer (\S+)$/.exec(req.headers.authorization ?? '')?.[1];
+    if (!idToken) throw appError('UNAUTHENTICATED');
+    let result;
+    try {
+      result = await this.guardian.approvePayment(opId, approval, idToken);
+    } catch {
+      throw appError('SERVICE_PAUSED');
+    }
+    if (!result.ok) throw await deny(result.reason, appError('FORBIDDEN', result.reason === 'new_passkey_cap' ? 'new_passkey' : undefined));
+    if (!/^[A-Za-z0-9+/]{86}==$/.test(result.signature)) throw appError('SERVICE_PAUSED');
+    return result.signature;
+  }
+
+  private async submittable(c: PoolClient, opId: string, version: 1 | 2): Promise<SubmittableRow> {
+    const op = (await c.query<SubmittableRow>(`${SUBMITTABLE} for update of p`, [opId])).rows[0];
+    if (!op) throw appError('NOT_FOUND', 'opId');
+    if (op.contract_version !== version) throw appError('SIGNED_OP_MISMATCH');
+    if (op.status !== 'PREPARED' && op.status !== 'COSIGNED') throw appError('CONFLICT', 'opId');
+    if (BigInt(op.expires_at_ns) <= nowNs()) throw appError('EXPIRED');
+    return op;
+  }
+
+  private async commit(c: PoolClient, uid: string, opId: string, op: SubmittableRow, authorization: { signed_delegate?: string; signed_call?: AccountCallV2 }): Promise<void> {
+    if (op.invoice_id) {
+      const reserved = await c.query<{ ok: boolean }>('select ops.reserve_invoice($1) as ok', [op.invoice_id]);
+      if (!reserved.rows[0]?.ok) throw appError('CONFLICT', 'invoiceId');
+    }
+    const payable = await c.query<{ ok: boolean }>('select ops.money_request_submittable($1) as ok', [opId]);
+    if (!payable.rows[0]?.ok) throw appError('CONFLICT', 'requestId');
+    const wallet = await c.query<{ id: string }>(
+      "select ledger.ensure_account('REAL', 'WALLET', $1, 'USDC') as id",
+      [`wallet:${op.account_id}`],
+    );
+    try {
+      await c.query('select ledger.place_hold($1, $2, $3, now() + $4::interval)', [`op:${opId}`, wallet.rows[0]!.id, op.amount, HOLD_TTL]);
+    } catch (err) {
+      if ((err as { code?: string }).code === '23514') throw appError('INSUFFICIENT_FUNDS');
+      throw err;
+    }
+    await c.query("update ops.prepared_ops set status = 'SUBMITTED', signed_delegate = $2, signed_call = $3, updated_at = now() where op_id = $1", [opId, authorization.signed_delegate ?? null, authorization.signed_call ? JSON.stringify(authorization.signed_call) : null]);
+    await c.query("insert into infra.outbox(topic, payload) values ('relay.submit', $1)", [JSON.stringify({ op_id: opId })]);
+    const requested = await c.query<{ id: string; destination: string; recipient: string; amount_in: string; amount_out_formatted: string | null }>(
+      "select id, destination, recipient, amount_in::text, quote->'quote'->>'amountOutFormatted' as amount_out_formatted from ops.withdrawals where op_id = $1",
+      [opId],
+    );
+    const w = requested.rows[0];
+    if (w) {
+      await enqueueEmail(
+        c,
+        emailJob('WITHDRAWAL_REQUESTED', { uid }, `withdrawal:${w.id}:REQUESTED`, {
+          withdrawalId: w.id,
+          units: w.amount_in,
+          decimals: USDC_DECIMALS,
+          currency: 'USDC',
+          destination: originLabel(w.destination),
+          recipient: w.recipient,
+          received: w.amount_out_formatted && /^\d{1,30}(\.\d{1,24})?$/.test(w.amount_out_formatted) ? w.amount_out_formatted : null,
+          at: new Date().toISOString(),
+        }),
+      );
+    }
   }
 }

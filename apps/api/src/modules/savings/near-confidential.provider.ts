@@ -15,6 +15,8 @@ import {
   checkExactInputAmounts,
   checkSignedQuote,
   computeWithdrawalAuthExpiry,
+  PRIVATE_USDC_ASSET_ID,
+  confidentialImtAssetId,
   createJsonRpcVaultClient,
   defaultEarnInstrument,
   deriveEd25519SignerId,
@@ -69,11 +71,27 @@ const CAPABILITIES: SavingsProviderCapabilities = {
   supportsReconciliation: true,
 };
 
+export type EarnVerb = 'ADD' | 'WITHDRAW' | 'EARN_ON' | 'EARN_OFF' | 'MOVE';
+export type EarnPlace = 'BALANCE' | 'EARN';
+
 export interface StoredEarnSigner {
   uid: string;
   publicKey: string;
   signerId: string;
+  earnOn: boolean;
+  emptyAt: string | null;
   createdAt: string;
+}
+
+export interface ReplacedEarnSigner {
+  publicKey: string;
+  signerId: string;
+  emptiedAt: string | null;
+}
+
+export interface EarnKeyState {
+  due: boolean;
+  old: ReplacedEarnSigner[];
 }
 
 export interface StoredEarnKeyCopy {
@@ -91,7 +109,7 @@ export interface StoredEarnOperation {
   id: string;
   uid: string;
   requestKey: string;
-  verb: 'ADD' | 'WITHDRAW';
+  verb: EarnVerb;
   state: SavingsOperationState;
   originKey: string;
   originAssetId: string;
@@ -130,6 +148,7 @@ export interface PendingChallenge {
   expiresAtMs: number;
 }
 
+export type ReplaceSignerOutcome = 'replaced' | 'not_due' | 'not_backed_up' | 'used_before' | 'busy';
 export type InsertCopyOutcome = 'saved' | 'exists' | 'full';
 export type RemoveCopyOutcome = 'deleted' | 'not_found' | 'last_copy' | 'unfinished';
 export type ReserveOutcome =
@@ -183,8 +202,18 @@ function removingLastCopy(copies: readonly StoredEarnKeyCopy[], target: StoredEa
   return activeKit !== null && target.refId === activeKit && !rest.some((c) => c.refId === activeKit);
 }
 
-function backupsReady(copies: readonly StoredEarnKeyCopy[], activeKit: string | null): boolean {
-  return copies.some((c) => c.kind === 'passkey') && Boolean(activeKit && copies.some((c) => c.kind === 'kit' && c.refId === activeKit));
+function passkeyReady(copies: readonly StoredEarnKeyCopy[]): boolean {
+  return copies.some((c) => c.kind === 'passkey');
+}
+
+function placeAsset(place: EarnPlace): string {
+  return place === 'EARN' ? defaultEarnInstrument().assetId : PRIVATE_USDC_ASSET_ID;
+}
+
+const DUST: Readonly<Record<EarnPlace, bigint>> = { BALANCE: 10_000n, EARN: 10_000_000_000_000_000_000_000n };
+
+function accountOfOperation(op: StoredEarnOperation): string {
+  return op.verb === 'ADD' ? op.recipientAddress : op.refundAddress;
 }
 
 function depositArrived(op: StoredEarnOperation, all: readonly StoredEarnOperation[], shares: string): boolean {
@@ -192,7 +221,8 @@ function depositArrived(op: StoredEarnOperation, all: readonly StoredEarnOperati
   let required = BigInt(op.preBalanceShares) + BigInt(op.minOutUnits);
   for (const other of all) {
     if (other.id === op.id || other.state !== 'CONFIRMED' || Date.parse(other.occurredAt) < Date.parse(op.occurredAt)) continue;
-    required += other.verb === 'ADD' ? BigInt(other.minOutUnits) : -BigInt(other.amountUnits);
+    if (other.destinationAssetId === op.destinationAssetId && other.recipientAddress === op.recipientAddress) required += BigInt(other.minOutUnits);
+    if (other.originAssetId === op.destinationAssetId && other.verb !== 'ADD' && other.refundAddress === op.recipientAddress) required -= BigInt(other.amountUnits);
   }
   return BigInt(shares) >= required;
 }
@@ -200,6 +230,9 @@ function depositArrived(op: StoredEarnOperation, all: readonly StoredEarnOperati
 export interface NearConfidentialEarnStore {
   getSigner(uid: string): Promise<StoredEarnSigner | null>;
   createSignerWithCopies(uid: string, signer: StoredEarnSigner, copies: readonly StoredEarnKeyCopy[]): Promise<boolean>;
+  keyState(uid: string): Promise<EarnKeyState>;
+  replaceSigner(uid: string, next: StoredEarnSigner, copy: StoredEarnKeyCopy, requireBackup: boolean): Promise<ReplaceSignerOutcome>;
+  markOldSigner(uid: string, signerId: string, emptiedAt: string | null): Promise<boolean>;
   listKeyCopies(uid: string): Promise<StoredEarnKeyCopy[]>;
   insertKeyCopy(uid: string, copy: StoredEarnKeyCopy): Promise<InsertCopyOutcome>;
   removeKeyCopy(uid: string, copyId: string, emptyVerified: boolean): Promise<RemoveCopyOutcome>;
@@ -211,6 +244,8 @@ export interface NearConfidentialEarnStore {
   confirmDeposit(uid: string, id: string, shares: string, nowIso: string): Promise<StoredEarnOperation | null>;
   listOperations(uid: string, limit: number): Promise<StoredEarnOperation[]>;
   hasUnfinishedOperations(uid: string): Promise<boolean>;
+  setEarnOn(uid: string, on: boolean): Promise<void>;
+  markEmpty(uid: string, emptyAt: string | null): Promise<void>;
 }
 
 function closesForNewRequest(
@@ -227,12 +262,20 @@ export class PostgresNearConfidentialEarnStore implements NearConfidentialEarnSt
 
   async getSigner(uid: string): Promise<StoredEarnSigner | null> {
     return withUserTx(this.pool, uid, async (c) => {
-      const { rows } = await c.query<{ uid: string; public_key: string; signer_id: string; created_at: Date }>(
-        'select uid, public_key, signer_id, created_at from ops.savings_earn_signers where uid = $1',
+      const { rows } = await c.query<{ uid: string; public_key: string; signer_id: string; earn_on: boolean; empty_at: Date | null; created_at: Date }>(
+        'select uid, public_key, signer_id, earn_on, empty_at, created_at from ops.savings_earn_signers where uid = $1',
         [uid],
       );
       const row = rows[0];
-      return row ? { uid: row.uid, publicKey: row.public_key, signerId: row.signer_id, createdAt: row.created_at.toISOString() } : null;
+      if (!row) return null;
+      return {
+        uid: row.uid,
+        publicKey: row.public_key,
+        signerId: row.signer_id,
+        earnOn: row.earn_on,
+        emptyAt: row.empty_at?.toISOString() ?? null,
+        createdAt: row.created_at.toISOString(),
+      };
     });
   }
 
@@ -251,6 +294,63 @@ export class PostgresNearConfidentialEarnStore implements NearConfidentialEarnSt
         );
       }
       return true;
+    });
+  }
+
+  async keyState(uid: string): Promise<EarnKeyState> {
+    return withUserTx(this.pool, uid, async (c) => {
+      const due = await c.query<{ due: boolean }>('select ops.savings_earn_key_due($1) as due', [uid]);
+      const old = await c.query<{ public_key: string; signer_id: string; emptied_at: Date | null }>(
+        'select public_key, signer_id, emptied_at from ops.savings_earn_old_signers where uid = $1 order by replaced_at',
+        [uid],
+      );
+      return {
+        due: due.rows[0]?.due === true,
+        old: old.rows.map((o) => ({ publicKey: o.public_key, signerId: o.signer_id, emptiedAt: o.emptied_at?.toISOString() ?? null })),
+      };
+    });
+  }
+
+  async replaceSigner(uid: string, next: StoredEarnSigner, copy: StoredEarnKeyCopy, requireBackup: boolean): Promise<ReplaceSignerOutcome> {
+    return withUserTx(this.pool, uid, async (c) => {
+      await this.lockSigner(c, uid);
+      const due = await c.query<{ due: boolean }>('select ops.savings_earn_key_due($1) as due', [uid]);
+      if (!due.rows[0]?.due) return 'not_due';
+      if (requireBackup) {
+        const held = await c.query(
+          `select 1 from ops.recovery_vault_items i join ops.recovery_vaults v on v.vault_id = i.vault_id
+            where v.uid = $1 and v.status = 'CURRENT' and v.ready_at is not null and i.kind = 'EARN' and i.ref = $2`,
+          [uid, next.publicKey],
+        );
+        if (!held.rowCount) return 'not_backed_up';
+      }
+      const used = await c.query('select 1 from ops.savings_earn_old_signers where uid = $1 and signer_id = $2', [uid, next.signerId]);
+      if (used.rowCount) return 'used_before';
+      const open = await c.query("select 1 from ops.savings_earn_operations where uid = $1 and state in ('AUTHORIZED', 'SUBMISSION_UNKNOWN') limit 1", [uid]);
+      if (open.rowCount) return 'busy';
+      await c.query("update ops.savings_earn_operations set state = 'SUPERSEDED', reason = 'key_replaced', updated_at = now() where uid = $1 and state = 'AWAITING_AUTHORIZATION'", [uid]);
+      await c.query('insert into ops.savings_earn_old_signers(signer_id, uid, public_key) select signer_id, uid, public_key from ops.savings_earn_signers where uid = $1', [uid]);
+      await c.query('update ops.savings_earn_signers set public_key = $2, signer_id = $3, empty_at = null, created_at = now(), updated_at = now() where uid = $1', [uid, next.publicKey, next.signerId]);
+      await c.query('delete from ops.savings_earn_key_copies where uid = $1', [uid]);
+      await c.query(
+        `insert into ops.savings_earn_key_copies(uid, copy_id, kind, ref_id, wrapped_key, wrap_iv, ephemeral_pub)
+         values ($1, $2, $3, $4, $5, $6, null)`,
+        [uid, copy.copyId, copy.kind, copy.refId, copy.wrappedKey, copy.wrapIv],
+      );
+      return 'replaced';
+    });
+  }
+
+  async markOldSigner(uid: string, signerId: string, emptiedAt: string | null): Promise<boolean> {
+    return withUserTx(this.pool, uid, async (c) => {
+      await this.lockSigner(c, uid);
+      const { rowCount } = await c.query(
+        `update ops.savings_earn_old_signers set emptied_at = $3 where uid = $1 and signer_id = $2 and ($3::timestamptz is null or not exists (
+           select 1 from ops.savings_earn_operations
+            where uid = $1 and state = any($4) and case when verb = 'ADD' then recipient_address else refund_address end = $2))`,
+        [uid, signerId, emptiedAt, OPEN_STATES],
+      );
+      return (rowCount ?? 0) > 0;
     });
   }
 
@@ -415,8 +515,9 @@ export class PostgresNearConfidentialEarnStore implements NearConfidentialEarnSt
       ]);
       if (same.rows[0]) return { kind: 'existing', op: this.mapOp(same.rows[0]) };
       if (options.requireBackups) {
-        const { copies, activeKit } = await this.copiesAndKit(c, uid);
-        if (!backupsReady(copies, activeKit)) return { kind: 'backups_missing' };
+        const { copies } = await this.copiesAndKit(c, uid);
+        if (!passkeyReady(copies)) return { kind: 'backups_missing' };
+        await c.query('update ops.savings_earn_signers set empty_at = null where uid = $1', [uid]);
       }
       const open = await c.query<Record<string, unknown>>('select * from ops.savings_earn_operations where uid = $1 and state = any($2)', [
         uid,
@@ -533,6 +634,21 @@ export class PostgresNearConfidentialEarnStore implements NearConfidentialEarnSt
       return Boolean(rows[0]?.exists);
     });
   }
+
+  async setEarnOn(uid: string, on: boolean): Promise<void> {
+    await withUserTx(this.pool, uid, (c) => c.query('update ops.savings_earn_signers set earn_on = $2, updated_at = now() where uid = $1', [uid, on]));
+  }
+
+  async markEmpty(uid: string, emptyAt: string | null): Promise<void> {
+    await withUserTx(this.pool, uid, async (c) => {
+      await this.lockSigner(c, uid);
+      await c.query(
+        `update ops.savings_earn_signers set empty_at = $2 where uid = $1 and ($2::timestamptz is null or not exists (
+           select 1 from ops.savings_earn_operations where uid = $1 and state = any($3)))`,
+        [uid, emptyAt, OPEN_STATES],
+      );
+    });
+  }
 }
 
 export class InMemoryNearConfidentialEarnStore implements NearConfidentialEarnStore {
@@ -540,6 +656,40 @@ export class InMemoryNearConfidentialEarnStore implements NearConfidentialEarnSt
   private readonly copies = new Map<string, Map<string, StoredEarnKeyCopy>>();
   private readonly ops = new Map<string, StoredEarnOperation>();
   private readonly kits = new Map<string, string | null>();
+
+  private readonly due = new Set<string>();
+  private readonly old = new Map<string, ReplacedEarnSigner[]>();
+
+  setKeyDue(uid: string): void {
+    this.due.add(uid);
+  }
+
+  async keyState(uid: string): Promise<EarnKeyState> {
+    return { due: this.due.has(uid), old: (this.old.get(uid) ?? []).map((o) => ({ ...o })) };
+  }
+
+  async replaceSigner(uid: string, next: StoredEarnSigner, copy: StoredEarnKeyCopy): Promise<ReplaceSignerOutcome> {
+    const current = this.signers.get(uid);
+    if (!current || !this.due.has(uid)) return 'not_due';
+    const old = this.old.get(uid) ?? [];
+    if (old.some((o) => o.signerId === next.signerId)) return 'used_before';
+    const open = this.openOperation(uid);
+    if (open && (open.state === 'AUTHORIZED' || open.state === 'SUBMISSION_UNKNOWN')) return 'busy';
+    if (open?.state === 'AWAITING_AUTHORIZATION') this.ops.set(open.id, { ...open, state: 'SUPERSEDED', reason: 'key_replaced' });
+    this.old.set(uid, [...old, { publicKey: current.publicKey, signerId: current.signerId, emptiedAt: null }]);
+    this.signers.set(uid, { ...next, earnOn: current.earnOn });
+    this.copies.set(uid, new Map([[copy.copyId, copy]]));
+    this.due.delete(uid);
+    return 'replaced';
+  }
+
+  async markOldSigner(uid: string, signerId: string, emptiedAt: string | null): Promise<boolean> {
+    const entry = this.old.get(uid)?.find((o) => o.signerId === signerId);
+    const open = this.openOperation(uid);
+    if (!entry || (emptiedAt !== null && open && accountOfOperation(open) === signerId)) return false;
+    entry.emptiedAt = emptiedAt;
+    return true;
+  }
 
   setActiveRecoveryKit(uid: string, kitPublicKey: string | null): void {
     this.kits.set(uid, kitPublicKey);
@@ -611,7 +761,7 @@ export class InMemoryNearConfidentialEarnStore implements NearConfidentialEarnSt
     if (op.uid !== uid) throw new SavingsError('SCOPE_MISMATCH', 'operation owner mismatch');
     const same = [...this.ops.values()].find((o) => o.uid === uid && o.requestKey === op.requestKey);
     if (same) return { kind: 'existing', op: { ...same } };
-    if (options.requireBackups && !backupsReady([...(this.copies.get(uid)?.values() ?? [])], this.kits.get(uid) ?? null)) {
+    if (options.requireBackups && !passkeyReady([...(this.copies.get(uid)?.values() ?? [])])) {
       return { kind: 'backups_missing' };
     }
     const current = this.openOperation(uid);
@@ -661,6 +811,16 @@ export class InMemoryNearConfidentialEarnStore implements NearConfidentialEarnSt
   async hasUnfinishedOperations(uid: string): Promise<boolean> {
     return this.openOperation(uid) !== null;
   }
+
+  async setEarnOn(uid: string, on: boolean): Promise<void> {
+    const signer = this.signers.get(uid);
+    if (signer) this.signers.set(uid, { ...signer, earnOn: on });
+  }
+
+  async markEmpty(uid: string, emptyAt: string | null): Promise<void> {
+    const signer = this.signers.get(uid);
+    if (signer && (emptyAt === null || !this.openOperation(uid))) this.signers.set(uid, { ...signer, emptyAt });
+  }
 }
 
 export type NearConfidentialClient = Pick<
@@ -682,7 +842,8 @@ export type NearConfidentialEarnConfig = Pick<
   | 'BASE_RPC_PRIMARY_URL'
   | 'BASE_RPC_SECONDARY_URL'
   | 'BSC_RPC_URL'
->;
+> &
+  Partial<Pick<AppConfig, 'RECOVERY_DESKS'>>;
 
 export interface EarnKeyCopyInput {
   copyId: string;
@@ -698,7 +859,7 @@ export interface RegisterSignerInput {
   challenge: string;
   signature: string;
   passkeyCopy: EarnKeyCopyInput;
-  kitCopy: EarnKeyCopyInput;
+  kitCopy?: EarnKeyCopyInput | null;
 }
 
 export type EarnKeyCopyAction = { action: 'save'; copy: EarnKeyCopyInput } | { action: 'delete'; copyId: string };
@@ -714,6 +875,16 @@ export interface EarnDepositQuoteInput {
   refundAddress: string;
   dry: boolean;
   requestKey?: string | null;
+  into?: EarnPlace;
+}
+
+export interface EarnPosition {
+  on: boolean;
+  decimals: number;
+  balanceUnits: string | null;
+  earningUnits: string | null;
+  earningShares: string | null;
+  needsUnlock: boolean;
 }
 
 export interface EarnDepositQuoteResult {
@@ -733,6 +904,13 @@ export interface EarnWithdrawalPrepareInput {
   shareAmountUnits: string;
   destinationAddress: string;
   requestKey: string;
+  from?: EarnPlace;
+}
+
+export interface EarnSwitchInput {
+  on: boolean;
+  amountUnits: string;
+  requestKey: string;
 }
 
 export interface EarnWithdrawalPrepared {
@@ -747,6 +925,7 @@ export interface EarnWithdrawalPrepared {
   quoteDeadline: string;
   intentStandard: 'raw_ed25519';
   intentPayload: string;
+  signedQuote: string;
 }
 
 export interface EarnWithdrawalSubmitResult {
@@ -833,33 +1012,54 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
     return undefined;
   }
 
-  private activeSession(uid: string): EarnSession | null {
-    const s = this.sessions.get(uid);
+  private activeSession(signerId: string): EarnSession | null {
+    const s = this.sessions.get(signerId);
     if (!s) return null;
     if (s.expiresAtMs <= this.now()) {
-      this.sessions.delete(uid);
+      this.sessions.delete(signerId);
       return null;
     }
     return s;
   }
 
-  private async fetchRawEarnShares(uid: string): Promise<{ ok: true; shares: string } | { ok: false; reason: 'needs_unlock' | 'balance_unavailable' }> {
-    const session = this.activeSession(uid);
+  private async fetchHoldings(
+    signerId: string,
+  ): Promise<{ ok: true; empty: boolean; units: (assetId: string) => string } | { ok: false; reason: 'needs_unlock' | 'balance_unavailable' }> {
+    const session = this.activeSession(signerId);
     if (!session) return { ok: false, reason: 'needs_unlock' };
-    const gt = defaultEarnInstrument();
+    const assets = [PRIVATE_USDC_ASSET_ID, defaultEarnInstrument().assetId];
     try {
-      const res = await this.client.accountBalances(session.accessToken, [gt.assetId]);
-      const entry = res.balances.find((b) => b.tokenId === gt.assetId);
-      const raw = entry?.available ?? '0';
-      if (!/^\d+$/.test(raw)) return { ok: false, reason: 'balance_unavailable' };
-      return { ok: true, shares: raw };
+      const res = await this.client.accountBalances(session.accessToken, assets.map(confidentialImtAssetId));
+      const found = new Map(assets.map((id) => [id, res.balances.find((b) => b.tokenId === id)?.available ?? '0']));
+      if ([...found.values()].some((v) => !/^\d+$/.test(v))) return { ok: false, reason: 'balance_unavailable' };
+      return {
+        ok: true,
+        empty: [...found.values()].every((v) => BigInt(v) === 0n),
+        units: (assetId) => {
+          const value = found.get(assetId);
+          if (value === undefined) throw new SavingsError('BALANCE_UNAVAILABLE', 'unknown asset');
+          return value;
+        },
+      };
     } catch (err) {
       if (err instanceof OneClickError && err.code === 'SESSION_EXPIRED') {
-        this.sessions.delete(uid);
+        this.sessions.delete(signerId);
         return { ok: false, reason: 'needs_unlock' };
       }
       return { ok: false, reason: 'balance_unavailable' };
     }
+  }
+
+  private async valuedHoldings(
+    signer: StoredEarnSigner,
+  ): Promise<{ ok: true; empty: boolean; balance: bigint; shares: string; earning: bigint | null } | { ok: false; reason: 'needs_unlock' | 'balance_unavailable' }> {
+    if ((await this.store.keyState(signer.uid)).old.some((o) => o.emptiedAt === null)) return { ok: false, reason: 'balance_unavailable' };
+    const held = await this.fetchHoldings(signer.signerId);
+    if (!held.ok) return held;
+    const gt = defaultEarnInstrument();
+    const shares = held.units(gt.assetId);
+    const valued = await valueEarnSharesAtPinnedBlock(shares, gt, this.baseRpcA, this.baseRpcB);
+    return { ok: true, empty: held.empty, balance: BigInt(held.units(PRIVATE_USDC_ASSET_ID)), shares, earning: valued ? valued.usdcUnits : null };
   }
 
   async describeAccount(ctx: SavingsContext): Promise<SavingsAccountDescriptor> {
@@ -970,8 +1170,8 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
         needsUnlock: false,
       };
     }
-    const shareRes = await this.fetchRawEarnShares(ctx.uid);
-    if (!shareRes.ok) {
+    const held = await this.valuedHoldings(signer);
+    if (!held.ok) {
       return {
         providerId: this.id,
         accountRef: signer.signerId,
@@ -984,13 +1184,14 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
         role: 'PRODUCT_BALANCE',
         verifiedAt: null,
         stale: true,
-        unavailableReason: shareRes.reason,
-        needsUnlock: shareRes.reason === 'needs_unlock',
+        unavailableReason: held.reason,
+        needsUnlock: held.reason === 'needs_unlock',
       };
     }
-    const gt = defaultEarnInstrument();
-    const valued = await valueEarnSharesAtPinnedBlock(shareRes.shares, gt, this.baseRpcA, this.baseRpcB);
-    if (!valued) {
+    if (held.empty !== (signer.emptyAt !== null)) {
+      await this.store.markEmpty(ctx.uid, held.empty ? new Date(this.now()).toISOString() : null).catch(() => undefined);
+    }
+    if (held.earning === null) {
       return {
         providerId: this.id,
         accountRef: signer.signerId,
@@ -1011,9 +1212,9 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
       providerId: this.id,
       accountRef: signer.signerId,
       decimals: PRODUCT_DECIMALS,
-      availableUnits: valued.usdcUnits.toString(),
+      availableUnits: (held.balance + held.earning).toString(),
       pendingUnits: '0',
-      confirmedUnits: valued.usdcUnits.toString(),
+      confirmedUnits: (held.balance + held.earning).toString(),
       unshieldedUnits: '0',
       source: 'CUSTODY',
       role: 'PRODUCT_BALANCE',
@@ -1027,11 +1228,11 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
   async readHistory(ctx: SavingsContext, _account: SavingsAccountDescriptor, limit: number): Promise<SavingsHistoryEntry[]> {
     assertPersonalScope(ctx);
     const ops = await this.store.listOperations(ctx.uid, limit);
-    return ops.map((op) => ({
+    return ops.flatMap((op) => op.verb === 'MOVE' ? [] : [{
       id: op.id,
       providerId: this.id,
       verb: op.verb,
-      amountUnits: op.verb === 'ADD' ? op.amountUnits : op.quotedOutUnits,
+      amountUnits: op.verb === 'ADD' || op.verb === 'EARN_ON' ? op.amountUnits : op.quotedOutUnits,
       decimals: op.decimals,
       state: op.state,
       txRef: op.destinationTxHash ?? op.intentHash,
@@ -1039,7 +1240,7 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
       occurredAt: op.occurredAt,
       person: null,
       requested: false,
-    }));
+    }]);
   }
 
   async resolvePayoutRoute(_ctx: SavingsContext, recipient: SavingsPayoutRecipient): Promise<SavingsPayoutRoute> {
@@ -1101,7 +1302,10 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
 
   async endSession(ctx: SavingsContext): Promise<boolean> {
     assertPersonalScope(ctx);
-    return this.sessions.delete(ctx.uid);
+    const signer = await this.store.getSigner(ctx.uid);
+    if (!signer) return false;
+    const { old } = await this.store.keyState(ctx.uid);
+    return [signer.signerId, ...old.map((o) => o.signerId)].map((id) => this.sessions.delete(id)).some(Boolean);
   }
 
   async issueSignerChallenge(ctx: SavingsContext, publicKey: string): Promise<{ challenge: string; expiresAt: string }> {
@@ -1110,7 +1314,7 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
     const signerId = deriveEd25519SignerId(publicKey);
     if (!signerId) throw new SavingsError('ACCOUNT_NOT_READY', 'invalid signer public key');
     const existing = await this.store.getSigner(ctx.uid);
-    if (existing) throw new SavingsError('ILLEGAL_TRANSITION', 'signer already registered');
+    if (existing && !(await this.store.keyState(ctx.uid)).due) throw new SavingsError('ILLEGAL_TRANSITION', 'signer already registered');
     const expiresAtMs = this.now() + CHALLENGE_TTL_MS;
     const challenge = `obiba:savings-earn-signer:v1:${ctx.uid}:${publicKey}:${randomBytes(16).toString('hex')}`;
     this.challenges.set(ctx.uid, { uid: ctx.uid, publicKey, challenge, expiresAtMs });
@@ -1129,25 +1333,28 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
     if (!verifyEd25519Signature(input.publicKey, input.challenge, input.signature)) {
       throw new SavingsError('ACCOUNT_NOT_READY', 'invalid signer signature');
     }
-    if (input.passkeyCopy.kind !== 'passkey' || input.kitCopy.kind !== 'kit') {
-      throw new SavingsError('ACCOUNT_NOT_READY', 'both passkey and recovery kit copies are required');
+    const kitCopy = input.kitCopy ?? null;
+    if (input.passkeyCopy.kind !== 'passkey' || (kitCopy && kitCopy.kind !== 'kit')) {
+      throw new SavingsError('ACCOUNT_NOT_READY', 'a passkey copy is required');
     }
-    for (const copy of [input.passkeyCopy, input.kitCopy]) {
+    for (const copy of kitCopy ? [input.passkeyCopy, kitCopy] : [input.passkeyCopy]) {
       assertNonEmptyOpaque(copy.copyId, 'copyId');
       assertNonEmptyOpaque(copy.refId, 'refId');
       assertNonEmptyOpaque(copy.wrappedKey, 'wrappedKey');
       assertNonEmptyOpaque(copy.wrapIv, 'wrapIv');
     }
-    assertNonEmptyOpaque(input.kitCopy.ephemeralPub ?? '', 'ephemeralPub');
-    const activeKit = await this.store.getActiveRecoveryKitPublicKey(ctx.uid);
-    if (!activeKit || input.kitCopy.refId !== activeKit) {
-      throw new SavingsError('ACCOUNT_NOT_READY', 'active recovery kit backup is required');
+    if (kitCopy) {
+      assertNonEmptyOpaque(kitCopy.ephemeralPub ?? '', 'ephemeralPub');
+      const activeKit = await this.store.getActiveRecoveryKitPublicKey(ctx.uid);
+      if (!activeKit || kitCopy.refId !== activeKit) {
+        throw new SavingsError('ACCOUNT_NOT_READY', 'recovery kit copy must match active kit');
+      }
     }
     this.challenges.delete(ctx.uid);
     const nowIso = new Date(this.now()).toISOString();
     const created = await this.store.createSignerWithCopies(
       ctx.uid,
-      { uid: ctx.uid, publicKey: input.publicKey, signerId, createdAt: nowIso },
+      { uid: ctx.uid, publicKey: input.publicKey, signerId, earnOn: false, emptyAt: null, createdAt: nowIso },
       [
         {
           uid: ctx.uid,
@@ -1159,28 +1366,32 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
           ephemeralPub: null,
           createdAt: nowIso,
         },
-        {
-          uid: ctx.uid,
-          copyId: input.kitCopy.copyId,
-          kind: 'kit',
-          refId: input.kitCopy.refId,
-          wrappedKey: input.kitCopy.wrappedKey,
-          wrapIv: input.kitCopy.wrapIv,
-          ephemeralPub: input.kitCopy.ephemeralPub ?? null,
-          createdAt: nowIso,
-        },
+        ...(kitCopy
+          ? [
+              {
+                uid: ctx.uid,
+                copyId: kitCopy.copyId,
+                kind: 'kit' as const,
+                refId: kitCopy.refId,
+                wrappedKey: kitCopy.wrappedKey,
+                wrapIv: kitCopy.wrapIv,
+                ephemeralPub: kitCopy.ephemeralPub ?? null,
+                createdAt: nowIso,
+              },
+            ]
+          : []),
       ],
     );
     if (!created) throw new SavingsError('ILLEGAL_TRANSITION', 'signer already registered');
     return { publicKey: input.publicKey, signerId };
   }
 
-  async readSignerRecord(ctx: SavingsContext): Promise<{ signer: StoredEarnSigner | null; copies: StoredEarnKeyCopy[] }> {
+  async readSignerRecord(ctx: SavingsContext): Promise<{ signer: StoredEarnSigner | null; copies: StoredEarnKeyCopy[]; keys: EarnKeyState }> {
     assertPersonalScope(ctx);
     const signer = await this.store.getSigner(ctx.uid);
-    if (!signer) return { signer: null, copies: [] };
+    if (!signer) return { signer: null, copies: [], keys: { due: false, old: [] } };
     const copies = await this.store.listKeyCopies(ctx.uid);
-    return { signer, copies };
+    return { signer, copies, keys: await this.store.keyState(ctx.uid) };
   }
 
   private keyCopyChallengePrefix(uid: string, request: EarnKeyCopyAction): string {
@@ -1250,35 +1461,44 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
     await this.assertKeyCopyProof(ctx, { action: 'delete', copyId }, proof);
     let outcome = await this.store.removeKeyCopy(ctx.uid, copyId, false);
     if (outcome === 'last_copy') {
-      const shares = await this.fetchRawEarnShares(ctx.uid);
-      if (!shares.ok) throw new SavingsError('BALANCE_UNAVAILABLE', 'cannot remove last key copy while balance is unknown');
-      if (BigInt(shares.shares) > 0n) throw new SavingsError('ILLEGAL_TRANSITION', 'cannot remove last key copy while balance is positive');
+      const signer = await this.store.getSigner(ctx.uid);
+      if (!signer) throw new SavingsError('ACCOUNT_NOT_READY', 'signer not registered');
+      const held = await this.fetchHoldings(signer.signerId);
+      if (!held.ok) throw new SavingsError('BALANCE_UNAVAILABLE', 'cannot remove last key copy while balance is unknown');
+      if (!held.empty) throw new SavingsError('ILLEGAL_TRANSITION', 'cannot remove last key copy while balance is positive');
       outcome = await this.store.removeKeyCopy(ctx.uid, copyId, true);
     }
     if (outcome === 'unfinished') throw new SavingsError('ILLEGAL_TRANSITION', 'cannot remove last key copy with unfinished operation');
     return outcome === 'deleted';
   }
 
+  private async keyInUse(uid: string, signer: StoredEarnSigner, signedData: unknown): Promise<{ publicKey: string; signerId: string }> {
+    const claimed = signedData && typeof signedData === 'object' ? (signedData as { public_key?: unknown }).public_key : null;
+    if (claimed === signer.publicKey) return signer;
+    return (await this.store.keyState(uid)).old.find((o) => o.publicKey === claimed) ?? signer;
+  }
+
   async authenticateSession(ctx: SavingsContext, signedData: unknown): Promise<{ authenticated: boolean; expiresAt: string }> {
     assertPersonalScope(ctx);
     const signer = await this.store.getSigner(ctx.uid);
     if (!signer) throw new SavingsError('ACCOUNT_NOT_READY', 'signer not registered');
+    const key = await this.keyInUse(ctx.uid, signer, signedData);
     const checked = validateRawEd25519MultiPayload(signedData, {
-      signerId: signer.signerId,
+      signerId: key.signerId,
       verifyingContract: 'intents.near',
       emptyIntents: true,
     });
     if (!checked.ok) throw new SavingsError('ACCOUNT_NOT_READY', `invalid session signature (${checked.reason})`);
-    if (checked.payload.public_key !== signer.publicKey) {
+    if (checked.payload.public_key !== key.publicKey) {
       throw new SavingsError('ACCOUNT_NOT_READY', 'signer public key mismatch');
     }
-    if (!verifyEd25519Signature(signer.publicKey, checked.payload.payload, checked.payload.signature)) {
+    if (!verifyEd25519Signature(key.publicKey, checked.payload.payload, checked.payload.signature)) {
       throw new SavingsError('ACCOUNT_NOT_READY', 'invalid ed25519 signature');
     }
     const auth = await this.client.authenticate(checked.payload);
     const expiresAtMs = this.now() + Math.max(60, auth.expiresIn) * 1000;
-    this.sessions.set(ctx.uid, {
-      signerId: signer.signerId,
+    this.sessions.set(key.signerId, {
+      signerId: key.signerId,
       accessToken: auth.accessToken,
       expiresAtMs,
     });
@@ -1287,12 +1507,8 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
   }
 
   private async assertDepositKeyBackupsReady(uid: string): Promise<void> {
-    const [copies, activeKit] = await Promise.all([
-      this.store.listKeyCopies(uid),
-      this.store.getActiveRecoveryKitPublicKey(uid),
-    ]);
-    if (!backupsReady(copies, activeKit)) {
-      throw new SavingsError('ACCOUNT_NOT_READY', 'passkey and active recovery kit backup are required before depositing');
+    if (!passkeyReady(await this.store.listKeyCopies(uid))) {
+      throw new SavingsError('ACCOUNT_NOT_READY', 'a passkey copy is required before depositing');
     }
   }
 
@@ -1336,7 +1552,7 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
       if (outcome.kind === 'created') return null;
       if (outcome.kind === 'existing') return outcome.op;
       if (outcome.kind === 'backups_missing') {
-        throw new SavingsError('ACCOUNT_NOT_READY', 'passkey and active recovery kit backup are required before depositing');
+        throw new SavingsError('ACCOUNT_NOT_READY', 'a passkey copy is required before depositing');
       }
       if (attempt > 0 || !(await this.closeUnpaidDeposit(uid, outcome.op))) break;
     }
@@ -1358,6 +1574,8 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
     const same =
       op.verb === wanted.verb &&
       op.originKey === wanted.originKey &&
+      op.originAssetId === wanted.originAssetId &&
+      op.destinationAssetId === wanted.destinationAssetId &&
       op.amountUnits === wanted.amountUnits &&
       op.recipientAddress.toLowerCase() === wanted.recipientAddress.toLowerCase() &&
       op.refundAddress.toLowerCase() === wanted.refundAddress.toLowerCase();
@@ -1409,6 +1627,7 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
     const signer = await this.store.getSigner(ctx.uid);
     if (!signer) throw new SavingsError('ACCOUNT_NOT_READY', 'signer not registered');
     await this.assertDepositKeyBackupsReady(ctx.uid);
+    if ((await this.store.keyState(ctx.uid)).due) throw new SavingsError('ACCOUNT_NOT_READY', 'the signing key must be replaced first');
     if (!input.dry && !input.requestKey) throw new SavingsError('UNSUPPORTED_VERB', 'requestKey is required');
 
     const origin = findBnbConfidentialOrigin(input.originKey);
@@ -1418,7 +1637,7 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
       throw new SavingsError('UNSUPPORTED_VERB', 'invalid refund address');
     }
 
-    const gt = defaultEarnInstrument();
+    const into = placeAsset(input.into ?? 'EARN');
     const requestedDeadline = new Date(this.now() + QUOTE_REQUEST_TTL_MS).toISOString();
     const body = buildConfidentialEarnDepositQuote({
       dry: input.dry,
@@ -1427,7 +1646,7 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
       refundAddress: input.refundAddress,
       confidentialRecipient: signer.signerId,
       deadlineIso: requestedDeadline,
-      earnInstrumentKey: gt.key,
+      destinationAssetId: into,
       confidentiality: 'basic',
       appFees: this.appFees(),
     });
@@ -1461,7 +1680,7 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
       verb: 'ADD',
       originKey: origin.key,
       originAssetId: origin.assetId,
-      destinationAssetId: gt.assetId,
+      destinationAssetId: into,
       amountUnits: input.amountUnits,
       decimals: origin.decimals,
       recipientAddress: signer.signerId,
@@ -1469,14 +1688,14 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
       requestedDeadline,
     });
     const replayed = await this.store.findOperationByRequestKey(ctx.uid, wanted.requestKey);
-    if (!replayed && !this.activeSession(ctx.uid)) throw new SavingsError('NEEDS_UNLOCK', 'unlock before adding money');
+    if (!replayed && !this.activeSession(signer.signerId)) throw new SavingsError('NEEDS_UNLOCK', 'unlock before adding money');
     const existing = replayed ?? (await this.reserve(ctx.uid, wanted, true));
     const op = existing
       ? await this.replayable(ctx.uid, existing, wanted)
       : await this.fill(ctx.uid, wanted, async () => {
-          const shares = await this.fetchRawEarnShares(ctx.uid);
-          if (!shares.ok) {
-            throw new SavingsError(shares.reason === 'needs_unlock' ? 'NEEDS_UNLOCK' : 'BALANCE_UNAVAILABLE', 'starting balance is unknown');
+          const held = await this.fetchHoldings(signer.signerId);
+          if (!held.ok) {
+            throw new SavingsError(held.reason === 'needs_unlock' ? 'NEEDS_UNLOCK' : 'BALANCE_UNAVAILABLE', 'starting balance is unknown');
           }
           const { res, quoteDeadline } = await requestQuote();
           return {
@@ -1486,7 +1705,7 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
             depositMemo: res.quote.depositMemo ? String(res.quote.depositMemo) : null,
             signedQuoteJson: JSON.stringify(res),
             quoteDeadline,
-            preBalanceShares: shares.shares,
+            preBalanceShares: held.units(into),
           };
         });
     return {
@@ -1513,13 +1732,12 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
       throw new SavingsError('UNSUPPORTED_VERB', 'invalid destination address');
     }
 
-    const gt = defaultEarnInstrument();
     const requestedDeadline = new Date(this.now() + QUOTE_REQUEST_TTL_MS).toISOString();
     const wanted = this.newReservation(ctx.uid, {
       requestKey: input.requestKey,
       verb: 'WITHDRAW',
       originKey: dest.key,
-      originAssetId: gt.assetId,
+      originAssetId: placeAsset(input.from ?? 'EARN'),
       destinationAssetId: dest.assetId,
       amountUnits: input.shareAmountUnits,
       decimals: dest.decimals,
@@ -1527,10 +1745,126 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
       refundAddress: signer.signerId,
       requestedDeadline,
     });
-    const existing = await this.reserve(ctx.uid, wanted, false);
+    return this.prepareSigned(ctx.uid, signer.signerId, wanted);
+  }
+
+  async prepareSwitch(ctx: SavingsContext, input: EarnSwitchInput): Promise<EarnWithdrawalPrepared> {
+    assertPersonalScope(ctx);
+    if (input.on && !this.enabled) throw new SavingsError('PROVIDER_NOT_CONFIGURED', 'earn is disabled');
+    const signer = await this.store.getSigner(ctx.uid);
+    if (!signer) throw new SavingsError('ACCOUNT_NOT_READY', 'signer not registered');
+    if (!/^[1-9]\d*$/.test(input.amountUnits)) throw new SavingsError('UNSUPPORTED_VERB', 'invalid amount');
+    const wanted = this.newReservation(ctx.uid, {
+      requestKey: input.requestKey,
+      verb: input.on ? 'EARN_ON' : 'EARN_OFF',
+      originKey: input.on ? 'BALANCE' : 'EARN',
+      originAssetId: placeAsset(input.on ? 'BALANCE' : 'EARN'),
+      destinationAssetId: placeAsset(input.on ? 'EARN' : 'BALANCE'),
+      amountUnits: input.amountUnits,
+      decimals: PRODUCT_DECIMALS,
+      recipientAddress: signer.signerId,
+      refundAddress: signer.signerId,
+      requestedDeadline: new Date(this.now() + QUOTE_REQUEST_TTL_MS).toISOString(),
+    });
+    return this.prepareSigned(ctx.uid, signer.signerId, wanted);
+  }
+
+  async replaceSigner(
+    ctx: SavingsContext,
+    input: { publicKey: string; challenge: string; signature: string; previousSignature: string; passkeyCopy: EarnKeyCopyInput },
+  ): Promise<{ publicKey: string; signerId: string }> {
+    assertPersonalScope(ctx);
+    const current = await this.store.getSigner(ctx.uid);
+    if (!current) throw new SavingsError('ACCOUNT_NOT_READY', 'signer not registered');
+    const pending = this.challenges.get(ctx.uid);
+    if (!pending || pending.expiresAtMs <= this.now() || pending.challenge !== input.challenge || pending.publicKey !== input.publicKey) {
+      throw new SavingsError('ACCOUNT_NOT_READY', 'invalid or expired signer challenge');
+    }
+    this.challenges.delete(ctx.uid);
+    const signerId = deriveEd25519SignerId(input.publicKey);
+    if (!signerId || signerId === current.signerId) throw new SavingsError('ACCOUNT_NOT_READY', 'invalid signer public key');
+    if (!verifyEd25519Signature(input.publicKey, input.challenge, input.signature) || !verifyEd25519Signature(current.publicKey, input.challenge, input.previousSignature)) {
+      throw new SavingsError('ACCOUNT_NOT_READY', 'invalid signer signature');
+    }
+    const copy = input.passkeyCopy;
+    if (copy.kind !== 'passkey') throw new SavingsError('ACCOUNT_NOT_READY', 'a passkey copy is required');
+    for (const [value, field] of [[copy.copyId, 'copyId'], [copy.refId, 'refId'], [copy.wrappedKey, 'wrappedKey'], [copy.wrapIv, 'wrapIv']] as const) assertNonEmptyOpaque(value, field);
+    const nowIso = new Date(this.now()).toISOString();
+    const outcome = await this.store.replaceSigner(
+      ctx.uid,
+      { uid: ctx.uid, publicKey: input.publicKey, signerId, earnOn: current.earnOn, emptyAt: null, createdAt: nowIso },
+      { uid: ctx.uid, copyId: copy.copyId, kind: 'passkey', refId: copy.refId, wrappedKey: copy.wrappedKey, wrapIv: copy.wrapIv, ephemeralPub: null, createdAt: nowIso },
+      this.config.RECOVERY_DESKS !== undefined,
+    );
+    if (outcome === 'busy') throw new SavingsError('OPERATION_IN_PROGRESS', 'another operation is in progress');
+    if (outcome !== 'replaced') throw new SavingsError('ILLEGAL_TRANSITION', `signer was not replaced (${outcome})`);
+    return { publicKey: input.publicKey, signerId };
+  }
+
+  async prepareMove(ctx: SavingsContext, input: { fromPublicKey: string; place: EarnPlace; requestKey: string }): Promise<EarnWithdrawalPrepared | null> {
+    assertPersonalScope(ctx);
+    const signer = await this.store.getSigner(ctx.uid);
+    const from = (await this.store.keyState(ctx.uid)).old.find((o) => o.publicKey === input.fromPublicKey);
+    if (!signer || !from) throw new SavingsError('ACCOUNT_NOT_READY', 'key not found');
+    const held = await this.fetchHoldings(from.signerId);
+    if (!held.ok) throw new SavingsError(held.reason === 'needs_unlock' ? 'NEEDS_UNLOCK' : 'BALANCE_UNAVAILABLE', 'balance is unknown');
+    const units = held.units(placeAsset(input.place));
+    if (BigInt(units) < DUST[input.place]) return null;
+    const wanted = this.newReservation(ctx.uid, {
+      requestKey: input.requestKey,
+      verb: 'MOVE',
+      originKey: input.place,
+      originAssetId: placeAsset(input.place),
+      destinationAssetId: placeAsset(input.place),
+      amountUnits: units,
+      decimals: input.place === 'EARN' ? 18 : PRODUCT_DECIMALS,
+      recipientAddress: signer.signerId,
+      refundAddress: from.signerId,
+      requestedDeadline: new Date(this.now() + QUOTE_REQUEST_TTL_MS).toISOString(),
+    });
+    return this.prepareSigned(ctx.uid, from.signerId, wanted);
+  }
+
+  async finishMove(ctx: SavingsContext, fromPublicKey: string): Promise<boolean> {
+    assertPersonalScope(ctx);
+    const from = (await this.store.keyState(ctx.uid)).old.find((o) => o.publicKey === fromPublicKey);
+    if (!from) throw new SavingsError('ACCOUNT_NOT_READY', 'key not found');
+    const held = await this.fetchHoldings(from.signerId);
+    if (!held.ok) return false;
+    const left = (['BALANCE', 'EARN'] as const).some((place) => BigInt(held.units(placeAsset(place))) >= DUST[place]);
+    return left ? false : this.store.markOldSigner(ctx.uid, from.signerId, new Date(this.now()).toISOString());
+  }
+
+  async setEarnOn(ctx: SavingsContext, on: boolean): Promise<boolean> {
+    assertPersonalScope(ctx);
+    if (on && !this.enabled) throw new SavingsError('PROVIDER_NOT_CONFIGURED', 'earn is disabled');
+    if (!(await this.store.getSigner(ctx.uid))) throw new SavingsError('ACCOUNT_NOT_READY', 'signer not registered');
+    await this.store.setEarnOn(ctx.uid, on);
+    return on;
+  }
+
+  async readPosition(ctx: SavingsContext): Promise<EarnPosition> {
+    assertPersonalScope(ctx);
+    const signer = await this.store.getSigner(ctx.uid);
+    const unknown = { on: signer?.earnOn ?? false, decimals: PRODUCT_DECIMALS, balanceUnits: null, earningUnits: null, earningShares: null };
+    if (!signer) return { ...unknown, needsUnlock: false };
+    const held = await this.valuedHoldings(signer);
+    if (!held.ok) return { ...unknown, needsUnlock: held.reason === 'needs_unlock' };
+    return {
+      on: signer.earnOn,
+      decimals: PRODUCT_DECIMALS,
+      balanceUnits: held.balance.toString(),
+      earningUnits: held.earning === null ? null : held.earning.toString(),
+      earningShares: held.shares,
+      needsUnlock: false,
+    };
+  }
+
+  private async prepareSigned(uid: string, signerId: string, wanted: StoredEarnOperation): Promise<EarnWithdrawalPrepared> {
+    const existing = await this.reserve(uid, wanted, false);
     const op = existing
-      ? await this.replayable(ctx.uid, existing, wanted)
-      : await this.fill(ctx.uid, wanted, () => this.prepareWithdrawalIntent(signer.signerId, dest.assetId, wanted));
+      ? await this.replayable(uid, existing, wanted)
+      : await this.fill(uid, wanted, () => this.prepareWithdrawalIntent(signerId, wanted.destinationAssetId, wanted));
     if (!op.intentPayloadJson || !op.authExpiresAt) throw new SavingsError('ILLEGAL_TRANSITION', 'requestKey already used');
     return {
       operationId: op.id,
@@ -1544,6 +1878,7 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
       quoteDeadline: op.quoteDeadline,
       intentStandard: 'raw_ed25519',
       intentPayload: op.intentPayloadJson,
+      signedQuote: op.signedQuoteJson,
     };
   }
 
@@ -1552,21 +1887,21 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
     destinationAssetId: string,
     op: StoredEarnOperation,
   ): Promise<Omit<OperationPatch, 'updatedAt'>> {
-    const gt = defaultEarnInstrument();
     const body = buildConfidentialEarnRedeemQuote({
       dry: false,
-      earnAssetId: gt.assetId,
+      earnAssetId: op.originAssetId,
       destinationAssetId,
       amount: op.amountUnits,
       confidentialAccountId: signerId,
       recipient: op.recipientAddress,
-      recipientType: 'DESTINATION_CHAIN',
+      recipientType: op.verb === 'WITHDRAW' ? 'DESTINATION_CHAIN' : 'CONFIDENTIAL_INTENTS',
       deadlineIso: op.requestedDeadline,
       confidentiality: 'basic',
-      appFees: this.appFees(),
+      appFees: op.verb === 'MOVE' ? undefined : this.appFees(),
     });
     const res = await this.client.quote(body);
-    this.verifiedQuote(res, body, [gt.assetId], false);
+    this.verifiedQuote(res, body, [op.originAssetId], false);
+    if (op.verb === 'MOVE' && String(res.quote.amountOut) !== op.amountUnits) throw new SavingsError('ILLEGAL_TRANSITION', 'a move must keep the full amount');
 
     const nowMs = this.now();
     const depositAddress = String(res.quote.depositAddress ?? '');
@@ -1593,7 +1928,7 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
     const intentCheck = validateWithdrawalIntentPayload(generated.intent.payload, {
       signerId,
       depositAddress,
-      earnAssetId: gt.assetId,
+      earnAssetId: op.originAssetId,
       amountUnits: op.amountUnits,
       quoteDeadline,
       requestedDeadline: op.requestedDeadline,
@@ -1630,7 +1965,7 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
       refundTo: signerId,
       refundType: 'CONFIDENTIAL_INTENTS',
       recipient: op.recipientAddress,
-      recipientType: 'DESTINATION_CHAIN',
+      recipientType: op.verb === 'WITHDRAW' ? 'DESTINATION_CHAIN' : 'CONFIDENTIAL_INTENTS',
       confidentiality: 'basic',
     };
     const quoteKey = this.config.ONECLICK_QUOTE_PUBLIC_KEY ?? ONECLICK_QUOTE_KEY;
@@ -1646,7 +1981,7 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
     const signer = await this.store.getSigner(ctx.uid);
     if (!signer) throw new SavingsError('ACCOUNT_NOT_READY', 'signer not registered');
     const op = await this.store.getOperation(ctx.uid, operationId);
-    if (!op || op.verb !== 'WITHDRAW') throw new SavingsError('ACCOUNT_NOT_READY', 'operation not found');
+    if (!op || op.verb === 'ADD') throw new SavingsError('ACCOUNT_NOT_READY', 'operation not found');
 
     if (op.state === 'SUBMITTED' || op.state === 'CONFIRMED') {
       return { operationId: op.id, state: op.state, intentHash: op.intentHash };
@@ -1660,21 +1995,23 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
       throw new SavingsError('ILLEGAL_TRANSITION', 'withdrawal approval expired');
     }
 
+    const from = op.verb === 'MOVE' ? (await this.store.keyState(ctx.uid)).old.find((o) => o.signerId === op.refundAddress) : signer;
+    if (!from || (op.verb === 'MOVE' && op.recipientAddress !== signer.signerId)) throw new SavingsError('ACCOUNT_NOT_READY', 'operation belongs to another key');
     const checked = validateRawEd25519MultiPayload(signedData, {
-      signerId: signer.signerId,
+      signerId: from.signerId,
       verifyingContract: 'intents.far',
     });
     if (!checked.ok) throw new SavingsError('ACCOUNT_NOT_READY', `invalid signature payload (${checked.reason})`);
-    if (checked.payload.public_key !== signer.publicKey) {
+    if (checked.payload.public_key !== from.publicKey) {
       throw new SavingsError('ACCOUNT_NOT_READY', 'signer public key mismatch');
     }
     if (checked.payload.payload !== op.intentPayloadJson) {
       throw new SavingsError('ILLEGAL_TRANSITION', 'signed payload does not match stored intent');
     }
-    if (!verifyEd25519Signature(signer.publicKey, op.intentPayloadJson, checked.payload.signature)) {
+    if (!verifyEd25519Signature(from.publicKey, op.intentPayloadJson, checked.payload.signature)) {
       throw new SavingsError('ACCOUNT_NOT_READY', 'invalid ed25519 signature');
     }
-    this.verifyStoredWithdrawalQuote(op, signer.signerId);
+    this.verifyStoredWithdrawalQuote(op, from.signerId);
 
     if (!(await this.move(ctx.uid, op, ['AWAITING_AUTHORIZATION'], { state: 'AUTHORIZED' }))) {
       return this.afterUncertainSubmit(ctx, op.id);
@@ -1752,7 +2089,7 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
       if (lateDeposit) return settled(op);
       if (this.now() <= Date.parse(op.quoteDeadline) + DEADLINE_GRACE_MS) return waiting(status);
       if (op.verb === 'ADD' && op.state === 'PREPARED') return close('EXPIRED', 'unpaid');
-      if (op.verb === 'WITHDRAW') return close('FAILED', 'not_submitted');
+      if (op.verb !== 'ADD') return close('FAILED', 'not_submitted');
       return waiting(status);
     }
 
@@ -1764,6 +2101,8 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
         updatedAt: new Date(this.now()).toISOString(),
       });
       if (!reopened) return waiting('another_operation_open');
+      await this.store.markEmpty(ctx.uid, null);
+      await this.store.markOldSigner(ctx.uid, accountOfOperation(op), null);
       current = reopened;
     }
     if (status === 'FAILED' || status === 'REFUNDED') {
@@ -1780,10 +2119,15 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
     if (status !== 'SUCCESS') return waiting(status);
 
     if (current.verb === 'ADD') {
-      const shares = await this.fetchRawEarnShares(ctx.uid);
-      if (!shares.ok) return waiting(shares.reason);
-      const confirmed = await this.store.confirmDeposit(ctx.uid, current.id, shares.shares, new Date(this.now()).toISOString());
+      const held = await this.fetchHoldings(accountOfOperation(current));
+      if (!held.ok) return waiting(held.reason);
+      const confirmed = await this.store.confirmDeposit(ctx.uid, current.id, held.units(current.destinationAssetId), new Date(this.now()).toISOString());
       return confirmed ? settled(confirmed) : waiting('awaiting_confidential_balance');
+    }
+
+    if (current.verb !== 'WITHDRAW') {
+      const moved = await this.move(ctx.uid, current, ['SUBMITTED'], { state: 'CONFIRMED', reason: null });
+      return moved ? settled(moved) : waiting('state_changed');
     }
 
     const destTx = statusRes.swapDetails?.destinationChainTxHashes?.[0]?.hash;

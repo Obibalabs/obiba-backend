@@ -5,6 +5,7 @@ import { constants, hash } from 'starknet';
 import type { StarknetAccountService } from './accounts';
 import { hexEquals, normalizeHex, splitU256, STARKNET_SEPOLIA_CHAIN_ID, unpackU256 } from './assets';
 import type { RpcStarknetClient } from './rpc';
+import { COUNCIL_DELAY_SECONDS } from './recovery-council';
 import type { PgStarknetStore } from './store';
 import type { StarknetAccountRecord, StarknetCallPayload, StarknetDeploymentConfig } from './types';
 
@@ -76,6 +77,7 @@ export class StarknetAccountProvisioning {
     appOrigin: string,
     private readonly now: () => Date = () => new Date(),
     private readonly admission?: Admission,
+    private readonly council?: string,
   ) {
     if (!hexEquals(config.chainId, this.chainId)) throw new Error('Starknet provisioning requires Sepolia');
     this.classHash = normalizeHex(classHash);
@@ -175,6 +177,7 @@ export class StarknetAccountProvisioning {
        join starknet.accounts a on a.id = p.account_id and a.status = 'ACTIVE'
        join identity.passkeys k on k.id = p.passkey_id and k.status = 'revoked'
        where p.chain_id = $1 and p.asset_contract = $2
+         and a.guardian_address is null
          and starknet.passkey_savings_state(p.owner_uid, k.device_public_key) = 'EMPTY'
        order by a.id limit 5`,
       [this.chainId, this.asset],
@@ -216,7 +219,7 @@ export class StarknetAccountProvisioning {
       }
       const { x, y, rpIdHash } = passkey;
       const calldata = [
-        '0x0', '0x0', '0x0', this.config.gatewayAddress, this.config.ledgerAddress, '0x0',
+        '0x0', ...(this.council ? [normalizeHex(this.council), '0x' + COUNCIL_DELAY_SECONDS.toString(16)] : ['0x0', '0x0']), this.config.gatewayAddress, this.config.ledgerAddress, '0x0',
         ...[x, y, rpIdHash].flatMap((value) => splitU256(BigInt(value))),
       ];
       const salt = '0x' + job.salt.replaceAll('-', '');
@@ -276,6 +279,7 @@ export class StarknetAccountProvisioning {
         smartAccountAddress: address,
         starkPublicKey: '0x0',
         passkey: { x, y, rpIdHash },
+        ...(this.council ? { guardianAddress: this.council, recoveryDelaySec: COUNCIL_DELAY_SECONDS } : {}),
       }, true);
     }
     if (!job.account_id) {
@@ -341,9 +345,9 @@ export class StarknetAccountProvisioning {
   }
 
   private async admissionCall(admission: Admission, address: string) {
-    const [gateway, sponsor, classHash] = await this.chain.callContract(admission.address, 'get_admission_config', []);
+    const [gateway, sponsor, classHash, council] = await this.chain.callContract(admission.address, 'get_admission_config', []);
     if (!gateway || !sponsor || !classHash || !hexEquals(gateway, this.config.gatewayAddress) ||
-        !hexEquals(sponsor, admission.sponsor) || !hexEquals(classHash, this.classHash)) {
+        !hexEquals(sponsor, admission.sponsor) || !hexEquals(classHash, this.classHash) || !hexEquals(council ?? '0x0', this.council ?? '0x0')) {
       throw new Error('Starknet admission contract binding mismatch');
     }
     return { contractAddress: admission.address, entrypoint: 'admit_provisioned_account', calldata: [address] };

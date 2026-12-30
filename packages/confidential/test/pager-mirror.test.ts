@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql';
+import { nativePostgres, type Server as Database } from '../../db/test/harness';
+import { PostgreSqlContainer } from '@testcontainers/postgresql';
 import { Keypair, nativeToScVal } from '@stellar/stellar-sdk';
 import { Pool } from 'pg';
 import { MemorySink, NtfySink, type Alert } from '../src/alerts';
@@ -16,11 +17,11 @@ const T0 = Date.parse('2026-11-01T00:00:00Z') / 1000;
 const TOPIC = 'obiba-test-0123456789abcdefghijklmnopqrstuv';
 const USER = Keypair.fromRawEd25519Seed(Buffer.alloc(32, 5)).publicKey();
 
-let container: StartedPostgreSqlContainer;
+let container: Database;
 let db: Pool;
 
 beforeAll(async () => {
-  container = await new PostgreSqlContainer('postgres:16').start();
+  container = process.env.OBIBA_NATIVE_SERVICES ? await nativePostgres() : await new PostgreSqlContainer('postgres:16').start();
   db = new Pool({ connectionString: container.getConnectionUri() });
   await db.query(SCHEMA);
 });

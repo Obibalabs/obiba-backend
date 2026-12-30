@@ -103,7 +103,7 @@ export interface SavingsBalance {
 export interface SavingsHistoryEntry {
   id: string;
   providerId: string;
-  verb: SavingsVerb | 'RECEIVE' | 'PAYOUT';
+  verb: SavingsVerb | 'RECEIVE' | 'PAYOUT' | 'EARN_ON' | 'EARN_OFF';
   amountUnits: string;
   decimals: number;
   state: SavingsOperationState;
@@ -116,7 +116,7 @@ export interface SavingsHistoryEntry {
 
 export interface SavingsStatementRow {
   id: string;
-  verb: SavingsVerb | 'RECEIVE' | 'PAYOUT';
+  verb: SavingsVerb | 'RECEIVE' | 'PAYOUT' | 'EARN_ON' | 'EARN_OFF';
   units: string;
   label: string | null;
   at: string;

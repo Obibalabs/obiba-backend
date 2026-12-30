@@ -162,6 +162,7 @@ export const MAX_WITHDRAWAL_AUTH_WINDOW_MS = 5 * 60_000;
 export const MAX_QUOTE_DEADLINE_EXTENSION_MS = 72 * 60 * 60 * 1000;
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 
+export const PRIVATE_USDC_ASSET_ID = 'nep141:17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1';
 export const BNB_USDT_TOKEN_ADDRESS = '0x55d398326f99059ff775485246999027b3197955';
 export const BNB_USDC_TOKEN_ADDRESS = '0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d';
 export const BNB_USDT_DEPRECATED_ASSET_ID = 'nep245:v2_1.omni.hot.tg:56_2CMMyVTGZkeyNZTSvS5sarzfir6g';
@@ -448,6 +449,7 @@ export function buildConfidentialEarnDepositQuote(input: {
   confidentialRecipient: string;
   deadlineIso: string;
   earnInstrumentKey?: string;
+  destinationAssetId?: string;
   confidentiality?: Exclude<ConfidentialityMode, 'public'>;
   slippageBps?: number;
   depositMode?: 'SIMPLE' | 'MEMO';
@@ -462,7 +464,7 @@ export function buildConfidentialEarnDepositQuote(input: {
     originAsset: input.originAssetId,
     depositType: 'ORIGIN_CHAIN',
     ...(input.depositMode ? { depositMode: input.depositMode } : {}),
-    destinationAsset: earn.assetId,
+    destinationAsset: input.destinationAssetId ?? earn.assetId,
     amount: input.amount,
     refundTo: input.refundAddress,
     refundType: 'ORIGIN_CHAIN',

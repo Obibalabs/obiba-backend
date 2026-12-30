@@ -3,13 +3,15 @@ import { Inject } from '@nestjs/common';
 import { Args, Context, Field, ID, Mutation, ObjectType, Query, Resolver } from '@nestjs/graphql';
 import type { Pool, PoolClient } from 'pg';
 import { withUserTx } from '@obiba/db';
-import { SUPPORT_OPEN_STATES, ed25519KeyBytes, normalizeGhanaPhone, supportEarliestAt } from '@obiba/domain';
+import { SUPPORT_OPEN_STATES, ed25519KeyBytes, normalizeGhanaPhone, supportTargetAt } from '@obiba/domain';
 import { appError } from '../errors';
 import { AuditService } from '../infra/audit';
 import { notifyUser } from '../infra/notify';
 import { PG_POOL } from '../infra/tokens';
 import { Public, RateLimit, RequireFreshSession } from '../security/decorators';
+import { RecoveryPasskeys, recoverableAccount, type NewPasskey } from '../security/recovery-passkey';
 import { identityOf, type ObibaRequest } from '../security/request';
+import { FinishPasskeyRegistrationInput } from './passkeys.resolver';
 
 @ObjectType()
 export class SupportCaseView {
@@ -17,7 +19,7 @@ export class SupportCaseView {
   @Field() status!: string;
   @Field() newPublicKey!: string;
   @Field() createdAt!: string;
-  @Field() earliestAt!: string;
+  @Field() targetAt!: string;
   @Field(() => String, { nullable: true }) closedReason!: string | null;
 }
 
@@ -26,19 +28,27 @@ export class SupportLinkView {
   @Field() uid!: string;
   @Field() firstName!: string;
   @Field() expiresAt!: string;
+  @Field() passkey!: boolean;
+}
+
+@ObjectType()
+export class SupportPasskeyOptions {
+  @Field() optionsJson!: string;
+  @Field() prfSalt!: string;
+  @Field() accountId!: string;
 }
 
 @ObjectType()
 export class SupportRequestReceipt {
   @Field(() => ID) caseId!: string;
   @Field() statusToken!: string;
-  @Field() earliestAt!: string;
+  @Field() targetAt!: string;
 }
 
 @ObjectType()
 export class SupportRequestStatus {
   @Field() status!: string;
-  @Field() earliestAt!: string;
+  @Field() targetAt!: string;
   @Field(() => String, { nullable: true }) closedReason!: string | null;
   @Field(() => String, { nullable: true }) recoveryStatus!: string | null;
   @Field(() => String, { nullable: true }) movesAt!: string | null;
@@ -69,7 +79,7 @@ function toView(r: CaseRow): SupportCaseView {
     status: r.status,
     newPublicKey: r.new_public_key,
     createdAt: created.toISOString(),
-    earliestAt: supportEarliestAt(created).toISOString(),
+    targetAt: supportTargetAt(created).toISOString(),
     closedReason: r.status === 'REJECTED' ? r.closed_reason : null,
   };
 }
@@ -84,7 +94,19 @@ export class SupportResolver {
   constructor(
     @Inject(PG_POOL) private readonly pool: Pool,
     private readonly audit: AuditService,
+    private readonly passkeys: RecoveryPasskeys,
   ) {}
+
+  private account(uid: string): Promise<{ accountId: string; version: number }> {
+    return withUserTx(this.pool, uid, (c) => recoverableAccount(c, uid));
+  }
+
+  private async newPasskey(uid: string, newPublicKey: string, input: FinishPasskeyRegistrationInput | null): Promise<NewPasskey | null> {
+    if (((await this.account(uid)).version === 2) !== (input !== null)) throw appError('SIGNED_OP_MISMATCH');
+    if (input === null) return null;
+    if (input.devicePublicKey !== newPublicKey) throw appError('BAD_INPUT', 'newPublicKey');
+    return this.passkeys.verify(uid, input);
+  }
 
   @Mutation(() => Boolean)
   @Public()
@@ -106,30 +128,51 @@ export class SupportResolver {
     if (typeof token !== 'string' || !TOKEN.test(token)) throw appError('BAD_INPUT', 'token');
     const r = await this.pool.query<{ uid: string; display_name: string; expires_at: Date }>('select uid, display_name, expires_at from ops.peek_support_link($1)', [hashToken(token)]);
     const row = r.rows[0];
-    return row ? { uid: row.uid, firstName: row.display_name.split(/\s+/)[0] ?? '', expiresAt: row.expires_at.toISOString() } : null;
+    if (!row) return null;
+    const { version } = await this.account(row.uid);
+    return { uid: row.uid, firstName: row.display_name.split(/\s+/)[0] ?? '', expiresAt: row.expires_at.toISOString(), passkey: version === 2 };
+  }
+
+  @Mutation(() => SupportPasskeyOptions)
+  @Public()
+  @RateLimit('support_passkey')
+  async beginSupportPasskey(@Args('token') token: string): Promise<SupportPasskeyOptions> {
+    if (typeof token !== 'string' || !TOKEN.test(token)) throw appError('BAD_INPUT', 'token');
+    const uid = (await this.pool.query<{ uid: string }>('select uid from ops.peek_support_link($1)', [hashToken(token)])).rows[0]?.uid;
+    if (!uid) throw appError('BAD_INPUT', 'token');
+    const { accountId, version } = await this.account(uid);
+    if (version !== 2) throw appError('SIGNED_OP_MISMATCH');
+    return { ...(await withUserTx(this.pool, uid, (c) => this.passkeys.options(c, uid))), accountId };
   }
 
   @Mutation(() => SupportRequestReceipt)
   @Public()
   @RateLimit('support_link')
-  async confirmSupportRecovery(@Args('token') token: string, @Args('newPublicKey') newPublicKey: string): Promise<SupportRequestReceipt> {
+  async confirmSupportRecovery(@Args('token') token: string, @Args('newPublicKey') newPublicKey: string, @Args('passkey', { type: () => FinishPasskeyRegistrationInput, nullable: true }) passkey: FinishPasskeyRegistrationInput | null): Promise<SupportRequestReceipt> {
     if (typeof token !== 'string' || !TOKEN.test(token)) throw appError('BAD_INPUT', 'token');
     try {
       ed25519KeyBytes(newPublicKey);
     } catch {
       throw appError('BAD_INPUT', 'newPublicKey');
     }
+    const holder = (await this.pool.query<{ uid: string }>('select uid from ops.peek_support_link($1)', [hashToken(token)])).rows[0]?.uid;
+    if (!holder) throw appError('BAD_INPUT', 'token');
+    const created = await this.newPasskey(holder, newPublicKey, passkey ?? null);
     const statusToken = randomBytes(32).toString('base64url');
     let row: { case_id: string; uid: string; created_at: Date } | undefined;
     try {
-      row = (await this.pool.query<{ case_id: string; uid: string; created_at: Date }>('select case_id, uid, created_at from ops.redeem_support_link($1, $2, $3)', [hashToken(token), newPublicKey, hashToken(statusToken)])).rows[0];
+      row = await withUserTx(this.pool, holder, async (c) => {
+        const r = await c.query<{ case_id: string; uid: string; created_at: Date }>('select case_id, uid, created_at from ops.redeem_support_link($1, $2, $3)', [hashToken(token), newPublicKey, hashToken(statusToken)]);
+        if (r.rows[0] && created) await this.passkeys.save(c, holder, created, false);
+        return r.rows[0];
+      });
     } catch (err) {
       if ((err as { code?: string }).code === '23505') throw appError('CONFLICT');
       throw err;
     }
     if (!row) throw appError('BAD_INPUT', 'token');
     await this.audit.record({ actor: row.uid, action: 'support_case.open', target: row.case_id, outcome: 'ALLOWED', details: { source: 'email_link' } });
-    return { caseId: row.case_id, statusToken, earliestAt: supportEarliestAt(new Date(row.created_at)).toISOString() };
+    return { caseId: row.case_id, statusToken, targetAt: supportTargetAt(new Date(row.created_at)).toISOString() };
   }
 
   @Query(() => SupportRequestStatus, { nullable: true })
@@ -145,7 +188,7 @@ export class SupportResolver {
     if (!row) return null;
     return {
       status: row.status,
-      earliestAt: supportEarliestAt(new Date(row.created_at)).toISOString(),
+      targetAt: supportTargetAt(new Date(row.created_at)).toISOString(),
       closedReason: row.closed_reason,
       recoveryStatus: row.recovery_status,
       movesAt: row.executable_at ? new Date(row.executable_at).toISOString() : null,
@@ -163,7 +206,7 @@ export class SupportResolver {
   @Mutation(() => SupportCaseView)
   @RequireFreshSession()
   @RateLimit('support_case')
-  async openSupportRecovery(@Context('req') req: ObibaRequest, @Args('newPublicKey') newPublicKey: string): Promise<SupportCaseView> {
+  async openSupportRecovery(@Context('req') req: ObibaRequest, @Args('newPublicKey') newPublicKey: string, @Args('passkey', { type: () => FinishPasskeyRegistrationInput, nullable: true }) passkey: FinishPasskeyRegistrationInput | null): Promise<SupportCaseView> {
     const identity = identityOf(req);
     const uid = identity.uid;
     if (!identity.emailVerified) throw appError('EMAIL_NOT_VERIFIED');
@@ -172,6 +215,7 @@ export class SupportResolver {
     } catch {
       throw appError('BAD_INPUT', 'newPublicKey');
     }
+    const created = await this.newPasskey(uid, newPublicKey, passkey ?? null);
     return withUserTx(this.pool, uid, async (c) => {
       const a = await c.query<{ account_id: string; status: string }>('select account_id, status from chain.accounts where uid = $1', [uid]);
       const account = a.rows[0];
@@ -179,7 +223,8 @@ export class SupportResolver {
       const busy = await c.query("select 1 from ops.recoveries where status in ('REQUESTED', 'SIGNED', 'SUBMITTED', 'PENDING_TIMELOCK', 'CANCEL_REQUESTED')");
       if (busy.rowCount) throw appError('CONFLICT');
       try {
-        await c.query("insert into identity.devices(uid, public_key, initial, status) values ($1, $2, false, 'pending')", [uid, newPublicKey]);
+        if (created) await this.passkeys.save(c, uid, created, true);
+        else await c.query("insert into identity.devices(uid, public_key, initial, status) values ($1, $2, false, 'pending')", [uid, newPublicKey]);
       } catch (err) {
         if ((err as { code?: string }).code === '23505') throw appError('CONFLICT', 'newPublicKey');
         throw err;
@@ -204,12 +249,12 @@ export class SupportResolver {
     return withUserTx(this.pool, uid, async (c) => {
       const r = await c.query<CaseRow & { new_public_key: string }>(
         `update ops.support_cases set status = 'CANCELLED', closed_by = $1, closed_reason = 'cancelled by the account holder', updated_at = now()
-          where status = any($2) returning ${COLUMNS}`,
+          where status = any($2) and not exists (select 1 from ops.recoveries r where r.id = support_cases.recovery_id and r.status in ('REQUESTED', 'SIGNED', 'SUBMITTED', 'PENDING_TIMELOCK', 'CANCEL_REQUESTED')) returning ${COLUMNS}`,
         [`user:${uid}`, [...SUPPORT_OPEN_STATES]],
       );
       const row = r.rows[0];
       if (!row) throw appError('CONFLICT');
-      await c.query("update identity.devices set status = 'revoked' where uid = $1 and public_key = $2 and status = 'pending'", [uid, row.new_public_key]);
+      await this.passkeys.discard(c, uid, row.new_public_key);
       await notifyUser(c, uid, 'SUPPORT_CASE_CANCELLED', row.id, true);
       await this.audit.record({ actor: uid, action: 'support_case.cancel', target: row.id, outcome: 'ALLOWED', requestId: req.requestId }, c);
       return toView(row);

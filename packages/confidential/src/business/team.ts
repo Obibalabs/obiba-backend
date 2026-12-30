@@ -268,6 +268,14 @@ export class Team {
     return members.filter((m) => roles.includes(m.role) && !except.includes(m.uid)).map((m) => m.uid).sort();
   }
 
+  async approvals(c: Queryable, businessId: string, given: Array<{ uid: string; at: number }>): Promise<{ held: Set<string>; lapsed: Set<string> }> {
+    const business = given.length ? await this.canonical(c, businessId) : null;
+    const standing = business ? await this.live.approverStanding(business.canonicalId, [...new Set(given.map((a) => a.uid))]) : [];
+    const of = new Map(standing.map((s) => [s.uid, s]));
+    const lapsed = given.filter((a) => (of.get(a.uid)?.recoveredAt ?? -1) >= a.at).map((a) => a.uid);
+    return { held: new Set(standing.filter((s) => s.held).map((s) => s.uid)), lapsed: new Set(lapsed) };
+  }
+
   async invite(caller: VerifiedCaller, businessId: string, input: { name: string; email: string }): Promise<InvitationIssued> {
     const email = normalizeEmail(input.email);
     if (!email) throw new BusinessError('INVALID_INPUT', 'Enter a valid email address');

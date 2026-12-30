@@ -1,3 +1,4 @@
+import { insecureDesk, parseRecoveryDesks, parseRecoveryStaff } from '@obiba/domain';
 import { z } from 'zod';
 
 export const ROLES = ['viewer', 'operator', 'admin'] as const;
@@ -14,6 +15,10 @@ const Schema = z.object({
   GUARDIAN_DEV_TOKEN: z.string().min(24).optional(),
   DEV_STAFF_LOGIN: z.enum(['on', 'off']).default('off'),
   IDP_PROJECT_ID: z.string().regex(/^[a-z][a-z0-9-]{4,61}[a-z0-9]$/).optional(),
+  RECOVERY_DESKS: z.string().transform(parseRecoveryDesks).optional(),
+  RECOVERY_STAFF: z.string().transform(parseRecoveryStaff).optional(),
+  SUPPORT_DESK_TOKEN: z.string().min(32).optional(),
+  SECURITY_DESK_TOKEN: z.string().min(32).optional(),
   ENTITY_NAME: z.string().regex(/^[\x20-\x7e]{2,60}$/).default('Obiba Ghana'),
   NEAR_NETWORK: z.enum(['testnet', 'mainnet']).optional(),
   NEAR_RPC_URL: z.string().url().optional(),
@@ -56,6 +61,11 @@ const Checked = Schema.superRefine((c, ctx) => {
   if (c.NODE_ENV === 'production' && (c.GUARDIAN_DEV_TOKEN || c.DEV_STAFF_LOGIN === 'on')) fail('GUARDIAN_DEV_TOKEN and DEV_STAFF_LOGIN are for local development only');
   if (c.NODE_ENV === 'production' && (!c.GUARDIAN_URL || !c.GUARDIAN_AUDIENCE)) fail('production requires GUARDIAN_URL and GUARDIAN_AUDIENCE for support recovery');
   if (c.NODE_ENV === 'production' && c.NEAR_RPC_URL && !c.NEAR_RPC_URL.startsWith('https://')) fail('NEAR_RPC_URL must be https');
+  const team = [c.RECOVERY_DESKS, c.RECOVERY_STAFF, c.SUPPORT_DESK_TOKEN, c.SECURITY_DESK_TOKEN];
+  if (team.some(Boolean) && !(team.every(Boolean) && c.NEAR_NETWORK)) fail('RECOVERY_DESKS, RECOVERY_STAFF, both desk tokens and NEAR_NETWORK go together');
+  if (c.NEAR_NETWORK === 'mainnet' && !c.RECOVERY_DESKS) fail('mainnet needs the recovery desks');
+  if (c.SUPPORT_DESK_TOKEN && c.SUPPORT_DESK_TOKEN === c.SECURITY_DESK_TOKEN) fail('each desk needs its own token');
+  if (c.NODE_ENV === 'production' && c.RECOVERY_DESKS && insecureDesk(c.RECOVERY_DESKS)) fail('the recovery desks must use https');
   if (c.NODE_ENV === 'production' && !c.IDP_PROJECT_ID) fail('production requires IDP_PROJECT_ID to restore sign-in after a support recovery');
   if (c.NODE_ENV === 'production' && !c.GUARDIAN_URL?.startsWith('https://') && !c.GUARDIAN_URL?.startsWith('http://10.')) fail('GUARDIAN_URL must be https or an internal address');
 });

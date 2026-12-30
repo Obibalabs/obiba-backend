@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { insecureDesk, parseRecoveryDesks, testRailProblem } from '@obiba/domain';
 import { defaultNetworkSet, depositNetworkProblem, originProblem, type OriginAsset } from '@obiba/intents';
 
 export const CANONICAL_MAINNET_USDC = '17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1';
@@ -22,6 +23,9 @@ const Schema = z
     USDC_CONTRACT: z.string().min(2).max(64),
     USDC_LEGACY_CONTRACTS: csv.pipe(z.array(z.string().min(2).max(64)).max(3)).default([]),
     PAY_CONTRACT: z.string().min(2).max(64),
+    PASSKEY_ACCOUNTS: z.enum(['off', 'on']).default('off'),
+    RECOVERY_DESKS: z.string().transform(parseRecoveryDesks).optional(),
+    GUARDIAN_BOX_KEY: z.string().regex(/^[A-Za-z0-9+/]{43}=$/).optional(),
     ACCOUNT_SUFFIX: z.string().regex(/^\.[a-z0-9.-]+$/),
     INVOICE_FEE_BPS: z.coerce.number().int().min(0).max(100),
     INVOICE_SIGNER: z.enum(['kms', 'local']),
@@ -121,6 +125,12 @@ const Schema = z
   })
   .superRefine((c, ctx) => {
     const fail = (message: string) => ctx.addIssue({ code: 'custom', message });
+    if (Boolean(c.RECOVERY_DESKS) !== Boolean(c.GUARDIAN_BOX_KEY)) fail('RECOVERY_DESKS and GUARDIAN_BOX_KEY must be set together');
+    if (c.NODE_ENV === 'production' && c.PASSKEY_ACCOUNTS === 'on' && !c.RECOVERY_DESKS) fail('passkey accounts need RECOVERY_DESKS in production');
+    if (c.NEAR_NETWORK === 'mainnet' && c.NODE_ENV === 'production') {
+      if (c.PASSKEY_ACCOUNTS !== 'on' || !c.RECOVERY_DESKS) fail('mainnet accounts must be recoverable: set PASSKEY_ACCOUNTS and RECOVERY_DESKS');
+      if (c.RECOVERY_DESKS && insecureDesk(c.RECOVERY_DESKS)) fail('the recovery desks must use https');
+    }
     if (c.STRK20_AGENT_URL && (!c.STRK20_AGENT_TOKEN || !c.STRK20_POOL_CONTRACT)) fail('STRK20 Private Savings needs its agent token and pool');
     if (c.STRK20_AGENT_URL && !/^https:|^http:\/\/(127\.0\.0\.1|localhost)(:|$)/.test(c.STRK20_AGENT_URL)) fail('STRK20_AGENT_URL must be loopback or https');
     const priv = [c.PRIVATE_BALANCE_DATABASE_URL, c.PRIVATE_BALANCE_BRIDGE_DATABASE_URL, c.PRIVATE_BALANCE_NETWORK, c.PRIVATE_BALANCE_RPC_URL,
@@ -229,6 +239,8 @@ export function chainTxUrl(config: AppConfig, network: string | null | undefined
 export class ConfigError extends Error {}
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
+  const mixed = testRailProblem(env);
+  if (mixed) throw new ConfigError(`invalid configuration:\n- ${mixed}`);
   const parsed = Schema.safeParse(env);
   if (!parsed.success) {
     const problems = parsed.error.issues.map((i) => `${i.path.join('.') || 'config'}: ${i.message}`);

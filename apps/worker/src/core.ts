@@ -2,20 +2,25 @@ import type { Queue } from 'bullmq';
 import type { Pool } from 'pg';
 import type { Logger } from 'pino';
 import { withTx } from '@obiba/db';
-import { MAIL_ATTEMPTS, MAIL_QUEUE, TOPIC_QUEUE, TOPICS, accountIdFor, accountNameProblem, internalAccountLabel, emailJob, enqueueEmail, originLabel, publishUserEvents, states, type EventPublisher, type Topic, type TokenSpec, type TypedEmailJob } from '@obiba/domain';
+import { passkeyFromCose, MAIL_ATTEMPTS, MAIL_QUEUE, TOPIC_QUEUE, TOPICS, accountIdFor, accountNameProblem, internalAccountLabel, isObibaUserAccount, emailJob, enqueueEmail, originLabel, publishUserEvents, states, type EventPublisher, type Topic, type TokenSpec, type TypedEmailJob } from '@obiba/domain';
 import { depositState, verifyStellarTransfer, type OneClickClient, type OneClickStatus } from '@obiba/intents';
 import {
   DEFAULT_RELAY_METHODS,
   RpcError,
+  accountCallAction,
   actions,
   buildSignedTx,
   checkRelayable,
   isFailure,
   neverIncluded,
   provisionActions,
+  provisionActionsV2,
   signedDelegateAction,
   verifyProvisioned,
+  verifyProvisionedV2,
+  type AccountCallV2,
   type ExpectedCode,
+  type RelayCheck,
   type NearRpc,
   type StorageSponsor,
   type NonceSource,
@@ -76,6 +81,15 @@ export interface ProvisionConfig {
   code: { codeHash: Uint8Array } | { wasm: Uint8Array };
   expectedCode: ExpectedCode;
   dailyProvisionCap: number;
+  passkeyAccounts?: PasskeyAccounts | null;
+}
+
+export interface PasskeyAccounts {
+  rpId: string;
+  deskPublicKeys: string[];
+  governanceContract: string;
+  intentsContract: string;
+  dailyLimitUsd: bigint;
 }
 
 export type ProvisionOutcome = 'provisioned' | 'already_active' | 'skipped' | 'quarantined' | 'over_budget';
@@ -97,6 +111,8 @@ export class Provisioner {
     if (!t || t.status !== 'active' || !t.pilot_allowed || !t.device_key) return 'skipped';
     if (t.account_status === 'active') return 'already_active';
     if (t.account_status === 'quarantined') return 'quarantined';
+    const setup = await this.passkeySetup(uid, t.account_id);
+    if (setup === 'waiting') return 'skipped';
     let accountId: string = t.account_id;
     if (!accountId) {
       if (t.account_name && accountNameProblem(t.account_name, this.cfg.factoryAccount) !== null) return 'skipped';
@@ -108,14 +124,14 @@ export class Provisioner {
         this.log.error({ accountId }, 'chosen account name already exists on-chain');
         return 'skipped';
       }
-      await this.pool.query("insert into chain.accounts(account_id, uid, status) values ($1, $2, 'provisioning')", [accountId, uid]);
+      await this.pool.query("insert into chain.accounts(account_id, uid, status, contract_version) values ($1, $2, 'provisioning', $3)", [accountId, uid, setup ? 2 : 1]);
     }
     if (!(await this.rpc.accountExists(accountId))) {
       const status = await this.send(
         this.factory,
         this.cfg.factoryAccount,
         accountId,
-        provisionActions({
+        setup ? provisionActionsV2({ ...setup, fundingYocto: this.cfg.fundingYocto, code: this.cfg.code }) : provisionActions({
           accountId,
           devicePublicKey: t.device_key,
           guardianPublicKey: this.cfg.guardianPublicKey,
@@ -131,7 +147,7 @@ export class Provisioner {
       );
       if (isFailure(status.status)) throw new Error('provisioning transaction failed');
     }
-    const check = await verifyProvisioned(this.rpc, accountId, t.device_key, this.cfg.expectedCode);
+    const check = setup ? await verifyProvisionedV2(this.rpc, accountId, setup, this.cfg.expectedCode) : await verifyProvisioned(this.rpc, accountId, t.device_key, this.cfg.expectedCode);
     if (!check.ok) {
       await this.pool.query("update chain.accounts set status = 'quarantined' where account_id = $1", [accountId]);
       await this.audit(uid, 'account.quarantine', accountId, 'FAILED', { reason: check.reason });
@@ -149,9 +165,40 @@ export class Provisioner {
     await withTx(this.pool, async (c) => {
       await c.query("update chain.accounts set status = 'active' where account_id = $1", [accountId]);
       await c.query("update identity.devices set status = 'active' where uid = $1 and initial and status = 'pending'", [uid]);
+      if (setup) {
+        await c.query(
+          "update identity.devices d set status = 'active' from identity.passkeys p where p.uid = $1 and p.device_public_key = d.public_key and p.public_key = $2 and d.status = 'pending'",
+          [uid, setup.cose],
+        );
+        await c.query("update identity.passkeys set status = 'active' where uid = $1 and public_key = $2 and status = 'pending'", [uid, setup.cose]);
+      }
     });
     await this.audit(uid, 'account.provision', accountId, 'ALLOWED', {});
     return 'provisioned';
+  }
+
+  private async passkeySetup(uid: string, existing: string | null) {
+    const accounts = this.cfg.passkeyAccounts;
+    if (existing) {
+      const r = await this.pool.query<{ contract_version: number }>('select contract_version from chain.accounts where account_id = $1', [existing]);
+      if (r.rows[0]?.contract_version !== 2) return null;
+    }
+    if (!accounts) return existing ? 'waiting' : null;
+    const cose = (await this.pool.query<{ key: string | null }>('select ops.provisioning_passkey($1) as key', [uid])).rows[0]?.key;
+    if (!cose) return 'waiting';
+    return {
+      cose,
+      passkey: passkeyFromCose(Buffer.from(cose, 'base64url')),
+      guardianPublicKey: this.cfg.guardianPublicKey,
+      deskPublicKeys: accounts.deskPublicKeys,
+      payContract: this.cfg.payContract,
+      intentsContract: accounts.intentsContract,
+      governanceContract: accounts.governanceContract,
+      networkId: this.cfg.networkId,
+      rpId: accounts.rpId,
+      tokens: this.cfg.tokens.map(({ token, decimals }) => ({ token, decimals })),
+      dailyLimitUsd: accounts.dailyLimitUsd,
+    };
   }
 
   private async send(signer: Signer, sender: string, receiver: string, list: Parameters<typeof buildSignedTx>[5]) {
@@ -201,13 +248,13 @@ export class Relayer {
 
   async relay(opId: string): Promise<RelayOutcome> {
     const op = (
-      await this.pool.query<{ uid: string; account_id: string; status: string; signed_delegate: string | null; relay_attempts: number }>(
-        'select uid, account_id, status, signed_delegate, relay_attempts from ops.prepared_ops where op_id = $1',
+      await this.pool.query<{ uid: string; account_id: string; status: string; signed_delegate: string | null; signed_call: AccountCallV2 | null; relay_attempts: number }>(
+        'select uid, account_id, status, signed_delegate, signed_call, relay_attempts from ops.prepared_ops where op_id = $1',
         [opId],
       )
     ).rows[0];
-    if (!op || !op.signed_delegate || !['SUBMITTED', 'RELAYED', 'UNKNOWN'].includes(op.status)) return 'not_submittable';
-    const check = checkRelayable(op.signed_delegate, { accountSuffix: this.cfg.accountSuffix, allowedMethods: DEFAULT_RELAY_METHODS, maxGas: this.cfg.maxGas });
+    if (!op || (!op.signed_delegate && !op.signed_call) || !['SUBMITTED', 'RELAYED', 'UNKNOWN'].includes(op.status)) return 'not_submittable';
+    const check = op.signed_call ? this.checkCall(op.account_id, op.signed_call) : checkRelayable(op.signed_delegate!, { accountSuffix: this.cfg.accountSuffix, allowedMethods: DEFAULT_RELAY_METHODS, maxGas: this.cfg.maxGas });
     if (!check.ok || check.sender !== op.account_id) {
       await this.fail(opId, op.uid, check.ok ? 'sender_mismatch' : check.reason);
       return 'rejected';
@@ -218,7 +265,7 @@ export class Relayer {
       return 'over_budget';
     }
     await this.sponsor.ensure(op.account_id, check.method);
-    const tx = await buildSignedTx(this.rpc, this.signer, this.nonces, this.cfg.relayerAccount, op.account_id, [signedDelegateAction(op.signed_delegate)]);
+    const tx = await buildSignedTx(this.rpc, this.signer, this.nonces, this.cfg.relayerAccount, op.account_id, [op.signed_call ? accountCallAction(op.signed_call) : signedDelegateAction(op.signed_delegate!)]);
     await withTx(this.pool, async (c) => {
       await c.query(
         "update ops.prepared_ops set status = 'RELAYED', relay_tx_hashes = array_append(relay_tx_hashes, $2), relay_attempts = relay_attempts + 1, updated_at = now() where op_id = $1",
@@ -237,6 +284,12 @@ export class Relayer {
       await this.pool.query("update ops.prepared_ops set status = 'UNKNOWN', updated_at = now() where op_id = $1 and status = 'RELAYED'", [opId]);
     }
     return 'relayed';
+  }
+
+  private checkCall(accountId: string, call: AccountCallV2): RelayCheck {
+    if (!isObibaUserAccount(accountId, this.cfg.accountSuffix.slice(1))) return { ok: false, reason: 'sender_not_obiba' };
+    if (call.method !== 'execute') return { ok: false, reason: 'method' };
+    return { ok: true, sender: accountId, method: call.method };
   }
 
   private async fail(opId: string, uid: string, reason: string) {

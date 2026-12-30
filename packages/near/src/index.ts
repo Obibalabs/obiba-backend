@@ -9,3 +9,4 @@ export * from './ingest';
 export * from './blocks';
 export * from './txindex';
 export * from './storage';
+export * from './account-v2';

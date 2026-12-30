@@ -35,6 +35,7 @@ class FlakyDirectory implements LiveDirectory {
   business(id: string) { return this.inner.business(id); }
   access(id: string, uid: string) { return this.inner.access(id, uid); }
   members(id: string) { return this.inner.members(id); }
+  approverStanding(id: string, uids: string[]) { return this.inner.approverStanding(id, uids); }
   beginTreasuryFunding(i: Parameters<LiveDirectory['beginTreasuryFunding']>[0]) { return this.inner.beginTreasuryFunding(i); }
   completeTreasuryFunding(id: string, transferId: string) { return this.inner.completeTreasuryFunding(id, transferId); }
   failTreasuryFunding(id: string, reason: string) { return this.inner.failTreasuryFunding(id, reason); }

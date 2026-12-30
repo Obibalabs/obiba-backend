@@ -101,7 +101,7 @@ export class StarknetAccountService {
         if (!input.passkey?.rpIdHash || !personal.passkeyEnabled ||
             !hexEquals(personal.passkeyX, input.passkey.x) || !hexEquals(personal.passkeyY, input.passkey.y) ||
             unpackU256(rp, 0) !== BigInt(input.passkey.rpIdHash) ||
-            !hexEquals(personal.guardian, '0x0') || personal.recoveryDelay !== 0) {
+            !hexEquals(personal.guardian, input.guardianAddress ?? '0x0') || personal.recoveryDelay !== (input.recoveryDelaySec ?? 0)) {
           throw new Error('Account signer mismatch');
         }
       }

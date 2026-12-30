@@ -46,22 +46,28 @@ interface UserRow {
   merchant: boolean;
   account_id: string | null;
   account_status: string | null;
+  wants_passkey: boolean;
+  contract_version: number | null;
   privacy_mode: PrivacyMode;
   country_code: string;
 }
 
 const ME_SQL = `
   select u.uid, u.display_name, u.phone_e164, u.phone_verified_at is not null as phone_verified, u.email, u.handle, u.account_name, u.pilot_allowed, u.merchant, u.privacy_mode, u.country_code,
-         a.account_id, a.status as account_status
+         a.account_id, a.status as account_status, a.contract_version,
+         u.pilot_allowed and u.account_name is not null and (a.account_id is null or (a.status = 'provisioning' and a.contract_version = 2))
+           and not exists (select 1 from identity.passkeys p where p.uid = u.uid and p.status <> 'revoked') as wants_passkey
     from identity.users u left join chain.accounts a on a.uid = u.uid
    where u.uid = $1`;
 
 export const TIPS = new Set(['switch_accounts', 'share_tag', 'add_money', 'business_intro']);
 
-function toMe(r: UserRow, viewOnly = false): Me {
+function toMe(r: UserRow, config: AppConfig, viewOnly = false): Me {
   const regionConfig = resolveCountryConfig(r.country_code);
   return {
     viewOnly,
+    accountVersion: r.contract_version ?? 1,
+    needsPasskey: !viewOnly && config.PASSKEY_ACCOUNTS === 'on' && r.wants_passkey,
     uid: r.uid,
     displayName: r.display_name,
     phone: r.phone_e164,
@@ -130,7 +136,7 @@ export class AccountResolver {
       return { ...r.rows[0], handle: await assignHandle(c, r.rows[0].display_name) };
     });
     if (!row) throw appError('PROFILE_REQUIRED');
-    return toMe(row, req.viewOnly === true);
+    return toMe(row, this.config, req.viewOnly === true);
   }
 
   @Mutation(() => Boolean)
@@ -168,7 +174,7 @@ export class AccountResolver {
     try {
       return await withUserTx(this.pool, identity.uid, async (c) => {
         const existing = await c.query<UserRow>(ME_SQL, [identity.uid]);
-        if (existing.rows[0]) return toMe(existing.rows[0]);
+        if (existing.rows[0]) return toMe(existing.rows[0], this.config);
         if (accountName !== null && (await nameTaken(c, accountName))) throw appError('CONFLICT', 'accountName');
         if (h !== null && (await handleTaken(c, h))) throw appError('CONFLICT', 'handle');
         const created = await c.query(
@@ -185,7 +191,7 @@ export class AccountResolver {
           );
         }
         const r = await c.query<UserRow>(ME_SQL, [identity.uid]);
-        return toMe(r.rows[0]!);
+        return toMe(r.rows[0]!, this.config);
       });
     } catch (err) {
       const e = err as { code?: string; constraint?: string };
@@ -233,7 +239,7 @@ export class AccountResolver {
         );
       }
       const updated = await c.query<UserRow>(ME_SQL, [uid]);
-      return toMe(updated.rows[0]!, req.viewOnly === true);
+      return toMe(updated.rows[0]!, this.config, req.viewOnly === true);
     });
   }
 
@@ -309,7 +315,7 @@ export class AccountResolver {
         await c.query('select identity.set_my_handle($1)', [h]);
         await this.audit.record({ actor: uid, action: 'profile.handle', outcome: 'ALLOWED', requestId: req.requestId, details: { handle: h } }, c);
         const r = await c.query<UserRow>(ME_SQL, [uid]);
-        return toMe(r.rows[0]!);
+        return toMe(r.rows[0]!, this.config);
       });
     } catch (err) {
       if ((err as { code?: string }).code === '23505') throw appError('CONFLICT', 'handle');

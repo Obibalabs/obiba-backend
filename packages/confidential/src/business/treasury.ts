@@ -109,6 +109,8 @@ const UNITS = /^[1-9]\d{0,38}$/;
 const CLIENT_ID = /^[A-Za-z0-9_.:-]{8,128}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const APPROVER_ROLES = new Set(['admin', 'payroll_checker', 'treasury_operator']);
+const mayApprove = (b: { role: string; actions: string[] }) =>
+  APPROVER_ROLES.has(b.role) && (b.actions.includes('treasury.manage') || b.actions.includes('payroll.approve'));
 
 function parseUnits(raw: string, maxUnits: bigint): bigint {
   const value = raw.trim();
@@ -234,7 +236,7 @@ export class BusinessTreasuryService {
     const isOwner = info?.ownerUid === caller.uid;
     const otherApprover = await this.hasOtherApprover(ctx.canonicalId, caller.uid);
     const canTransfer = ctx.actions.includes('treasury.manage');
-    const canApprove = APPROVER_ROLES.has(ctx.role);
+    const canApprove = mayApprove(ctx);
 
     return this.team.tx(async (c) => {
       const account = await this.ensureAccount(c, ctx.id);
@@ -606,7 +608,7 @@ export class BusinessTreasuryService {
   ): Promise<TreasuryTransferView> {
     if (!UUID.test(transferId)) throw new BusinessError('NOT_FOUND', 'Transfer not found');
     const ctx = await this.team.provision(caller, businessId);
-    const canApprove = APPROVER_ROLES.has(ctx.role);
+    const canApprove = mayApprove(ctx);
     if (!canApprove) {
       await this.team.audit(this.team.db, ctx.id, caller.uid, 'denied:treasury.approve');
       throw forbidden();

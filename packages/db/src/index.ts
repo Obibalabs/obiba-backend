@@ -18,6 +18,12 @@ export function createPool(config: PoolConfig, onError: (err: Error) => void = (
   return pool;
 }
 
+export async function useNetwork(pool: Pool, network: string): Promise<void> {
+  await pool.query('select ops.use_network($1)', [network]).catch((err: Error) => {
+    throw new Error(/NETWORK_MISMATCH/.test(err.message) ? 'this database belongs to another network' : err.message);
+  });
+}
+
 export async function withTx<T>(pool: Pool, fn: (client: PoolClient) => Promise<T>): Promise<T> {
   const client = await pool.connect();
   try {

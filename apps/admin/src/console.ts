@@ -129,6 +129,7 @@ label.check input{margin-top:3px}
       if (!mine && (!me || me.role !== 'admin')) a.appendChild(el('p', { class: 'note', text: 'Only admins can approve.' }));
       wrap.appendChild(a);
     }
+    if (c.waitingForCodes) wrap.appendChild(el('div', { class: 'panel' }, el('h4', { text: 'Waiting for the customer' }), el('p', { text: c.codesReceived + ' of ' + c.codesNeeded + ' verifier codes confirmed. The customer enters them in the Obiba app. Nothing to do here.' })));
     if (c.status === 'APPROVED') wrap.appendChild(el('div', { class: 'panel' }, el('h4', { text: 'Waiting for the review period' }), el('p', { text: 'Obiba asks the guardian to start the move automatically after ' + when(c.earliestAt) + '. The guardian re-checks the approvals, the password and session history, and the account on the blockchain.' })));
     if (open) {
       var r = el('div', { class: 'panel' }, el('h4', { text: 'Reject' }), el('p', { text: 'Ends the request and removes the new device. The account holder is emailed.' }));

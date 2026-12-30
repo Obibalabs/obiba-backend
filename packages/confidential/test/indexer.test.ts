@@ -1,7 +1,8 @@
 import { mkdtempSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql';
+import { nativePostgres, type Server as Database } from '../../db/test/harness';
+import { PostgreSqlContainer } from '@testcontainers/postgresql';
 import { nativeToScVal } from '@stellar/stellar-sdk';
 import { Pool } from 'pg';
 import { MemorySink } from '../src/alerts';
@@ -15,11 +16,11 @@ const TOKEN = 'CTOKEN';
 const DAY = 86_400;
 const T0 = Date.parse('2026-11-01T00:00:00Z') / 1000;
 
-let container: StartedPostgreSqlContainer;
+let container: Database;
 let db: Pool;
 
 beforeAll(async () => {
-  container = await new PostgreSqlContainer('postgres:16').start();
+  container = process.env.OBIBA_NATIVE_SERVICES ? await nativePostgres() : await new PostgreSqlContainer('postgres:16').start();
   db = new Pool({ connectionString: container.getConnectionUri() });
   await db.query(SCHEMA);
 });

@@ -443,6 +443,12 @@ export class PayrollSchedules {
       if (!row.schedule_hash || recomputed !== row.schedule_hash || reviewedHash !== row.schedule_hash) {
         throw new BusinessError('STALE_SCHEDULE', 'This schedule changed. Review it again');
       }
+      const given = await c.query(
+        'SELECT approver_uid AS uid, extract(epoch FROM approved_at)::float8 AS at FROM payroll_schedule_approvals WHERE business_id = $1 AND schedule_hash = $2',
+        [businessId, reviewedHash],
+      );
+      const { lapsed } = await this.team.approvals(c, businessId, given.rows);
+      if (lapsed.size) await c.query('DELETE FROM payroll_schedule_approvals WHERE business_id = $1 AND approver_uid = ANY($2::text[])', [businessId, [...lapsed]]);
       const already = await c.query(
         'SELECT 1 FROM payroll_schedule_approvals WHERE business_id = $1 AND schedule_hash = $2 AND approver_uid = $3',
         [businessId, reviewedHash, caller.uid],
@@ -529,6 +535,8 @@ export interface SchedulePreparer {
   ): Promise<{ runId: string }>;
   notifyScheduledFailure?(businessId: string, payDate: string): Promise<void>;
   verifyApprover?(businessId: string, uid: string): Promise<boolean>;
+  approvals(businessId: string, given: Array<{ uid: string; at: number }>): Promise<{ held: Set<string>; lapsed: Set<string> }>;
+  lapseSchedule(businessId: string, uids: string[]): Promise<void>;
 }
 
 const CATCH_UP_DAYS = 3;
@@ -565,6 +573,7 @@ export class ScheduledPayrolls {
   }
 
   private async runBusiness(row: Record<string, any>): Promise<number> {
+    if (!(await this.approvalStands(row))) return 0;
     const r = rule(row);
     const localDay = (at: Date | number) => todayIn(row.timezone, new Date(at));
     const today = localDay(this.now() * 1000);
@@ -580,6 +589,17 @@ export class ScheduledPayrolls {
       if (step !== 'next' && o.payDate >= today) break;
     }
     return prepared;
+  }
+
+  private async approvalStands(row: Record<string, any>): Promise<boolean> {
+    const { rows } = await this.db.query<{ uid: string; at: number }>(
+      `SELECT approver_uid AS uid, extract(epoch FROM approved_at)::float8 AS at FROM payroll_schedule_approvals WHERE business_id = $1 AND schedule_hash = $2
+       UNION SELECT approved_by, extract(epoch FROM approved_at)::float8 FROM payroll_schedules WHERE business_id = $1 AND approved_by IS NOT NULL`,
+      [row.business_id, row.approved_hash],
+    );
+    const { held, lapsed } = await this.payroll.approvals(row.business_id, rows);
+    if (lapsed.size) await this.payroll.lapseSchedule(row.business_id, [...lapsed]);
+    return !lapsed.size && !held.size;
   }
 
   private async runOccurrence(row: Record<string, any>, r: ScheduleRule, o: Occurrence, today: string): Promise<'prepared' | 'next' | 'stop'> {

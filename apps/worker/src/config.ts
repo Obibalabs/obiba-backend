@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { parseTokenSpecs } from '@obiba/domain';
+import { insecureDesk, parseRecoveryDesks, parseTokenSpecs, testRailProblem } from '@obiba/domain';
 import { isOfficialStrk20PoolAddress } from '@obiba/starknet-service';
 import { defaultNetworkSet, depositNetworkProblem, originsFor, walletOrigins } from '@obiba/intents';
 
@@ -25,6 +25,8 @@ function rpcMap(name: string) {
     });
 }
 
+const recoveryDesks = z.string().transform(parseRecoveryDesks);
+
 const Schema = z
   .object({
     NODE_ENV: z.enum(['development', 'test', 'production']),
@@ -40,6 +42,11 @@ const Schema = z
     ACCOUNT_FUNDING_YOCTO: yocto,
     DEVICE_ALLOWANCE_YOCTO: yocto,
     STORAGE_DEPOSIT_YOCTO: yocto,
+    PASSKEY_ACCOUNTS: z.enum(['off', 'on']).default('off'),
+    PASSKEY_RP_ID: z.string().regex(/^[a-z0-9.-]{4,253}$/).optional(),
+    RECOVERY_DESKS: recoveryDesks.optional(),
+    GOVERNANCE_CONTRACT: account.optional(),
+    ACCOUNT_DAILY_LIMIT_USD: z.coerce.number().int().min(0).max(100_000).default(0),
     ACCOUNT_CODE_HASH: z.string().regex(/^[1-9A-HJ-NP-Za-km-z]{43,44}$/).optional(),
     ACCOUNT_WASM_PATH: z.string().optional(),
     DAILY_PROVISION_CAP: z.coerce.number().int().min(1).max(10_000).default(50),
@@ -95,6 +102,11 @@ const Schema = z
     STARKNET_RELAYER_PRIVATE_KEY: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
     STARKNET_DEPOSIT_SCAN_FROM_BLOCK: z.coerce.number().int().nonnegative().optional(),
     STARKNET_PROVISIONING_CLASS_HASH: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
+    STARKNET_RECOVERY_COUNCIL: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
+    GUARDIAN_URL: z.string().url().optional(),
+    GUARDIAN_AUDIENCE: z.string().url().optional(),
+    GUARDIAN_DEV_TOKEN: z.string().min(24).optional(),
+    GUARDIAN_STARK_KEY: z.string().regex(/^0x[0-9a-f]{1,64}$/).optional(),
     STARKNET_ADMISSION_CONTRACT: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
     STARKNET_ADMISSION_SPONSOR_ADDRESS: z.string().regex(/^0x[0-9a-fA-F]{1,64}$/).optional(),
     STARKNET_ADMISSION_SPONSOR_KEY_FILE: z.string().min(1).optional(),
@@ -135,6 +147,12 @@ const Schema = z
     if (c.SIGNER === 'kms' && (!c.FACTORY_KMS_KEY || !c.RELAYER_KMS_KEY)) fail('KMS key names are required');
     if (c.SIGNER === 'local' && (!c.FACTORY_SEED_HEX || !c.RELAYER_SEED_HEX)) fail('local seeds are required');
     if (c.FACTORY_SEED_HEX && c.FACTORY_SEED_HEX === c.RELAYER_SEED_HEX) fail('factory and relayer keys must differ');
+    if (c.PASSKEY_ACCOUNTS === 'on' && (!c.PASSKEY_RP_ID || !c.RECOVERY_DESKS || !c.GOVERNANCE_CONTRACT)) fail('PASSKEY_RP_ID, RECOVERY_DESKS and GOVERNANCE_CONTRACT are required for passkey accounts');
+    if (c.NEAR_NETWORK === 'mainnet' && c.NODE_ENV === 'production') {
+      if (c.PASSKEY_ACCOUNTS !== 'on') fail('mainnet accounts must be recoverable: set PASSKEY_ACCOUNTS');
+      if (c.RECOVERY_DESKS && insecureDesk(c.RECOVERY_DESKS)) fail('the recovery desks must use https');
+    }
+    if (c.RECOVERY_DESKS?.some((v) => v.publicKey === c.GUARDIAN_PUBLIC_KEY)) fail('the recovery desks cannot share a key with the guardian');
     if (!c.ACCOUNT_CODE_HASH && !c.ACCOUNT_WASM_PATH) fail('ACCOUNT_CODE_HASH or ACCOUNT_WASM_PATH is required');
     if (c.NEAR_NETWORK === 'mainnet' && !c.ACCOUNT_CODE_HASH) fail('mainnet accounts must reference the immutable global contract hash');
     if (c.ACCOUNT_FUNDING_YOCTO > MAX_ACCOUNT_FLOAT_YOCTO) fail('accounts are zero-balance; ACCOUNT_FUNDING_YOCTO is only the 1-yocto float for token calls');
@@ -167,6 +185,11 @@ const Schema = z
       c.NEAR_NETWORK !== 'testnet' || (c.STARKNET_CHAIN_ID && c.STARKNET_CHAIN_ID.toLowerCase() !== '0x534e5f5345504f4c4941') ||
       !c.APP_ORIGIN.startsWith('https://') || new URL(c.APP_ORIGIN).hostname.endsWith('.example')
     )) fail('Starknet provisioning requires testnet and the passkey origin');
+    if (c.STARKNET_RECOVERY_COUNCIL && (!c.RECOVERY_DESKS || !c.STARKNET_PROVISIONING_CLASS_HASH || !c.GUARDIAN_URL || !c.GUARDIAN_STARK_KEY || (!c.GUARDIAN_AUDIENCE && !c.GUARDIAN_DEV_TOKEN))) {
+      fail('Savings recovery needs the recovery desks, account provisioning and the guardian');
+    }
+    if (c.GUARDIAN_DEV_TOKEN && c.NODE_ENV === 'production') fail('GUARDIAN_DEV_TOKEN is for local development only');
+    if (c.PASSKEY_ACCOUNTS === 'on' && c.STARKNET_PROVISIONING_CLASS_HASH && !c.STARKNET_RECOVERY_COUNCIL) fail('passkey accounts need recoverable Savings: set STARKNET_RECOVERY_COUNCIL');
     if (c.STARKNET_ADMISSION_CONTRACT && (!c.STARKNET_PROVISIONING_CLASS_HASH ||
       !c.STARKNET_ADMISSION_SPONSOR_ADDRESS || !c.STARKNET_ADMISSION_SPONSOR_KEY_FILE)) {
       fail('Starknet admission requires account provisioning and a dedicated sponsor');
@@ -196,6 +219,8 @@ const Schema = z
 export type WorkerConfig = z.infer<typeof Schema>;
 
 export function loadWorkerConfig(env: NodeJS.ProcessEnv = process.env): WorkerConfig {
+  const mixed = testRailProblem(env);
+  if (mixed) throw new Error(`invalid configuration:\n- ${mixed}`);
   const r = Schema.safeParse(env);
   if (!r.success) throw new Error(`invalid configuration:\n- ${r.error.issues.map((i) => `${i.path.join('.') || 'config'}: ${i.message}`).join('\n- ')}`);
   return r.data;

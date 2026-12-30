@@ -245,4 +245,71 @@ describePg('Starknet account provisioning on PostgreSQL', () => {
     expect((await admin.query('select status from starknet.accounts where id = $1', [accountId])).rows)
       .toEqual([{ status: 'ARCHIVED' }]);
   });
+
+  it('creates new accounts under the recovery council and keeps them when the passkey is lost', async () => {
+    const council = '0x2020';
+    const uid = 'test-' + randomUUID();
+    await admin.query("insert into identity.users (uid, display_name, email, phone_e164, status) values ($1, 'Test user', $1 || '@example.test', $2, 'active')", [uid, '+23324' + randomInt(1_000_000, 9_999_999)]);
+    const { x, y } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' }).publicKey.export({ format: 'jwk' });
+    const [xBytes, yBytes] = [Buffer.from(x!, 'base64url'), Buffer.from(y!, 'base64url')];
+    const point = new Map<number, number | Uint8Array>([[1, 2], [3, -7], [-1, 1], [-2, xBytes], [-3, yBytes]]);
+    const signer = 'ed25519:' + ('b'.repeat(11) + randomUUID().replaceAll('-', '').replaceAll('0', '1'));
+    await admin.query("insert into identity.devices (uid, public_key, status) values ($1, $2, 'active')", [uid, signer]);
+    await admin.query(
+      `insert into identity.passkeys (uid, credential_id, public_key, device_public_key, status, wrapped_key, wrap_iv, prf_salt)
+       values ($1, $2, $3, $4, 'active', $5, $6, $7)`,
+      [uid, randomUUID(), Buffer.from(isoCBOR.encode(point)).toString('base64url'), signer, 'a'.repeat(64), 'a'.repeat(16), 'a'.repeat(43)]);
+    const rpIdHash = BigInt('0x' + createHash('sha256').update(new URL(appOrigin).hostname).digest('hex'));
+    const admission = { address: '0x2010', sponsor: '0x2011' };
+    let deployed: string | null = null;
+    let admissionCouncil = '0x0';
+    const constructors: string[][] = [];
+    const chain = new RpcStarknetClient(config.rpcUrl);
+    jest.spyOn(chain, 'getChainId').mockResolvedValue(config.chainId);
+    jest.spyOn(chain, 'getBlockNumber').mockResolvedValue(42);
+    jest.spyOn(chain, 'getClassHashAt').mockImplementation(async (address) => (address === deployed ? classHash : null));
+    jest.spyOn(chain, 'callContractAt').mockResolvedValue(['0x0', '0x0']);
+    jest.spyOn(chain, 'callContract').mockImplementation(async (_address, entrypoint) => {
+      switch (entrypoint) {
+        case 'account_class': return ['0x1'];
+        case 'get_public_key': return ['0x0'];
+        case 'get_passkey': return ['0x1', ...splitU256(BigInt('0x' + xBytes.toString('hex'))), ...splitU256(BigInt('0x' + yBytes.toString('hex')))];
+        case 'get_passkey_rp_id_hash': return splitU256(rpIdHash);
+        case 'get_recovery_state': return [council, '0x15180', '0x0', '0x0', '0x0'];
+        case 'get_policy': return [config.gatewayAddress, config.ledgerAddress];
+        case 'get_admission_config': return [config.gatewayAddress, admission.sponsor, classHash, admissionCouncil];
+        case 'get_account_status': return ['0x1', '0x1', '0x1', '0x0', '0x0', '0x0'];
+        case 'balance_of': return ['0x0', '0x0'];
+        default: throw new Error('Unexpected account RPC');
+      }
+    });
+    jest.spyOn(chain, 'submitRelayedCalls').mockImplementation(async ({ calls }) => {
+      const [, salt, , , ...constructor] = calls[0]!.calldata;
+      const address = normalizeHex(hash.calculateContractAddressFromHash(salt!, classHash, constructor, '0x0'));
+      if (constructor.includes('0x' + BigInt('0x' + xBytes.toString('hex').slice(32)).toString(16))) {
+        constructors.push(constructor);
+        deployed = address;
+      }
+      throw new Error('RPC response lost');
+    });
+    let time = Date.now();
+    const store = new PgStarknetStore(worker);
+    const provisioner = new StarknetAccountProvisioning(worker, store, new StarknetAccountService(store, chain, config), chain, config, classHash, appOrigin, () => new Date(time), admission, council);
+    const step = async () => {
+      time += 20 * 60_000;
+      return provisioner.run().catch(() => null);
+    };
+    await step();
+    expect(constructors).toHaveLength(0);
+    admissionCouncil = council;
+    await step();
+    expect(constructors).toHaveLength(1);
+    expect(constructors[0]!.slice(0, 5)).toEqual(['0x0', council, '0x15180', config.gatewayAddress, config.ledgerAddress]);
+    await step();
+    const row = async () => (await admin.query('select guardian_address, recovery_delay_sec::int as delay, status from starknet.accounts where owner_uid = $1', [uid])).rows;
+    expect(await row()).toEqual([{ guardian_address: council, delay: 86400, status: 'ACTIVE' }]);
+    await admin.query("update identity.passkeys set status = 'revoked', wrapped_key = null, wrap_iv = null, revoked_at = now() where uid = $1", [uid]);
+    await step();
+    expect(await row()).toEqual([{ guardian_address: council, delay: 86400, status: 'ACTIVE' }]);
+  });
 });

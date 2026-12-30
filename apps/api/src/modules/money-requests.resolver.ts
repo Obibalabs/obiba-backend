@@ -9,7 +9,7 @@ import { CreateMoneyRequestInput, MoneyRequestView, RequestContactView } from '.
 import { AuditService } from '../infra/audit';
 import { PG_POOL, REDIS } from '../infra/tokens';
 import { KillSwitch } from '../security/kill-switch';
-import { RateLimit } from '../security/decorators';
+import { AddsMoney, RateLimit } from '../security/decorators';
 import { identityOf, type ObibaRequest } from '../security/request';
 import { activeAccount } from './payments.resolver';
 import { classifyRecipient } from './recipients';
@@ -128,6 +128,7 @@ export class MoneyRequestsResolver {
   @Mutation(() => MoneyRequestView)
   @RateLimit('money_request')
   @KillSwitch('transfers')
+  @AddsMoney()
   async createMoneyRequest(@Context('req') req: ObibaRequest, @Args('input') input: CreateMoneyRequestInput): Promise<MoneyRequestView> {
     const { uid } = identityOf(req);
     const query = classifyRecipient(`@${String(input.toHandle).trim().replace(/^@/, '')}`);

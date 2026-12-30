@@ -17,6 +17,14 @@ type AccountCall {
   token: String
 }
 
+type AccountChangeView {
+  accountId: String!
+  approverIds: [String!]!
+  callId: ID!
+  changeJson: String!
+  nonce: String!
+}
+
 type AccountEvent {
   id: String!
   kind: String!
@@ -868,11 +876,13 @@ type Me {
   accountId: String
   accountName: String
   accountStatus: String
+  accountVersion: Int!
   countryCode: String!
   displayName: String!
   email: String!
   handle: String
   merchant: Boolean!
+  needsPasskey: Boolean!
   phone: String
   phoneVerified: Boolean!
   pilotAllowed: Boolean!
@@ -921,13 +931,16 @@ type Mutation {
   acceptInvitation(token: String!): AcceptResult!
   acceptSavingsPayments(accountId: ID!): Boolean!
   activateStarknetSavings(input: ActivateStarknetSavingsInput!): String!
+  addAccountPasskey(input: FinishPasskeyRegistrationInput!): AccountChangeView!
   addPersonalContactToBusiness(businessId: ID!, category: String, department: String, payrollId: String, personalContactId: ID!): BusinessContact!
+  addRecoveryItems(items: [RecoveryItemInput!]!, vaultId: String!): Boolean!
   approvePayrollSchedule(approvalJson: String, businessId: ID!, externalApproved: Boolean! = false, scheduleHash: String!, version: Int!): PayrollSchedule!
   approveStrk20Allowance(operationId: ID!): Boolean!
   approveStrk20Operation(input: Strk20ApprovalInput!): Boolean!
   authorizeNetworkDraw(input: AuthorizeNetworkDrawInput!): NetworkDrawView!
   authorizeSavingsPasskeyMove(input: AuthorizeSavingsPasskeyMoveInput!): Boolean!
   authorizeSavingsReturn(input: AuthorizeSavingsReturnInput!): Boolean!
+  beginCancelRecovery: RecoveryCancelRequest!
   beginCheckoutApproval(checkoutId: String!, sourceAccountId: String!): PaymentApproval!
   beginCommercePayoutApproval(businessId: String!, units: String!): PaymentApproval!
   beginFinancialProofApproval(reviewHash: String!): PaymentApproval!
@@ -941,12 +954,15 @@ type Mutation {
   beginPersonalStarknetWithdrawalApproval(input: PersonalStarknetWithdrawalInput!): PaymentApproval!
   beginPersonalWithdrawalApproval(input: PersonalWithdrawalInput!): PaymentApproval!
   beginPrivateKeyUnlock: PasskeySignInOptions!
+  beginRecoveryPasskey: RecoveryPasskeyOptions!
+  beginSupportPasskey(token: String!): SupportPasskeyOptions!
   beginTreasuryDecisionApproval(businessId: ID!, instructionHash: String!, transferId: ID!): PaymentApproval!
   beginTreasuryFundApproval(businessId: ID!, clientId: String!, sourceAccountId: ID, units: String!): PaymentApproval!
   beginTreasuryTransferApproval(businessId: ID!, clientId: String!, destinationAddress: String, kind: TreasuryTransferKind!, network: String, recipientTag: String, units: String!): PaymentApproval!
   beginViewOnlySession: Boolean!
   beginWithdrawal(planId: ID!): WithdrawalAuthorizationView!
   buildDelegate(input: BuildDelegateInput!): UnsignedDelegateView!
+  cancelAccountRecovery(approvalJson: String!, kitSignature: String): RecoveryView!
   cancelBusinessPrivacyTransition(businessId: ID!, transitionId: ID!): BusinessPrivacyTransitionView!
   cancelMoneyRequest(requestId: String!): String!
   cancelPaymentLink(checkoutId: String!): String!
@@ -959,14 +975,16 @@ type Mutation {
   cancelSavingsAdd(providerId: String!): Boolean!
   cancelSupportRecovery: SupportCaseView!
   cancelWithdrawal(id: ID!): Boolean!
+  changeAccountLimit(dailyLimit: String!): AccountChangeView!
   changeHandle(handle: String!): Me!
   chooseReceiveAccount(personalAccountId: ID!): ReceiveRoute!
   claimPendingPrivatePayment(paymentId: String, token: String): PendingPrivateClaim!
   completePersonalAccountDeletion(accountId: ID!): PersonalAccount!
   confirmBusinessStarknetDeposit(depositId: ID!, signature: [String!]!, txHash: String!): DepositInstructions!
   confirmPhone: Boolean!
+  confirmRecoveryVault(vaultId: String!): Boolean!
   confirmSecurityCode(code: String!): Boolean!
-  confirmSupportRecovery(newPublicKey: String!, token: String!): SupportRequestReceipt!
+  confirmSupportRecovery(newPublicKey: String!, passkey: FinishPasskeyRegistrationInput, token: String!): SupportRequestReceipt!
   confirmWithdrawal(input: ConfirmWithdrawalInput!): WithdrawalOrderResult!
   createAccount(input: CreateAccountInput!): Boolean!
   createBusiness(input: CreateBusinessInput!): BusinessMembershipView!
@@ -994,14 +1012,18 @@ type Mutation {
   executeStrk20Operation(operationId: ID!): Boolean!
   finishPasskeyRegistration(input: FinishPasskeyRegistrationInput!): AccountCall!
   finishPasskeySignIn(label: String, responseJson: String!): PasskeySignInGrant!
+  finishSavingsEarnMove(fromPublicKey: String!): Boolean!
   fundBusinessTreasury(approvalJson: String, businessId: ID!, clientId: String!, note: String, sourceAccountId: ID, units: String!): TreasuryTransfer!
   initiatePersonalAccountTransfer(input: InitiatePersonalTransferInput!): PersonalAccountTransfer!
   inviteEmployee(businessId: ID!, email: String!, name: String!): InvitationIssued!
   issueFinancialProof(approvalJson: String, input: FinancialProofInput!, reviewHash: String!): IssuedFinancialProof!
+  linkBrowser(label: String, responseJson: String!): Boolean!
   markNotificationRead(id: ID!): Boolean!
   markNotificationsRead(upToId: String!): Int!
   mergePrivateBalance(clientId: String!, invocation: InvocationInput!): PrivatePayment!
-  openSupportRecovery(newPublicKey: String!): SupportCaseView!
+  openAccountWithPasskey(input: FinishPasskeyRegistrationInput!): Boolean!
+  openRecoveryVault(approvalJson: String!, releaseJson: String!): OpenedVaultView!
+  openSupportRecovery(newPublicKey: String!, passkey: FinishPasskeyRegistrationInput): SupportCaseView!
   payCheckout(approvalJson: String, checkoutId: String!, sourceAccountId: String): CheckoutPayResult!
   payCheckoutWithWallet(checkoutId: String!, wallet: String!): CheckoutPayResult!
   payoutCommerceBalance(approvalJson: String, businessId: String!, clientId: String!, units: String!): CommercePayoutResult!
@@ -1011,6 +1033,8 @@ type Mutation {
   prepareNetworkDraw(input: PrepareNetworkDrawInput!): NetworkDrawChallengeView!
   preparePayroll(approveDays: Int, approverUids: [ID!], businessId: ID!, draft: PayrollDraftRevision, externalApproved: Boolean! = false, lines: [PayrollLineInput!], period: String!, prepareDays: Int, privacy: PrivacyMode, requiredApprovals: Int): PreparedPayroll!
   prepareRemoveDevice(approvalJson: String, publicKey: String!): AccountCall!
+  prepareSavingsEarnMove(input: PrepareSavingsEarnMoveInput!): SavingsEarnWithdrawalPreparedView
+  prepareSavingsEarnSwitch(input: PrepareSavingsEarnSwitchInput!): SavingsEarnWithdrawalPreparedView!
   prepareSavingsEarnWithdrawal(input: PrepareSavingsEarnWithdrawalInput!): SavingsEarnWithdrawalPreparedView!
   prepareSavingsOperation(input: SavingsOperationInput!): SavingsOperationView!
   prepareSavingsPasskeyMove(devicePublicKey: String!): SavingsPasskeyMoveView!
@@ -1041,9 +1065,11 @@ type Mutation {
   registerRecoveryKit(devicePublicKey: String!, deviceSignature: String!, kitPublicKey: String!): RecoveryKitStatus!
   registerSavingsEarnSigner(input: RegisterSavingsEarnSignerInput!): SavingsEarnSignerView!
   registerStarknetAccount(input: RegisterStarknetAccountInput!): StarknetAccountView!
+  removeAccountPasskey(publicKey: String!): AccountChangeView!
   removeEmployee(businessId: ID!, employeeId: ID!): Boolean!
   removePayrollSchedule(businessId: ID!, version: Int!): Boolean!
   renamePersonalAccount(input: RenamePersonalAccountInput!): PersonalAccount!
+  replaceSavingsEarnSigner(input: ReplaceSavingsEarnSignerInput!): SavingsEarnSignerView!
   reportCheckoutPayment(detail: String!, paymentId: String!, reason: String!): String!
   requestBusinessPrivacyTransition(input: RequestBusinessPrivacyTransitionInput!): BusinessPrivacyTransitionView!
   requestCosign(deviceSignature: String!, opId: String!): PreparedOp!
@@ -1060,6 +1086,7 @@ type Mutation {
   requoteCheckout(checkoutId: String!): PublicCheckoutView
   resendInvitation(businessId: ID!, employeeId: ID!): InvitationIssued!
   respondToMoneyRequest(decision: String!, requestId: String!): MoneyRequestView!
+  restoreSavingsKey(accountId: ID!, wrapIv: String!, wrappedKey: String!): Boolean!
   retryBusinessPrivacyTransition(businessId: ID!, transitionId: ID!): BusinessPrivacyTransitionView!
   retryDepositShielding(depositId: ID!): DepositInstructions!
   retryPersonalAccountTransfer(transferId: ID!): PersonalAccountTransfer!
@@ -1072,6 +1099,7 @@ type Mutation {
   savePersonalContact(input: PersonalContactInput!): PersonalContact!
   savePrivateKeyBackup(account: String!, credentialId: String!, iv: String!, wrappedSecret: String!): Boolean!
   saveRecipients(businessId: ID!, externalApproved: Boolean! = false, rows: [RecipientInput!]!): [ID!]!
+  saveRecoveryVault(guardianBoxJson: String!, items: [RecoveryItemInput!]!, statementJson: String!): Boolean!
   saveSavingsEarnKeyCopy(challenge: String!, input: SavingsEarnKeyCopyInput!, signature: String!): Boolean!
   saveSavingsKey(input: SavingsKeyInput!): Boolean!
   sendFromPersonalAccount(approvalJson: String, input: PersonalPaymentInput!): PersonalPaymentResult!
@@ -1079,17 +1107,20 @@ type Mutation {
   sendPrivatePayment(clientId: String!, invocation: InvocationInput!, requestId: String, requestProof: String, to: String!): PrivatePayment!
   sendSecurityCode: PhoneCode!
   sendVerificationEmail: Boolean!
+  setAccountRecoveryKey(publicKey: String!): AccountChangeView!
   setBusinessMemberRole(businessId: String!, handle: String!, role: String): [BusinessMemberView!]!
   setCompensation(businessId: ID!, employeeId: ID!, units: String!): Boolean!
   setPayrollApprovals(approvals: Int!, businessId: ID!): PayrollTerms!
   setPayrollScheduleState(businessId: ID!, state: ScheduleState!, version: Int!): PayrollSchedule!
   setSavingsBackgroundSync(enabled: Boolean!): Boolean!
+  setSavingsEarn(on: Boolean!): Boolean!
   setStrk20AutoShield(input: Strk20AutoShieldInput!): Boolean!
   setTreasury(account: String!, businessId: ID!): Boolean!
   settlePendingPrivatePayment(amountProof: String!, invocation: InvocationInput!, paymentId: String!): PrivatePayment!
   setupPrivateBalance(account: String!, spendingKey: String!, viewingKey: String!): PrivateSetup!
   signOutEverywhere: Boolean!
   simulateOffRamp(input: SimulateOffRampInput!): SimulatedOffRampView!
+  startAccountRecovery(input: FinishPasskeyRegistrationInput!, kitSignature: String!, nonce: String!): RecoveryView!
   startBusinessAddressDeposit(amount: String!, businessId: ID!, clientRequestId: ID!): DepositInstructions!
   startBusinessStarknetDeposit(amount: String!, businessId: ID!, clientRequestId: String, senderAddress: String!): DepositInstructions!
   startCheckoutWalletPayment(checkoutId: String!, origin: String!, refundAddress: String!): CheckoutWalletPayment!
@@ -1099,6 +1130,8 @@ type Mutation {
   startSavingsAdd(input: PrepareSavingsReturnInput!): Boolean!
   startSavingsReceiving(accountId: ID!): Boolean!
   submitAccountCall(callId: String!, signedDelegate: String!): AccountCall!
+  submitAccountChange(approvalJson: String!, callId: String!): AccountCall!
+  submitApprovedOp(approvalJson: String!, idempotencyKey: String!, opId: String!): SubmitResult!
   submitSavingsEarnWithdrawal(operationId: ID!, signedDataJson: String!): SavingsEarnWithdrawalSubmittedView!
   submitSavingsViewingKey(input: SavingsViewingKeyInput!): Boolean!
   submitSavingsWithdrawal(id: ID!, invocation: InvocationInput!): WithdrawalOrderResult!
@@ -1108,6 +1141,7 @@ type Mutation {
   submitStellarTrustline(envelope: String!): StellarWalletStatus!
   submitStrk20ViewingKey(input: Strk20ViewingKeyInput!): Boolean!
   unblockRequester(id: String!): Boolean!
+  unlinkBrowser(publicKey: String!): Boolean!
   unlockSavingsEarn(signedDataJson: String!): SavingsEarnUnlockView!
   updateCountry(input: UpdateCountryInput!): Me!
   verifyPhoneNumber(code: String!): Boolean!
@@ -1242,6 +1276,12 @@ type OpView {
   status: String!
   txHashes: [String!]!
   updatedAt: String!
+}
+
+type OpenedVaultView {
+  boxJson: String!
+  items: [RecoveryItemView!]!
+  statementJson: String!
 }
 
 type PasskeyRegistrationOptions {
@@ -1833,9 +1873,22 @@ input PrepareNetworkDrawInput {
   businessId: ID
 }
 
+input PrepareSavingsEarnMoveInput {
+  fromPublicKey: String!
+  place: String!
+  requestKey: ID!
+}
+
+input PrepareSavingsEarnSwitchInput {
+  amountUnits: String!
+  on: Boolean!
+  requestKey: ID!
+}
+
 input PrepareSavingsEarnWithdrawalInput {
   destinationAddress: String!
   destinationKey: String!
+  from: String! = "EARN"
   requestKey: ID!
   shareAmountUnits: String!
 }
@@ -1862,7 +1915,9 @@ input PrepareWithdrawalInput {
 
 type PreparedOp {
   accountId: String!
+  accountVersion: Int!
   amount: String!
+  approverIds: [String!]!
   argsBase64: String!
   deviceOpHash: String!
   expiresAtNs: String!
@@ -2055,6 +2110,7 @@ type Query {
   recoveryAlert(accountId: String!): RecoveryAlert!
   recoveryChallenge(newPublicKey: String!): RecoveryChallenge!
   recoveryKit: RecoveryKitStatus!
+  recoveryVault: RecoveryVaultView!
   remittanceCorridors: [RemittanceCorridor!]!
   requestContacts: [RequestContactView!]!
   sandboxCatalog: SandboxCatalog!
@@ -2066,6 +2122,7 @@ type Query {
   savingsBackgroundSync: [SavingsBackgroundSyncView!]!
   savingsBalance: SavingsBalanceView!
   savingsDelivery(businessId: ID!, limit: Int! = 25): SavingsDeliveryView!
+  savingsEarnPosition: SavingsEarnPositionView!
   savingsEarnSigner: SavingsEarnSignerView!
   savingsHistory(limit: Int! = 25): [SavingsActivityView!]!
   savingsPasskey: SavingsPasskeyView
@@ -2230,7 +2287,16 @@ input RecordStarknetDepositInput {
 
 type RecoveryAlert {
   executableAt: String
+  passkey: Boolean!
   pending: Boolean!
+}
+
+type RecoveryCancelRequest {
+  accountId: String!
+  approverIds: [String!]!
+  needsRecoveryWords: Boolean!
+  newPasskey: String!
+  nonce: String!
 }
 
 type RecoveryChallenge {
@@ -2238,10 +2304,58 @@ type RecoveryChallenge {
   messageBase64: String!
 }
 
+input RecoveryItemInput {
+  boxJson: String!
+  kind: String!
+  ref: String!
+}
+
+type RecoveryItemView {
+  boxJson: String!
+  kind: String!
+  ref: String!
+}
+
 type RecoveryKitStatus {
   active: Boolean!
   createdAt: String
   publicKey: String
+}
+
+type RecoveryPasskeyOptions {
+  accountId: String!
+  nonce: String!
+  optionsJson: String!
+  prfSalt: String!
+  recoveryWords: Boolean!
+}
+
+type RecoveryPasskeyView {
+  credentialId: String!
+  prfSalt: String!
+  publicKey: String!
+}
+
+type RecoverySavingsView {
+  accountAddress: String!
+  accountId: ID!
+  chainId: String!
+  keyId: String!
+}
+
+type RecoveryVaultView {
+  accountId: String
+  contactPhone: String
+  guardianBoxKey: String
+  needed: [String!]!
+  passkeys: [RecoveryPasskeyView!]!
+  pendingStatementJson: String
+  ready: Boolean!
+  required: Boolean!
+  restored: Boolean!
+  saved: [String!]!
+  savings: [RecoverySavingsView!]!
+  statementJson: String
 }
 
 type RecoveryView {
@@ -2273,7 +2387,7 @@ input RegisterProfileInput {
 
 input RegisterSavingsEarnSignerInput {
   challenge: String!
-  kitCopy: SavingsEarnKeyCopyInput!
+  kitCopy: SavingsEarnKeyCopyInput
   passkeyCopy: SavingsEarnKeyCopyInput!
   publicKey: String!
   signature: String!
@@ -2312,6 +2426,14 @@ type RemittanceMethod {
 input RenamePersonalAccountInput {
   accountId: ID!
   label: String!
+}
+
+input ReplaceSavingsEarnSignerInput {
+  challenge: String!
+  passkeyCopy: SavingsEarnKeyCopyInput!
+  previousSignature: String!
+  publicKey: String!
+  signature: String!
 }
 
 input RequestBusinessPrivacyTransitionInput {
@@ -2530,6 +2652,7 @@ type SavingsEarnChallengeView {
 input SavingsEarnDepositQuoteInput {
   amountUnits: String!
   dry: Boolean! = true
+  into: String! = "EARN"
   originKey: String!
   refundAddress: String!
   requestKey: ID
@@ -2566,6 +2689,15 @@ type SavingsEarnKeyCopyView {
   wrappedKey: String!
 }
 
+type SavingsEarnPositionView {
+  balanceUnits: String
+  decimals: Int!
+  earningShares: String
+  earningUnits: String
+  needsUnlock: Boolean!
+  on: Boolean!
+}
+
 type SavingsEarnReconciliationView {
   operationId: ID!
   reason: String
@@ -2577,8 +2709,10 @@ type SavingsEarnReconciliationView {
 
 type SavingsEarnSignerView {
   copies: [SavingsEarnKeyCopyView!]!
+  keysToEmpty: [String!]!
   publicKey: String
   registered: Boolean!
+  replaceKey: Boolean!
 }
 
 type SavingsEarnUnlockView {
@@ -2597,6 +2731,7 @@ type SavingsEarnWithdrawalPreparedView {
   operationId: ID!
   quoteDeadline: String!
   quotedOutUnits: String!
+  signedQuote: String!
   state: String!
 }
 
@@ -3053,30 +3188,37 @@ type SupportCaseView {
   caseId: ID!
   closedReason: String
   createdAt: String!
-  earliestAt: String!
   newPublicKey: String!
   status: String!
+  targetAt: String!
 }
 
 type SupportLinkView {
   expiresAt: String!
   firstName: String!
+  passkey: Boolean!
   uid: String!
+}
+
+type SupportPasskeyOptions {
+  accountId: String!
+  optionsJson: String!
+  prfSalt: String!
 }
 
 type SupportRequestReceipt {
   caseId: ID!
-  earliestAt: String!
   statusToken: String!
+  targetAt: String!
 }
 
 type SupportRequestStatus {
   activated: Boolean!
   closedReason: String
-  earliestAt: String!
   movesAt: String
   recoveryStatus: String
   status: String!
+  targetAt: String!
 }
 
 type TestMoney {

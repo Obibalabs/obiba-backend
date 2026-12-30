@@ -29,7 +29,7 @@ import { appError } from '../errors';
 import { AuditService } from '../infra/audit';
 import { PG_POOL, PRIVATE_BALANCES, REDIS } from '../infra/tokens';
 import { Approvals } from '../security/approvals';
-import { RateLimit, RequireFreshSession } from '../security/decorators';
+import { AddsMoney, RateLimit, RequireFreshSession } from '../security/decorators';
 import { identityOf, type ObibaRequest } from '../security/request';
 import { ONECLICK } from './deposits.resolver';
 import { AccountStatement, STATEMENT_ROWS, statementRange } from './statements.resolver';
@@ -349,6 +349,7 @@ export class PayrollResolver {
 
   @Mutation(() => TreasuryTransfer)
   @RateLimit('money')
+  @AddsMoney()
   async fundBusinessTreasury(
     @Context('req') req: ObibaRequest,
     @Args('businessId', { type: () => ID }) businessId: string,

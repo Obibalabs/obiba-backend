@@ -1,0 +1,67 @@
+{
+  "name": "@obiba/recovery-desk",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "start": "node dist/main.js",
+    "test": "jest --runInBand",
+    "typecheck": "tsc --noEmit"
+  },
+  "jest": {
+    "testEnvironment": "node",
+    "roots": [
+      "<rootDir>/test"
+    ],
+    "testTimeout": 180000,
+    "transform": {
+      "^.+\\.(ts|tsx|js|mjs)$": [
+        "ts-jest",
+        {
+          "tsconfig": {
+            "allowJs": true,
+            "esModuleInterop": true,
+            "experimentalDecorators": true,
+            "emitDecoratorMetadata": true
+          },
+          "diagnostics": {
+            "ignoreCodes": [
+              151001
+            ]
+          }
+        }
+      ]
+    },
+    "transformIgnorePatterns": [
+      "/node_modules/\\.pnpm/(?!(@noble\\+|@scure\\+|near-api-js@|jose@))"
+    ],
+    "moduleFileExtensions": [
+      "ts",
+      "js",
+      "mjs",
+      "json"
+    ],
+    "moduleNameMapper": {
+      "^@obiba/(domain|db|near|intents)$": "<rootDir>/../../packages/$1/src"
+    }
+  },
+  "dependencies": {
+    "@obiba/db": "workspace:*",
+    "@obiba/domain": "workspace:*",
+    "@obiba/near": "workspace:*",
+    "@obiba/starknet-service": "workspace:*",
+    "pg": "^8.23.1",
+    "pino": "^9.14.0",
+    "zod": "^4.6.6",
+    "@scure/base": "^1.2.6",
+    "starknet": "11.10.5"
+  },
+  "devDependencies": {
+    "@types/jest": "^30",
+    "@types/node": "^22",
+    "@types/pg": "^8",
+    "jest": "^30",
+    "ts-jest": "^29.4",
+    "typescript": "5.9.3"
+  }
+}

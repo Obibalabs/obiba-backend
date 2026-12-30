@@ -19,6 +19,7 @@ import { REDIS } from '../infra/tokens';
 const CHALLENGE_TTL_SECONDS = 300;
 const CEREMONY_TIMEOUT_MS = 120_000;
 const ALGORITHMS = [-7, -8, -257];
+const ACCOUNT_ALGORITHMS = [-7];
 const TRANSPORTS = new Set<AuthenticatorTransportFuture>(['ble', 'cable', 'hybrid', 'internal', 'nfc', 'smart-card', 'usb']);
 
 export type Ceremony = 'register' | 'signin' | 'approve';
@@ -60,6 +61,7 @@ export function newUserHandle(): string {
 export class WebAuthnService {
   readonly origin: string;
   readonly rpId: string;
+  private readonly algorithms: number[];
 
   constructor(
     @Inject(APP_CONFIG) config: AppConfig,
@@ -67,6 +69,7 @@ export class WebAuthnService {
   ) {
     this.origin = appOrigin(config);
     this.rpId = new URL(this.origin).hostname;
+    this.algorithms = config.PASSKEY_ACCOUNTS === 'on' ? ACCOUNT_ALGORITHMS : ALGORITHMS;
   }
 
   private key(ceremony: Ceremony, uid: string): string {
@@ -107,7 +110,7 @@ export class WebAuthnService {
       attestationType: 'none',
       excludeCredentials: exclude.map((c) => ({ id: c.credentialId, transports: toTransports(c.transports) })),
       authenticatorSelection: { residentKey: 'required', requireResidentKey: true, userVerification: 'required' },
-      supportedAlgorithmIDs: ALGORITHMS,
+      supportedAlgorithmIDs: this.algorithms,
     });
     await this.remember('register', uid, options.challenge, prfSalt);
     return options;
@@ -124,7 +127,7 @@ export class WebAuthnService {
         expectedOrigin: this.origin,
         expectedRPID: this.rpId,
         requireUserVerification: true,
-        supportedAlgorithmIDs: ALGORITHMS,
+        supportedAlgorithmIDs: this.algorithms,
       });
     } catch {
       throw appError('PASSKEY_REJECTED');

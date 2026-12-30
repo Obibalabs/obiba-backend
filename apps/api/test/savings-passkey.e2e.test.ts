@@ -160,7 +160,7 @@ const savingsPasskey = async (a: Seeded) =>
 function removal(uid: string, device: string) {
   const guardian = { deviceChange: jest.fn(async () => ({ ok: true, signature: 'G'.repeat(86) + '==', guardianNonce: '7' })) };
   const approvals = { verify: jest.fn(async () => true) };
-  const resolver = new PasskeysResolver(db.as.app, null as never, guardian as never, { record: async () => undefined } as never, approvals as never);
+  const resolver = new PasskeysResolver(db.as.app, null as never, guardian as never, { record: async () => undefined } as never, approvals as never, { PASSKEY_ACCOUNTS: 'off' } as never, {} as never);
   return { run: () => resolver.prepareRemoveDevice(req(uid), device, null), guardian, approvals };
 }
 

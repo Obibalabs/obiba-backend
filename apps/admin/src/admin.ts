@@ -6,7 +6,7 @@ import { KILL_SWITCHES, MAX_KILL_SWITCH_MINUTES, killSwitchKey, publishUserEvent
 
 export class AdminError extends Error {
   constructor(
-    readonly status: 400 | 404 | 409,
+    readonly status: 400 | 403 | 404 | 409 | 503,
     message: string,
   ) {
     super(message);

@@ -52,10 +52,13 @@ import { FIREBASE_APP, FirebaseIdTokenVerifier, IdTokenVerifier } from './securi
 import { RateLimitGuard, RateLimitService } from './security/rate-limit';
 import { KillSwitchGuard } from './security/kill-switch';
 import { Approvals } from './security/approvals';
+import { RecoveryPasskeys } from './security/recovery-passkey';
 import { WebAuthnService } from './security/webauthn';
 import { PASSPHRASES, openPersonalService } from '@obiba/confidential';
 import { PRIVATE_BALANCES } from './infra/tokens';
 import { PrivateBalanceResolver, PrivateBalances } from './modules/private-balance.resolver';
+import { RecoveryVaultResolver } from './modules/recovery-vault.resolver';
+import { FundingGuard } from './security/funding';
 import { PayrollResolver } from './modules/payroll.resolver';
 import { PersonalAccountsResolver } from './modules/personal-accounts.resolver';
 import { PersonalAccountsService } from './modules/personal-accounts.service';
@@ -116,6 +119,8 @@ export class AppModule {
       { provide: APP_GUARD, useClass: AuthGuard },
       { provide: APP_GUARD, useClass: RateLimitGuard },
       { provide: APP_GUARD, useClass: KillSwitchGuard },
+      { provide: APP_GUARD, useClass: FundingGuard },
+      RecoveryVaultResolver,
       AccountResolver,
       { provide: DEPOSIT_ROUTES, useFactory: () => buildDepositRoutes(config) },
       ReceiveResolver,
@@ -139,6 +144,7 @@ export class AppModule {
       DeviceCancelResolver,
       WebAuthnService,
       Approvals,
+      RecoveryPasskeys,
       SupportResolver,
       SignUpResolver,
       EmailActionsResolver,

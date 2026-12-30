@@ -15,7 +15,7 @@ import { APP_CONFIG, type AppConfig } from '../config';
 import { appError } from '../errors';
 import { AuditService } from '../infra/audit';
 import { PG_POOL, PRIVATE_BALANCES } from '../infra/tokens';
-import { RateLimit } from '../security/decorators';
+import { AddsMoney, RateLimit } from '../security/decorators';
 import { identityOf, type ObibaRequest } from '../security/request';
 import type { PrivateBalances } from './private-balance.resolver';
 import { NearConfidentialEarnProvider, type EarnKeyCopyInput } from './savings/near-confidential.provider';
@@ -252,6 +252,8 @@ export class SavingsEarnSignerView {
   @Field() registered!: boolean;
   @Field(() => String, { nullable: true }) publicKey!: string | null;
   @Field(() => [SavingsEarnKeyCopyView]) copies!: SavingsEarnKeyCopyView[];
+  @Field() replaceKey!: boolean;
+  @Field(() => [String]) keysToEmpty!: string[];
 }
 
 @ObjectType()
@@ -292,6 +294,7 @@ export class SavingsEarnWithdrawalPreparedView {
   @Field() quoteDeadline!: string;
   @Field() intentStandard!: string;
   @Field() intentPayload!: string;
+  @Field() signedQuote!: string;
 }
 
 @ObjectType()
@@ -327,7 +330,23 @@ export class RegisterSavingsEarnSignerInput {
   @Field() challenge!: string;
   @Field() signature!: string;
   @Field(() => SavingsEarnKeyCopyInput) passkeyCopy!: SavingsEarnKeyCopyInput;
-  @Field(() => SavingsEarnKeyCopyInput) kitCopy!: SavingsEarnKeyCopyInput;
+  @Field(() => SavingsEarnKeyCopyInput, { nullable: true }) kitCopy?: SavingsEarnKeyCopyInput | null;
+}
+
+@InputType()
+export class ReplaceSavingsEarnSignerInput {
+  @Field() publicKey!: string;
+  @Field() challenge!: string;
+  @Field() signature!: string;
+  @Field() previousSignature!: string;
+  @Field(() => SavingsEarnKeyCopyInput) passkeyCopy!: SavingsEarnKeyCopyInput;
+}
+
+@InputType()
+export class PrepareSavingsEarnMoveInput {
+  @Field() fromPublicKey!: string;
+  @Field() place!: string;
+  @Field(() => ID) requestKey!: string;
 }
 
 @InputType()
@@ -337,6 +356,24 @@ export class SavingsEarnDepositQuoteInput {
   @Field() refundAddress!: string;
   @Field({ defaultValue: true }) dry!: boolean;
   @Field(() => ID, { nullable: true }) requestKey?: string | null;
+  @Field({ defaultValue: 'EARN' }) into!: string;
+}
+
+@InputType()
+export class PrepareSavingsEarnSwitchInput {
+  @Field() on!: boolean;
+  @Field() amountUnits!: string;
+  @Field(() => ID) requestKey!: string;
+}
+
+@ObjectType()
+export class SavingsEarnPositionView {
+  @Field() on!: boolean;
+  @Field(() => Int) decimals!: number;
+  @Field(() => String, { nullable: true }) balanceUnits!: string | null;
+  @Field(() => String, { nullable: true }) earningUnits!: string | null;
+  @Field(() => String, { nullable: true }) earningShares!: string | null;
+  @Field() needsUnlock!: boolean;
 }
 
 @InputType()
@@ -345,6 +382,7 @@ export class PrepareSavingsEarnWithdrawalInput {
   @Field() shareAmountUnits!: string;
   @Field() destinationAddress!: string;
   @Field(() => ID) requestKey!: string;
+  @Field({ defaultValue: 'EARN' }) from!: string;
 }
 
 @Resolver()
@@ -788,10 +826,12 @@ export class SavingsResolver {
   @RateLimit('savings_read')
   async savingsEarnSigner(@Context('req') req: ObibaRequest): Promise<SavingsEarnSignerView> {
     const ctx = this.context(req);
-    const { signer, copies } = await this.guard(() => this.providers.nearEarn.readSignerRecord(ctx));
+    const { signer, copies, keys } = await this.guard(() => this.providers.nearEarn.readSignerRecord(ctx));
     return {
       registered: signer !== null,
       publicKey: signer?.publicKey ?? null,
+      replaceKey: keys.due,
+      keysToEmpty: keys.old.filter((o) => o.emptiedAt === null).map((o) => o.publicKey),
       copies: copies.map((copy) => ({
         copyId: copy.copyId,
         kind: copy.kind,
@@ -816,12 +856,13 @@ export class SavingsResolver {
 
   @Mutation(() => SavingsEarnSignerView)
   @RateLimit('money')
+  @AddsMoney('EARN')
   async registerSavingsEarnSigner(
     @Context('req') req: ObibaRequest,
     @Args('input') input: RegisterSavingsEarnSignerInput,
   ): Promise<SavingsEarnSignerView> {
     const ctx = this.context(req);
-    if (input.passkeyCopy.kind !== 'passkey' || input.kitCopy.kind !== 'kit') {
+    if (input.passkeyCopy.kind !== 'passkey' || (input.kitCopy && input.kitCopy.kind !== 'kit')) {
       throw appError('BAD_INPUT', 'kind');
     }
     await this.guard(() =>
@@ -837,14 +878,16 @@ export class SavingsResolver {
           wrapIv: input.passkeyCopy.wrapIv,
           ephemeralPub: null,
         },
-        kitCopy: {
-          copyId: input.kitCopy.copyId,
-          kind: 'kit',
-          refId: input.kitCopy.refId,
-          wrappedKey: input.kitCopy.wrappedKey,
-          wrapIv: input.kitCopy.wrapIv,
-          ephemeralPub: input.kitCopy.ephemeralPub ?? null,
-        },
+        kitCopy: input.kitCopy
+          ? {
+              copyId: input.kitCopy.copyId,
+              kind: 'kit',
+              refId: input.kitCopy.refId,
+              wrappedKey: input.kitCopy.wrappedKey,
+              wrapIv: input.kitCopy.wrapIv,
+              ephemeralPub: input.kitCopy.ephemeralPub ?? null,
+            }
+          : null,
       }),
     );
     await this.audit.record({ actor: ctx.uid, action: 'savings.earn.signer.register', outcome: 'ALLOWED' });
@@ -918,6 +961,7 @@ export class SavingsResolver {
 
   @Mutation(() => SavingsEarnDepositQuoteView)
   @RateLimit('money')
+  @AddsMoney('EARN')
   async quoteSavingsEarnDeposit(
     @Context('req') req: ObibaRequest,
     @Args('input') input: SavingsEarnDepositQuoteInput,
@@ -933,6 +977,7 @@ export class SavingsResolver {
         refundAddress: input.refundAddress.trim(),
         dry: input.dry,
         requestKey: input.requestKey ?? undefined,
+        into: this.earnPlace(input.into, 'into'),
       }),
     );
     if (!input.dry && quote.operationId) {
@@ -961,6 +1006,7 @@ export class SavingsResolver {
         shareAmountUnits: input.shareAmountUnits,
         destinationAddress: input.destinationAddress.trim(),
         requestKey: input.requestKey,
+        from: this.earnPlace(input.from, 'from'),
       }),
     );
     await this.audit.record({
@@ -1004,6 +1050,83 @@ export class SavingsResolver {
     return res.reconciled
       ? { reconciled: true, operationId: res.operationId, state: res.state, txRef: res.txRef, retryable: false, reason: res.reason ?? null }
       : { reconciled: false, operationId: res.operationId, state: null, txRef: null, retryable: res.retryable, reason: res.reason };
+  }
+
+  @Query(() => SavingsEarnPositionView)
+  @RateLimit('savings_read')
+  async savingsEarnPosition(@Context('req') req: ObibaRequest): Promise<SavingsEarnPositionView> {
+    const ctx = this.context(req);
+    return this.guard(() => this.providers.nearEarn.readPosition(ctx));
+  }
+
+  @Mutation(() => Boolean)
+  @RateLimit('savings_read')
+  async setSavingsEarn(@Context('req') req: ObibaRequest, @Args('on') on: boolean): Promise<boolean> {
+    const ctx = this.context(req);
+    const saved = await this.guard(() => this.providers.nearEarn.setEarnOn(ctx, on));
+    await this.audit.record({ actor: ctx.uid, action: on ? 'savings.earn.on' : 'savings.earn.off', outcome: 'ALLOWED' });
+    return saved;
+  }
+
+  @Mutation(() => SavingsEarnWithdrawalPreparedView)
+  @RateLimit('money')
+  async prepareSavingsEarnSwitch(
+    @Context('req') req: ObibaRequest,
+    @Args('input') input: PrepareSavingsEarnSwitchInput,
+  ): Promise<SavingsEarnWithdrawalPreparedView> {
+    const ctx = this.context(req);
+    if (!UNITS.test(input.amountUnits) || BigInt(input.amountUnits) <= 0n) throw appError('BAD_INPUT', 'amountUnits');
+    if (!UUID.test(input.requestKey)) throw appError('BAD_INPUT', 'requestKey');
+    const prepared = await this.guard(() => this.providers.nearEarn.prepareSwitch(ctx, input));
+    await this.audit.record({ actor: ctx.uid, action: 'savings.earn.switch.prepare', target: prepared.operationId, outcome: 'ALLOWED' });
+    return prepared;
+  }
+
+  @Mutation(() => SavingsEarnSignerView)
+  @RateLimit('savings_step')
+  async replaceSavingsEarnSigner(
+    @Context('req') req: ObibaRequest,
+    @Args('input') input: ReplaceSavingsEarnSignerInput,
+  ): Promise<SavingsEarnSignerView> {
+    const ctx = this.context(req);
+    await this.guard(() =>
+      this.providers.nearEarn.replaceSigner(ctx, {
+        publicKey: input.publicKey.trim(),
+        challenge: input.challenge,
+        signature: input.signature.trim(),
+        previousSignature: input.previousSignature.trim(),
+        passkeyCopy: this.earnKeyCopy(input.passkeyCopy),
+      }),
+    );
+    await this.audit.record({ actor: ctx.uid, action: 'savings.earn.signer.replace', outcome: 'ALLOWED' });
+    return this.savingsEarnSigner(req);
+  }
+
+  @Mutation(() => SavingsEarnWithdrawalPreparedView, { nullable: true })
+  @RateLimit('savings_step')
+  async prepareSavingsEarnMove(
+    @Context('req') req: ObibaRequest,
+    @Args('input') input: PrepareSavingsEarnMoveInput,
+  ): Promise<SavingsEarnWithdrawalPreparedView | null> {
+    const ctx = this.context(req);
+    if (!UUID.test(input.requestKey)) throw appError('BAD_INPUT', 'requestKey');
+    const prepared = await this.guard(() =>
+      this.providers.nearEarn.prepareMove(ctx, { fromPublicKey: input.fromPublicKey.trim(), place: this.earnPlace(input.place, 'place'), requestKey: input.requestKey }),
+    );
+    if (prepared) await this.audit.record({ actor: ctx.uid, action: 'savings.earn.move.prepare', target: prepared.operationId, outcome: 'ALLOWED' });
+    return prepared;
+  }
+
+  @Mutation(() => Boolean)
+  @RateLimit('savings_step')
+  async finishSavingsEarnMove(@Context('req') req: ObibaRequest, @Args('fromPublicKey') fromPublicKey: string): Promise<boolean> {
+    const ctx = this.context(req);
+    return this.guard(() => this.providers.nearEarn.finishMove(ctx, fromPublicKey.trim()));
+  }
+
+  private earnPlace(value: string, field: string): 'BALANCE' | 'EARN' {
+    if (value !== 'BALANCE' && value !== 'EARN') throw appError('BAD_INPUT', field);
+    return value;
   }
 
   private earnKeyCopy(input: SavingsEarnKeyCopyInput): EarnKeyCopyInput {

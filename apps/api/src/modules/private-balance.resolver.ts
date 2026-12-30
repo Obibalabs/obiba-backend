@@ -24,7 +24,7 @@ import {
 } from '../graphql/types';
 import { AuditService } from '../infra/audit';
 import { PG_POOL, PRIVATE_BALANCES } from '../infra/tokens';
-import { RateLimit } from '../security/decorators';
+import { AddsMoney, RateLimit } from '../security/decorators';
 import { identityOf, type ObibaRequest } from '../security/request';
 
 @Injectable()
@@ -92,6 +92,7 @@ export class PrivateBalanceResolver {
 
   @Mutation(() => PrivateAccount)
   @RateLimit('private_setup')
+  @AddsMoney('STELLAR')
   async registerPrivateBalance(@Context('req') req: ObibaRequest, @Args('invocation') invocation: InvocationInput): Promise<PrivateAccount> {
     return this.run(req, 'register', (p, caller) => p.register(caller, invocationOf(invocation)));
   }
@@ -165,6 +166,7 @@ export class PrivateBalanceResolver {
 
   @Mutation(() => TestMoney)
   @RateLimit('test_money')
+  @AddsMoney()
   async requestTestMoney(@Context('req') req: ObibaRequest): Promise<TestMoney> {
     const { uid } = identityOf(req);
     const mode = await withUserTx(this.pool, uid, async (c) => (await c.query<{ privacy_mode: string }>('select privacy_mode from identity.users where uid = $1', [uid])).rows[0]?.privacy_mode);

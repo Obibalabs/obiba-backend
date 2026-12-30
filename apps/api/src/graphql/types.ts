@@ -42,6 +42,8 @@ export class Me {
   @Field(() => String, { nullable: true }) handle!: string | null;
   @Field(() => String, { nullable: true }) accountName!: string | null;
   @Field() viewOnly!: boolean;
+  @Field() needsPasskey!: boolean;
+  @Field(() => Int) accountVersion!: number;
   @Field() pilotAllowed!: boolean;
   @Field() merchant!: boolean;
   @Field(() => String, { nullable: true }) accountId!: string | null;
@@ -242,6 +244,8 @@ export class PreparedOp {
   @Field() receiver!: string;
   @Field() amount!: string;
   @Field() expiresAtNs!: string;
+  @Field(() => Int) accountVersion!: number;
+  @Field(() => [String]) approverIds!: string[];
 }
 
 @ObjectType()

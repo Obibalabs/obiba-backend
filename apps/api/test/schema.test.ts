@@ -18,6 +18,7 @@ import { DeviceCancelResolver } from '../src/modules/device-cancel.resolver';
 import { PaymentsResolver } from '../src/modules/payments.resolver';
 import { PhoneCheckResolver } from '../src/modules/phone-check.resolver';
 import { RecoveryResolver } from '../src/modules/recovery.resolver';
+import { RecoveryVaultResolver } from '../src/modules/recovery-vault.resolver';
 import { SignUpResolver } from '../src/modules/signup.resolver';
 import { SupportResolver } from '../src/modules/support.resolver';
 import { SandboxResolver } from '../src/modules/sandbox.resolver';
@@ -42,6 +43,7 @@ const SCHEMA_FILE = join(__dirname, '..', 'schema.graphql');
 
 const RESOLVERS = [
   FinancialProofsResolver,
+  RecoveryVaultResolver,
   StatementsResolver,
   AccountResolver,
   ActivityResolver,

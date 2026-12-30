@@ -23,6 +23,7 @@ const MAX_BLOCK_WINDOW = 600n;
 export class RecoveryAlert {
   @Field() pending!: boolean;
   @Field(() => String, { nullable: true }) executableAt!: string | null;
+  @Field() passkey!: boolean;
 }
 
 @Resolver()
@@ -56,8 +57,9 @@ export class DeviceCancelResolver {
   @RateLimit('recovery_alert_ip')
   async recoveryAlert(@Args('accountId') raw: string): Promise<RecoveryAlert> {
     const policy = await this.policy(this.account(raw));
-    if (!policy.recovery) return { pending: false, executableAt: null };
-    return { pending: true, executableAt: new Date(Number(BigInt(policy.recovery.executable_at_ns) / 1_000_000n)).toISOString() };
+    const passkey = 'version' in policy && policy.version === 2;
+    if (!policy.recovery) return { pending: false, executableAt: null, passkey };
+    return { pending: true, executableAt: new Date(Number(BigInt(policy.recovery.executable_at_ns) / 1_000_000n)).toISOString(), passkey };
   }
 
   @Mutation(() => UnsignedDelegateView)

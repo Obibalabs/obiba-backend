@@ -19,7 +19,7 @@ import { APP_CONFIG, type AppConfig } from '../config';
 import { appError } from '../errors';
 import { AuditService } from '../infra/audit';
 import { PG_POOL } from '../infra/tokens';
-import { RateLimit } from '../security/decorators';
+import { AddsMoney, RateLimit } from '../security/decorators';
 import { classifyRecipient } from './recipients';
 import { identityOf, type ObibaRequest } from '../security/request';
 import { personalDepositAccount } from './incoming/starknet-accounts';
@@ -991,6 +991,7 @@ export class StarknetResolver {
 
   @Mutation(() => Boolean)
   @RateLimit('money')
+  @AddsMoney('SAVINGS')
   async startSavingsReceiving(
     @Context('req') req: ObibaRequest,
     @Args('accountId', { type: () => ID }) accountId: string,

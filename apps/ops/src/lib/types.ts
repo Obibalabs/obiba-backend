@@ -286,7 +286,7 @@ export interface SupportCaseRow {
   accountId: string;
   status: string;
   createdAt: string;
-  earliestAt?: string;
+  dueAt?: string;
 }
 
 export interface Incident {

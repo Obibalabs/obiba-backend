@@ -151,7 +151,7 @@ export const EMAIL_TEMPLATES: Record<string, { subject: string; body: (appOrigin
     subject: 'Obiba: restore your account on a new device',
     needsToken: true,
     body: (o, token) =>
-      `You asked to restore your Obiba account because you cannot receive codes on your phone number.\n\nOpen this link on the phone or computer you want to use from now on. It works once and expires in 30 minutes:\n${o}/recover?token=${token}\n\nOur support team will then call you before anything changes, and the move takes at least 5 days.\n\nIf you did not ask for this, ignore this email and change your password.`,
+      `You asked to restore your Obiba account because you cannot receive codes on your phone number.\n\nOpen this link on the phone or computer you want to use from now on. It works once and expires in 30 minutes:\n${o}/recover?token=${token}\n\nOur support team will then check that it is you. Most accounts are back within 24 hours.\n\nIf you did not ask for this, ignore this email and change your password.`,
   },
   SUPPORT_CASE_COMPLETED: {
     subject: 'Obiba: your account is restored',
@@ -163,11 +163,11 @@ export const EMAIL_TEMPLATES: Record<string, { subject: string; body: (appOrigin
   },
   RECOVERY_STARTED: {
     subject: 'Obiba: account recovery started',
-    body: (o) => `An account recovery has started on the NEAR blockchain. A new device will replace your current devices when the waiting period ends (24 hours, or 48 on older accounts) unless the recovery is cancelled.\n\n${CANCEL_HELP}\n\n${o}`,
+    body: (o) => `An account recovery has started on the NEAR blockchain. A new device will replace your current devices when the waiting period ends (12 hours, or 48 on older accounts) unless the recovery is cancelled.\n\n${CANCEL_HELP}\n\n${o}`,
   },
   RECOVERY_MIDWAY: {
-    subject: 'Obiba: account recovery completes within 12 hours',
-    body: (o) => `An account recovery for your Obiba account will complete within 12 hours.\n\n${CANCEL_HELP}\n\n${o}`,
+    subject: 'Obiba: account recovery completes within 6 hours',
+    body: (o) => `An account recovery for your Obiba account will complete within 6 hours.\n\n${CANCEL_HELP}\n\n${o}`,
   },
   RECOVERY_COMPLETED: {
     subject: 'Obiba: account recovery completed',
@@ -175,7 +175,7 @@ export const EMAIL_TEMPLATES: Record<string, { subject: string; body: (appOrigin
   },
   RECOVERY_CANCELLED: {
     subject: 'Obiba: account recovery cancelled',
-    body: (o) => `An account recovery for your Obiba account was cancelled from one of your devices. Nothing changed.\n\n${o}`,
+    body: (o) => `An account recovery for your Obiba account was cancelled. Nothing changed.\n\n${o}`,
   },
   RECOVERY_FAILED: {
     subject: 'Obiba: account recovery did not go through',
@@ -183,11 +183,15 @@ export const EMAIL_TEMPLATES: Record<string, { subject: string; body: (appOrigin
   },
   SUPPORT_CASE_OPENED: {
     subject: 'Obiba: support asked to restore your account',
-    body: (o) => `Someone signed in to your Obiba account and asked our support team to move it to a new device because they cannot receive texts on your number.\n\nOur team will call your registered number before anything happens, and no move can start for at least 48 hours, followed by a wait on the blockchain.\n\nIf this was not you, open Obiba on any phone where you are still signed in and cancel the request in Settings, then change your password.\n\n${o}`,
+    body: (o) => `Someone signed in to your Obiba account and asked our support team to move it to a new device because they cannot receive texts on your number.\n\nTwo people on our team check that it is you before anything happens. Most accounts are back within 24 hours.\n\nIf this was not you, use the stop link in our security email, or open Obiba on any phone where you are still signed in and cancel the request in Settings. Then change your password.\n\n${o}`,
   },
   SUPPORT_CASE_APPROVED: {
     subject: 'Obiba: support approved restoring your account',
-    body: (o) => `Our support team verified the request to move your Obiba account to a new device. The move will start once the 48 hour review period is over, followed by a wait on the blockchain.\n\n${CANCEL_HELP}\n\n${o}`,
+    body: (o) => `Two people on our team approved the request to move your Obiba account to a new device. The move is starting now and finishes after a waiting period (12 hours, or 48 on older accounts).\n\n${CANCEL_HELP}\n\n${o}`,
+  },
+  SUPPORT_CASE_ESCALATED: {
+    subject: 'Obiba: your recovery needs one more check',
+    body: (o) => `Our security team is taking a closer look at the request to restore your Obiba account. Nothing moves while they check. They will contact you if they need anything.\n\n${CANCEL_HELP}\n\n${o}`,
   },
   SUPPORT_CASE_REJECTED: {
     subject: 'Obiba: account restore request declined',

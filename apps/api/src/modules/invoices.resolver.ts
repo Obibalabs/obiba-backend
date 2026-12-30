@@ -10,7 +10,7 @@ import { CreatedInvoice, CreateInvoiceInput, InvoiceView, MerchantInvoice, Prepa
 import { AuditService } from '../infra/audit';
 import { InvoiceSigner } from '../infra/invoice-signer';
 import { PG_POOL } from '../infra/tokens';
-import { Public, RateLimit, RequireMerchant } from '../security/decorators';
+import { AddsMoney, Public, RateLimit, RequireMerchant } from '../security/decorators';
 import { KillSwitch } from '../security/kill-switch';
 import { identityOf, type ObibaRequest } from '../security/request';
 import { DepositOption, ONECLICK, depositOrigins, toDepositOption } from './deposits.resolver';
@@ -103,6 +103,7 @@ export class InvoicesResolver {
   @RequireMerchant()
   @RateLimit('invoice_create')
   @KillSwitch('invoices')
+  @AddsMoney()
   async createInvoice(@Context('req') req: ObibaRequest, @Args('input') input: CreateInvoiceInput): Promise<CreatedInvoice> {
     const { uid } = identityOf(req);
     const units = amount(input.amount, USDC_DECIMALS, UNCAPPED_USD);

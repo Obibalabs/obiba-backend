@@ -1,13 +1,15 @@
 import type { Pool, PoolClient } from 'pg';
 import { withTx } from '@obiba/db';
 import type { Logger } from 'pino';
-import { publishUserEvents, type EventPublisher } from '@obiba/domain';
-import { DEFAULT_RELAY_METHODS, RpcError, buildSignedTx, checkRelayable, decodeSignedDelegate, isFailure, neverIncluded, signedDelegateAction, type FinalTxStatus, type NearRpc, type NonceSource, type Signer, type StorageSponsor } from '@obiba/near';
+import { isObibaUserAccount, publishUserEvents, type EventPublisher } from '@obiba/domain';
+import { deskSetHash, type AccountChange } from '@obiba/domain';
+import { accountCallAction, type AccountCallV2, type AccountPolicyV2, DEFAULT_RELAY_METHODS, RpcError, buildSignedTx, checkRelayable, decodeSignedDelegate, isFailure, neverIncluded, signedDelegateAction, type FinalTxStatus, type NearRpc, type NonceSource, type RelayCheck, type Signer, type StorageSponsor } from '@obiba/near';
 import type { Budget } from './core';
 
 const DROPPED_MARGIN_BLOCKS = 100n;
 const UNSENT_SECONDS = 45;
 const ABANDONED_SECONDS = 360;
+const LOST_CHANGE_MS = 1_800_000;
 
 export interface CallConfig {
   relayerAccount: string;
@@ -58,19 +60,19 @@ export class AccountCallRunner {
 
   private async relay(callId: string, retried = false): Promise<'settled' | 'failed' | 'skipped'> {
     const call = (
-      await this.pool.query<{ uid: string; account_id: string; method: string; status: string; signed_delegate: string | null; tx_hash: string | null }>(
-        'select uid, account_id, method, status, signed_delegate, tx_hash from ops.account_calls where call_id = $1',
+      await this.pool.query<{ uid: string; account_id: string; method: string; status: string; signed_delegate: string | null; signed_call: AccountCallV2 | null; tx_hash: string | null; updated_at: Date }>(
+        'select uid, account_id, method, status, signed_delegate, signed_call, tx_hash, updated_at from ops.account_calls where call_id = $1',
         [callId],
       )
     ).rows[0];
-    if (!call || call.status !== 'SUBMITTED' || !call.signed_delegate) return 'skipped';
-    if (call.tx_hash) return this.recheck(callId, call.uid, call.tx_hash, call.signed_delegate);
-    const check = checkRelayable(call.signed_delegate, { accountSuffix: this.cfg.accountSuffix, allowedMethods: DEFAULT_RELAY_METHODS, maxGas: this.cfg.maxGas });
+    if (!call || call.status !== 'SUBMITTED' || (!call.signed_delegate && !call.signed_call)) return 'skipped';
+    if (call.tx_hash) return call.signed_call ? this.recheckChange(callId, { ...call, tx_hash: call.tx_hash, signed_call: call.signed_call }) : this.recheck(callId, call.uid, call.tx_hash, call.signed_delegate!);
+    const check = call.signed_call ? this.checkChange(call.account_id, call.signed_call) : checkRelayable(call.signed_delegate!, { accountSuffix: this.cfg.accountSuffix, allowedMethods: DEFAULT_RELAY_METHODS, maxGas: this.cfg.maxGas });
     if (!check.ok || check.sender !== call.account_id || check.method !== call.method) return this.finish(callId, call.uid, 'FAILED', check.ok ? 'mismatch' : check.reason);
     const day = new Date().toISOString().slice(0, 10);
     if (!(await this.budget.take(`relay:${call.uid}:${day}`, this.cfg.maxRelaysPerUserPerDay, 172_800))) return this.finish(callId, call.uid, 'FAILED', 'relay_budget');
     await this.sponsor.ensure(call.account_id, call.method);
-    const tx = await buildSignedTx(this.rpc, this.signer, this.nonces, this.cfg.relayerAccount, call.account_id, [signedDelegateAction(call.signed_delegate)]);
+    const tx = await buildSignedTx(this.rpc, this.signer, this.nonces, this.cfg.relayerAccount, call.account_id, [call.signed_call ? accountCallAction(call.signed_call) : signedDelegateAction(call.signed_delegate!)]);
     await this.pool.query('update ops.account_calls set tx_hash = $2, updated_at = now() where call_id = $1', [callId, tx.hash]);
     let status;
     try {
@@ -86,6 +88,23 @@ export class AccountCallRunner {
       throw err;
     }
     return this.resolve(callId, call.uid, status);
+  }
+
+  private checkChange(accountId: string, call: AccountCallV2): RelayCheck {
+    if (!isObibaUserAccount(accountId, this.cfg.accountSuffix.slice(1))) return { ok: false, reason: 'sender_not_obiba' };
+    return call.method === 'change' ? { ok: true, sender: accountId, method: call.method } : { ok: false, reason: 'method' };
+  }
+
+  private async recheckChange(callId: string, call: { uid: string; account_id: string; tx_hash: string; signed_call: AccountCallV2; updated_at: Date }): Promise<'settled' | 'failed'> {
+    try {
+      return await this.resolve(callId, call.uid, await this.rpc.txStatus(call.tx_hash, this.cfg.relayerAccount));
+    } catch (err) {
+      if (!(err instanceof RpcError) || !/UNKNOWN_TRANSACTION/.test(err.message)) throw err;
+      const policy = await this.rpc.view<AccountPolicyV2>(call.account_id, 'get_policy', {});
+      if (call.signed_call.method === 'change' && inEffect(policy, call.signed_call.args.change)) return this.finish(callId, call.uid, 'SETTLED');
+      if (Date.now() - new Date(call.updated_at).getTime() < LOST_CHANGE_MS) throw err;
+      return this.finish(callId, call.uid, 'FAILED', 'dropped');
+    }
   }
 
   private async recheck(callId: string, uid: string, txHash: string, signedDelegate: string): Promise<'settled' | 'failed'> {
@@ -111,8 +130,10 @@ export class AccountCallRunner {
         [callId, status, reason ?? null],
       );
       const call = r.rows[0];
-      if (call?.method === 'add_device') await settleDeviceAdd(c, uid, callId, call.args_b64, status === 'SETTLED');
-      if (call?.method === 'remove_device' && status === 'SETTLED') await settleDeviceRemove(c, uid, callId, call.args_b64);
+      const change = call?.method === 'change' ? (JSON.parse(Buffer.from(call.args_b64, 'base64').toString()) as { change: AccountChange }).change.type : null;
+      if (call?.method === 'add_device' || (call && change === 'add_passkey')) await settleDeviceAdd(c, uid, callId, call.args_b64, status === 'SETTLED');
+      if (call && (call.method === 'remove_device' || change === 'remove_passkey') && status === 'SETTLED') await settleDeviceRemove(c, uid, callId, call.args_b64);
+      if (change === 'set_recovery_key' && call && status === 'SETTLED') await settleRecoveryKey(c, uid, callId, call.args_b64);
       if (call?.method === 'cancel_recovery' && status === 'SETTLED') await settleDeviceCancel(c, uid, callId);
     });
     await publishUserEvents(this.publisher, [
@@ -121,6 +142,14 @@ export class AccountCallRunner {
     ]);
     return status === 'SETTLED' ? 'settled' : 'failed';
   }
+}
+
+function inEffect(policy: AccountPolicyV2, change: AccountChange): boolean {
+  if (change.type === 'add_passkey') return policy.passkeys.includes(change.passkey);
+  if (change.type === 'remove_passkey') return !policy.passkeys.includes(change.passkey);
+  if (change.type === 'set_recovery_key') return policy.recovery_key === change.public_key;
+  if (change.type === 'set_desks') return policy.desks === deskSetHash(change.public_keys);
+  return change.type === 'limits' && policy.daily_limit === change.daily_limit;
 }
 
 const DEVICE_ADDED_KINDS: Record<string, string> = { passkey_enroll: 'PASSKEY_ADDED', passkey_signin: 'DEVICE_ADDED', device_link: 'DEVICE_ADDED' };
@@ -138,6 +167,18 @@ async function notify(c: PoolClient, uid: string, kind: string, ref: string): Pr
 async function settleDeviceCancel(c: PoolClient, uid: string, callId: string): Promise<void> {
   const tracked = await c.query("select 1 from ops.recoveries where uid = $1 and status in ('SUBMITTED', 'PENDING_TIMELOCK', 'CANCEL_REQUESTED')", [uid]);
   if (!tracked.rowCount) await notify(c, uid, 'RECOVERY_CANCELLED', callId);
+}
+
+async function settleRecoveryKey(c: PoolClient, uid: string, callId: string, argsB64: string): Promise<void> {
+  const { change } = JSON.parse(Buffer.from(argsB64, 'base64').toString()) as { change: AccountChange };
+  if (change.type !== 'set_recovery_key' || change.public_key === null) return;
+  const replaced = await c.query("update identity.recovery_kits set status = 'replaced', replaced_at = now() where uid = $1 and status = 'active'", [uid]);
+  await c.query(
+    `insert into identity.recovery_kits(uid, public_key, status) values ($1, $2, 'active')
+     on conflict (public_key) do update set status = 'active', replaced_at = null, created_at = now() where recovery_kits.uid = excluded.uid`,
+    [uid, change.public_key],
+  );
+  await notify(c, uid, replaced.rowCount ? 'RECOVERY_KIT_REPLACED' : 'RECOVERY_KIT_CREATED', callId);
 }
 
 async function settleDeviceRemove(c: PoolClient, uid: string, callId: string, argsB64: string): Promise<void> {

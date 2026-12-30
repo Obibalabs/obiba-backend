@@ -1,6 +1,7 @@
 import { createHash, createPrivateKey, createPublicKey } from 'node:crypto';
 import { Writable } from 'node:stream';
 import { Test } from '@nestjs/testing';
+import { REDIS } from '../src/infra/tokens';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { GenericContainer, type StartedTestContainer } from 'testcontainers';
 import { serialize } from 'borsh';
@@ -15,7 +16,7 @@ import type { PrivateBalances } from '../src/modules/private-balance.resolver';
 import { GuardianClient } from '../src/infra/guardian-client';
 import { IdTokenVerifier, InvalidTokenError, type VerifiedIdentity } from '../src/security/identity';
 import { OtpBusy, OtpProvider, OtpUnavailable, type OtpCheck } from '../src/security/sms-otp';
-import { startDb, type Harness } from '../../../packages/db/test/harness';
+import { startDb, type Harness, nativeRedis } from '../../../packages/db/test/harness';
 
 export const INVOICE_SEED = '11'.repeat(32);
 
@@ -170,10 +171,11 @@ export function baseEnv(db: Harness, redis: StartedTestContainer, over: Record<s
   };
 }
 
+
 export async function startInfra(): Promise<{ db: Harness; redis: StartedTestContainer }> {
   const [db, redis] = await Promise.all([
     startDb(),
-    new GenericContainer('redis:7-alpine').withCommand(['redis-server', '--maxmemory-policy', 'noeviction']).withExposedPorts(6379).start(),
+    process.env.OBIBA_NATIVE_SERVICES ? nativeRedis() : new GenericContainer('redis:7-alpine').withCommand(['redis-server', '--maxmemory-policy', 'noeviction']).withExposedPorts(6379).start(),
   ]);
   return { db, redis };
 }
@@ -208,6 +210,8 @@ export async function startApp(db: Harness, redis: StartedTestContainer, over: R
   const app = moduleRef.createNestApplication<NestExpressApplication>({ bodyParser: false, bufferLogs: true });
   configureApp(app, config);
   await app.init();
+  const client = app.get<{ status: string }>(REDIS, { strict: false });
+  for (let i = 0; i < 200 && client.status !== 'ready'; i++) await new Promise((r) => setTimeout(r, 10));
   return {
     db,
     redis,

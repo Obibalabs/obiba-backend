@@ -1,13 +1,24 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { GoogleAuth } from 'google-auth-library';
+import type { PasskeyApproval, SealedBox, VaultRelease, VaultStatement } from '@obiba/domain';
 import { APP_CONFIG, type AppConfig } from '../config';
 
 export type CosignResponse = { ok: true; signature: string } | { ok: false; reason: string };
 
 export type RecoveryResponse = { ok: true; signature: string; guardianNonce: string } | { ok: false; reason: string };
 
+export type VaultOpenResponse = { ok: true; role: string; box: SealedBox } | { ok: false; reason: string };
+
 export abstract class GuardianClient {
+  async vaultCheck(_statement: VaultStatement, _box: SealedBox): Promise<boolean> {
+    throw new Error('guardian not configured');
+  }
+  async vaultOpen(_release: VaultRelease, _approval: PasskeyApproval): Promise<VaultOpenResponse> {
+    throw new Error('guardian not configured');
+  }
   abstract cosign(opId: string, deviceSignature: string, idToken: string): Promise<CosignResponse>;
+  abstract approvePayment(opId: string, approval: PasskeyApproval, idToken: string): Promise<CosignResponse>;
+  abstract approveChange(callId: string, approval: PasskeyApproval, idToken: string): Promise<CosignResponse>;
   abstract recovery(recoveryId: string, idToken: string, kitSignature: string | null): Promise<RecoveryResponse>;
   abstract deviceChange(callId: string, idToken: string): Promise<RecoveryResponse>;
 }
@@ -34,6 +45,18 @@ export class HttpGuardianClient extends GuardianClient {
     return this.auth.getIdTokenClient(this.config.GUARDIAN_AUDIENCE!);
   }
 
+  override async vaultCheck(statement: VaultStatement, box: SealedBox): Promise<boolean> {
+    if (!this.config.GUARDIAN_URL || !this.config.GUARDIAN_AUDIENCE) throw new Error('guardian not configured');
+    const client = await this.client();
+    return (await client.request<{ ok: boolean }>({ url: `${this.config.GUARDIAN_URL}/v1/vault-check`, method: 'POST', data: { statement, box }, timeout: 10_000 })).data.ok === true;
+  }
+
+  override async vaultOpen(release: VaultRelease, approval: PasskeyApproval): Promise<VaultOpenResponse> {
+    if (!this.config.GUARDIAN_URL || !this.config.GUARDIAN_AUDIENCE) throw new Error('guardian not configured');
+    const client = await this.client();
+    return (await client.request<VaultOpenResponse>({ url: `${this.config.GUARDIAN_URL}/v1/vault-open`, method: 'POST', data: { release, approval }, timeout: 10_000 })).data;
+  }
+
   async cosign(opId: string, deviceSignature: string, idToken: string): Promise<CosignResponse> {
     if (!this.config.GUARDIAN_URL || !this.config.GUARDIAN_AUDIENCE) throw new Error('guardian not configured');
     const client = await this.client();
@@ -41,6 +64,30 @@ export class HttpGuardianClient extends GuardianClient {
       url: `${this.config.GUARDIAN_URL}/v1/cosign`,
       method: 'POST',
       data: { op_id: opId, device_signature: deviceSignature, id_token: idToken },
+      timeout: 10_000,
+    });
+    return res.data;
+  }
+
+  async approvePayment(opId: string, approval: PasskeyApproval, idToken: string): Promise<CosignResponse> {
+    if (!this.config.GUARDIAN_URL || !this.config.GUARDIAN_AUDIENCE) throw new Error('guardian not configured');
+    const client = await this.client();
+    const res = await client.request<CosignResponse>({
+      url: `${this.config.GUARDIAN_URL}/v1/approve-payment`,
+      method: 'POST',
+      data: { op_id: opId, approval, id_token: idToken },
+      timeout: 10_000,
+    });
+    return res.data;
+  }
+
+  async approveChange(callId: string, approval: PasskeyApproval, idToken: string): Promise<CosignResponse> {
+    if (!this.config.GUARDIAN_URL || !this.config.GUARDIAN_AUDIENCE) throw new Error('guardian not configured');
+    const client = await this.client();
+    const res = await client.request<CosignResponse>({
+      url: `${this.config.GUARDIAN_URL}/v1/approve-change`,
+      method: 'POST',
+      data: { call_id: callId, approval, id_token: idToken },
       timeout: 10_000,
     });
     return res.data;

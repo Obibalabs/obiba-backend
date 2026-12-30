@@ -10,6 +10,10 @@ export const SKIP_RATE_LIMIT = 'obiba:skip-rate-limit';
 export const ALLOW_UNVERIFIED = 'obiba:allow-unverified';
 export const ALLOW_PENDING_SECOND_FACTOR = 'obiba:allow-pending-second-factor';
 
+export const ADDS_MONEY = 'obiba:adds-money';
+export type BackupKind = 'STELLAR' | 'SAVINGS' | 'EARN';
+
+export const AddsMoney = (kind: BackupKind | null = null) => SetMetadata(ADDS_MONEY, { kind });
 export const Public = () => SetMetadata(PUBLIC, true);
 export const AllowWithoutProfile = () => SetMetadata(WITHOUT_PROFILE, true);
 export const RequireStepUp = () => SetMetadata(STEP_UP, true);

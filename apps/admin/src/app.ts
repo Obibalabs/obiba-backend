@@ -19,6 +19,7 @@ import {
   Put,
   Query,
   Req,
+  ServiceUnavailableException,
   SetMetadata,
   UseGuards,
   type DynamicModule,
@@ -71,6 +72,8 @@ async function run<T>(fn: () => Promise<T>): Promise<T> {
   } catch (err) {
     if (err instanceof AdminError) {
       if (err.status === 400) throw new BadRequestException(err.message);
+      if (err.status === 403) throw new ForbiddenException(err.message);
+      if (err.status === 503) throw new ServiceUnavailableException(err.message);
       if (err.status === 404) throw new NotFoundException(err.message);
       throw new ConflictException(err.message);
     }
@@ -117,14 +120,26 @@ class SupportController {
   @Get()
   @Role('operator')
   list(@Query('status') status?: string) {
-    if (status !== undefined && !['open', 'SUBMITTED', 'REJECTED', 'CANCELLED'].includes(status)) throw new BadRequestException();
+    if (status !== undefined && !['open', 'ESCALATED', 'SUBMITTED', 'REJECTED', 'CANCELLED'].includes(status)) throw new BadRequestException();
     return this.support.list(status);
+  }
+
+  @Get('desk/me')
+  @Role('operator')
+  desk(@Req() req: StaffRequest) {
+    return this.support.desk(req.staff!.email);
+  }
+
+  @Get('log/check')
+  @Role('operator')
+  log() {
+    return run(() => this.support.log());
   }
 
   @Get(':id')
   @Role('operator')
-  get(@Param('id') id: string) {
-    return run(() => this.support.get(id));
+  get(@Req() req: StaffRequest, @Param('id') id: string) {
+    return run(() => this.support.get(id, req.staff!.email));
   }
 
   @Post(':id/verify')
@@ -135,10 +150,32 @@ class SupportController {
   }
 
   @Post(':id/approve')
-  @Role('admin')
+  @Role('operator')
   @HttpCode(200)
   approve(@Req() req: StaffRequest, @Param('id') id: string, @Body() body: { note?: unknown }) {
+    if (!this.support.deskOf(req.staff!.email) && req.staff!.role !== 'admin') throw new ForbiddenException();
     return run(() => this.support.approve(req.staff!.email, id, body?.note));
+  }
+
+  @Get(':id/page')
+  @Role('operator')
+  page(@Req() req: StaffRequest, @Param('id') id: string) {
+    return run(() => this.support.page(req.staff!.email, id));
+  }
+
+  @Post(':id/clear')
+  @Role('operator')
+  @HttpCode(200)
+  clear(@Req() req: StaffRequest, @Param('id') id: string, @Body() body: { note?: unknown }) {
+    if (!this.support.deskOf(req.staff!.email) && req.staff!.role !== 'admin') throw new ForbiddenException();
+    return run(() => this.support.clear(req.staff!.email, id, body?.note));
+  }
+
+  @Post(':id/escalate')
+  @Role('operator')
+  @HttpCode(200)
+  escalate(@Req() req: StaffRequest, @Param('id') id: string, @Body() body: { reason?: unknown }) {
+    return run(() => this.support.escalateByStaff(req.staff!.email, id, body?.reason));
   }
 
   @Post(':id/reject')

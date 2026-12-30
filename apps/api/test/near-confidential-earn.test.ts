@@ -7,6 +7,7 @@ import {
   MAX_QUOTE_DEADLINE_EXTENSION_MS,
   MAX_WITHDRAWAL_AUTH_WINDOW_MS,
   OneClickError,
+  PRIVATE_USDC_ASSET_ID,
   confidentialImtAssetId,
   defaultEarnInstrument,
   deriveEd25519SignerId,
@@ -28,6 +29,8 @@ import {
 import { SavingsProviders } from '../src/modules/savings.resolver';
 import { ConfidentialPayoutRouting } from '../src/modules/savings/routing';
 
+const LIVE_BALANCE_FILTER =
+  'imt:51e8f94d77b5e90dc9852ca6113771e11e8382ce69473a75e313e41665de7cbe:nep141:base-0x0bb69b79bc829e1cfcc34a740110886d98d2bd14.omft.near';
 const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 function b58Encode(bytes: Uint8Array): string {
   let num = 0n;
@@ -85,6 +88,10 @@ function makeSignedQuoteFactory() {
       return { ...unsigned, signature: `ed25519:${b58Encode(sigBytes)}` };
     },
   };
+}
+
+function signed(key: { publicKey: string; signText(text: string): string }, payload: string) {
+  return { standard: 'raw_ed25519', payload, public_key: key.publicKey, signature: key.signText(payload) };
 }
 
 function makeCtx(uid: string): SavingsContext {
@@ -162,6 +169,7 @@ function makeHarness(overrides: {
   enabled?: boolean;
   nowMs?: number;
   shares?: string;
+  cash?: string;
   vaultDisagree?: boolean;
   bscRpc?: BscReceiptRpc;
 } = {}) {
@@ -176,6 +184,8 @@ function makeHarness(overrides: {
   const quoteSigner = makeSignedQuoteFactory();
   const store = new InMemoryNearConfidentialEarnStore();
   const gt = defaultEarnInstrument();
+  let currentCash = overrides.cash ?? '0';
+  let lastBody: QuoteRequest | null = null;
   const calls = { quote: 0, generateIntent: 0, submitIntent: 0, status: 0, authenticate: 0, balances: 0 };
 
   const client: NearConfidentialClient = {
@@ -191,18 +201,23 @@ function makeHarness(overrides: {
         refreshExpiresIn: 604800,
       };
     },
-    async accountBalances() {
+    async accountBalances(_token: string, tokenIds?: readonly string[]) {
       calls.balances += 1;
       if (balancesBehavior === 'expired') {
         throw new OneClickError('Unauthorized', 'SESSION_EXPIRED');
       }
+      const matches = !tokenIds?.length || tokenIds.includes(LIVE_BALANCE_FILTER);
       return {
-        balances: [{ tokenId: gt.assetId, available: currentShares, source: 'private' }],
+        balances: [
+          ...(matches ? [{ tokenId: gt.assetId, available: currentShares, source: 'private' as const }] : []),
+          ...(!tokenIds?.length || tokenIds.includes(confidentialImtAssetId(PRIVATE_USDC_ASSET_ID)) ? [{ tokenId: PRIVATE_USDC_ASSET_ID, available: currentCash, source: 'private' as const }] : []),
+        ],
       };
     },
     async quote(body) {
       calls.quote += 1;
-      const isRedeem = body.originAsset === gt.assetId;
+      lastBody = body;
+      const isRedeem = body.depositType === 'CONFIDENTIAL_INTENTS';
       const deadline = isRedeem
         ? new Date(Date.parse(body.deadline) + MAX_QUOTE_DEADLINE_EXTENSION_MS).toISOString()
         : body.deadline;
@@ -228,7 +243,7 @@ function makeHarness(overrides: {
             intent: 'transfer',
             receiver_id: body.depositAddress,
             tokens: {
-              [confidentialImtAssetId(gt.assetId)]: '17697876644690414990237489',
+              [confidentialImtAssetId(lastBody!.originAsset)]: lastBody!.amount,
             },
           },
         ],
@@ -367,6 +382,10 @@ function makeHarness(overrides: {
     setShares(s: string) {
       currentShares = s;
     },
+    setCash(s: string) {
+      currentCash = s;
+    },
+    lastBody: () => lastBody!,
     setStatus(s: typeof statusPayload) {
       statusPayload = s;
     },
@@ -510,20 +529,11 @@ describe('NearConfidentialEarnProvider Stage 2 backend guarantees', () => {
     expect(route.unavailableReason).toBe('unsupported');
   });
 
-  it('refuses deposits without passkey and active Recovery Kit backup and blocks deleting last copy unless balance is verified zero with no unfinished ops', async () => {
+  it('takes deposits with only a passkey copy and blocks deleting last copy unless balance is verified zero with no unfinished ops', async () => {
     const h = makeHarness({ shares: '17697876644690414990237489' });
     const alice = await h.setupUser('uid-alice', 'kit-v1');
 
     h.store.setActiveRecoveryKit('uid-alice', 'kit-v2');
-    await expect(
-      h.provider.quoteEarnDeposit(alice.ctx, {
-        originKey: 'USDT_BSC',
-        amountUnits: '20000000000000000000',
-        refundAddress: '0x2222222222222222222222222222222222222222',
-        dry: true,
-      }),
-    ).rejects.toMatchObject({ code: 'ACCOUNT_NOT_READY' });
-
     await h.saveCopy(alice, {
       copyId: 'kit-copy-2',
       kind: 'kit',
@@ -846,7 +856,7 @@ describe('NearConfidentialEarnProvider Stage 2 backend guarantees', () => {
     const disabledHarness = makeHarness({ enabled: false, shares: '17697876644690414990237489' });
     await disabledHarness.store.createSignerWithCopies(
       'uid-existing',
-      { uid: 'uid-existing', publicKey: alice.key.publicKey, signerId: alice.key.signerId, createdAt: '2026-12-27T11:00:00.000Z' },
+      { uid: 'uid-existing', publicKey: alice.key.publicKey, signerId: alice.key.signerId, earnOn: false, emptyAt: null, createdAt: '2026-12-27T11:00:00.000Z' },
       [
         { uid: 'uid-existing', copyId: 'pk-1', kind: 'passkey', refId: 'c1', wrappedKey: 'ct', wrapIv: 'iv', ephemeralPub: null, createdAt: '2026-12-27T11:00:00.000Z' },
       ],
@@ -864,5 +874,98 @@ describe('NearConfidentialEarnProvider Stage 2 backend guarantees', () => {
       requestKey: '99999999-9999-4999-8999-999999999999',
     });
     expect(w.state).toBe('AWAITING_AUTHORIZATION');
+  });
+
+  describe('one private balance with Earn on or off', () => {
+    const SHARES = '17697876644690414990237489';
+    const WALLET = '0x2222222222222222222222222222222222222222';
+    const key = (n: number) => `${String(n).repeat(8)}-${String(n).repeat(4)}-4${String(n).repeat(3)}-8${String(n).repeat(3)}-${String(n).repeat(12)}`;
+
+    it('adds resting and earning money together and shows both parts', async () => {
+      const h = makeHarness({ shares: SHARES, cash: '7000000' });
+      const alice = await h.setupUser('uid-alice');
+      expect(await h.provider.readPosition(alice.ctx)).toMatchObject({ on: false, balanceUnits: null, needsUnlock: true });
+      await h.unlockUser(alice.ctx, alice.key);
+      const position = await h.provider.readPosition(alice.ctx);
+      expect(position).toMatchObject({ balanceUnits: '7000000', earningShares: SHARES, needsUnlock: false });
+      const balance = await h.provider.readBalance(alice.ctx, await h.provider.describeAccount(alice.ctx));
+      expect(balance.availableUnits).toBe((7000000n + BigInt(position.earningUnits!)).toString());
+    });
+
+    it('lands a deposit in the balance and confirms it from that token only', async () => {
+      const h = makeHarness({ shares: '0', cash: '0' });
+      const alice = await h.setupUser('uid-alice');
+      await h.unlockUser(alice.ctx, alice.key);
+      const q = await h.provider.quoteEarnDeposit(alice.ctx, { originKey: 'USDT_BSC', amountUnits: '20000000000000000000', refundAddress: WALLET, dry: false, requestKey: key(1), into: 'BALANCE' });
+      expect(h.lastBody()).toMatchObject({ destinationAsset: PRIVATE_USDC_ASSET_ID, recipientType: 'CONFIDENTIAL_INTENTS', recipient: alice.key.signerId });
+      h.setStatus({ status: 'SUCCESS' });
+      h.setShares(SHARES);
+      expect(await h.provider.reconcile(alice.ctx, q.operationId!)).toMatchObject({ reconciled: false });
+      h.setCash(SHARES);
+      expect(await h.provider.reconcile(alice.ctx, q.operationId!)).toMatchObject({ reconciled: true, state: 'CONFIRMED' });
+    });
+
+    it.each([[true, '20000000'], [false, SHARES]] as const)('moves money inside the same account when switched to %s', async (on, amountUnits) => {
+      const h = makeHarness({ shares: SHARES, cash: '20000000' });
+      const alice = await h.setupUser('uid-alice');
+      await h.unlockUser(alice.ctx, alice.key);
+      const prepared = await h.provider.prepareSwitch(alice.ctx, { on, amountUnits, requestKey: key(2) });
+      expect(prepared).toMatchObject({ destinationKey: on ? 'BALANCE' : 'EARN', destinationAddress: alice.key.signerId, amountIn: amountUnits });
+      expect(h.lastBody()).toMatchObject({ recipientType: 'CONFIDENTIAL_INTENTS', recipient: alice.key.signerId, refundTo: alice.key.signerId });
+      const sent = await h.provider.submitEarnWithdrawal(alice.ctx, prepared.operationId, signed(alice.key, prepared.intentPayload));
+      expect(sent.state).toBe('SUBMITTED');
+      h.setStatus({ status: 'SUCCESS' });
+      expect(await h.provider.reconcile(alice.ctx, prepared.operationId)).toMatchObject({ reconciled: true, state: 'CONFIRMED' });
+    });
+
+    it('returns money to the account when a move is refunded and replaces an unsigned one', async () => {
+      const h = makeHarness({ shares: SHARES, cash: '20000000' });
+      const alice = await h.setupUser('uid-alice');
+      await h.unlockUser(alice.ctx, alice.key);
+      const first = await h.provider.prepareSwitch(alice.ctx, { on: true, amountUnits: '20000000', requestKey: key(3) });
+      const second = await h.provider.prepareSwitch(alice.ctx, { on: true, amountUnits: '20000000', requestKey: key(4) });
+      await expect(h.provider.submitEarnWithdrawal(alice.ctx, first.operationId, signed(alice.key, first.intentPayload))).rejects.toMatchObject({ code: 'ILLEGAL_TRANSITION' });
+      await h.provider.submitEarnWithdrawal(alice.ctx, second.operationId, signed(alice.key, second.intentPayload));
+      h.setStatus({ status: 'REFUNDED' });
+      expect(await h.provider.reconcile(alice.ctx, second.operationId)).toMatchObject({ state: 'FAILED', reason: 'refunded' });
+    });
+
+    it('never reuses one request for the other pocket', async () => {
+      const h = makeHarness({ shares: SHARES, cash: '20000000' });
+      const alice = await h.setupUser('uid-alice');
+      await h.unlockUser(alice.ctx, alice.key);
+      const input = { destinationKey: 'USDT_BSC', shareAmountUnits: '20000000', destinationAddress: WALLET, requestKey: key(5) };
+      await h.provider.prepareEarnWithdrawal(alice.ctx, { ...input, from: 'BALANCE' });
+      expect(h.lastBody()).toMatchObject({ originAsset: PRIVATE_USDC_ASSET_ID, recipientType: 'DESTINATION_CHAIN', recipient: WALLET });
+      await expect(h.provider.prepareEarnWithdrawal(alice.ctx, { ...input, from: 'EARN' })).rejects.toMatchObject({ code: 'ILLEGAL_TRANSITION' });
+    });
+
+    it('can be turned off but not on while Earn is disabled, and never for a business', async () => {
+      const h = makeHarness({ enabled: false, shares: SHARES });
+      const alice = await h.setupUser('uid-alice').catch(() => null);
+      const ctx = alice?.ctx ?? makeCtx('uid-none');
+      await expect(h.provider.prepareSwitch(ctx, { on: true, amountUnits: '20000000', requestKey: key(6) })).rejects.toMatchObject({ code: 'PROVIDER_NOT_CONFIGURED' });
+      await expect(h.provider.setEarnOn(ctx, true)).rejects.toMatchObject({ code: 'PROVIDER_NOT_CONFIGURED' });
+      await expect(h.provider.prepareSwitch({ ...ctx, scope: 'BUSINESS', businessId: 'b1' }, { on: false, amountUnits: '1', requestKey: key(7) })).rejects.toBeTruthy();
+    });
+
+    it('remembers a verified empty account and forgets it when money appears', async () => {
+      const h = makeHarness({ shares: '0', cash: '0' });
+      const alice = await h.setupUser('uid-alice');
+      await h.unlockUser(alice.ctx, alice.key);
+      const read = async () => h.provider.readBalance(alice.ctx, await h.provider.describeAccount(alice.ctx));
+      await read();
+      expect((await h.store.getSigner('uid-alice'))!.emptyAt).not.toBeNull();
+      h.setCash('5000000');
+      await read();
+      expect((await h.store.getSigner('uid-alice'))!.emptyAt).toBeNull();
+    });
+
+    it('will not delete the last passkey copy while money is resting', async () => {
+      const h = makeHarness({ shares: '0', cash: '5000000' });
+      const alice = await h.setupUser('uid-alice');
+      await h.unlockUser(alice.ctx, alice.key);
+      await expect(h.deleteCopy(alice, 'pk-copy-1')).rejects.toMatchObject({ code: 'ILLEGAL_TRANSITION' });
+    });
   });
 });

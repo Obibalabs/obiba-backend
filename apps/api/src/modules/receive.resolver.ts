@@ -14,7 +14,7 @@ import { businessDepositScanner, depositScanner } from '@obiba/starknet-service'
 import { APP_CONFIG, type AppConfig } from '../config';
 import { appError } from '../errors';
 import { PG_POOL, PRIVATE_BALANCES } from '../infra/tokens';
-import { RateLimit } from '../security/decorators';
+import { AddsMoney, RateLimit } from '../security/decorators';
 import { identityOf, type ObibaRequest } from '../security/request';
 import { DEPOSIT_WATCH_SECONDS, RouteDepositSource, StarknetDepositSource, StellarWalletDepositSource } from './incoming/sources';
 import { personalDepositAccount } from './incoming/starknet-accounts';
@@ -236,6 +236,7 @@ export class ReceiveResolver {
 
   @Query(() => ReceiveOptions)
   @RateLimit('quote')
+  @AddsMoney()
   async receiveOptions(
     @Context('req') req: ObibaRequest,
     @Args('personalAccountId', { type: () => ID, nullable: true }) personalAccountId: string | null,
@@ -321,6 +322,7 @@ export class ReceiveResolver {
 
   @Mutation(() => ReceiveRoute)
   @RateLimit('quote')
+  @AddsMoney()
   async chooseReceiveAccount(
     @Context('req') req: ObibaRequest,
     @Args('personalAccountId', { type: () => ID }) personalAccountId: string,

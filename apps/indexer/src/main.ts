@@ -5,7 +5,7 @@ import { NestFactory } from '@nestjs/core';
 import { Worker, type ConnectionOptions } from 'bullmq';
 import Redis from 'ioredis';
 import pino from 'pino';
-import { createPool } from '@obiba/db';
+import { createPool, useNetwork } from '@obiba/db';
 import { INGEST_QUEUE, type IngestJob } from '@obiba/domain';
 import { FilteredBlockSource, NearRpc, NeardataSource, RpcBlockSource, type BlockSource } from '@obiba/near';
 import { loadIndexerConfig } from './config';
@@ -97,7 +97,9 @@ setInterval(() => {
 
 @Module({})
 class IndexerModule implements OnApplicationBootstrap, OnApplicationShutdown {
-  onApplicationBootstrap() {
+  async onApplicationBootstrap() {
+    const network = cfg.FACTORY_ACCOUNT.endsWith('.testnet') ? 'testnet' : cfg.FACTORY_ACCOUNT.endsWith('.near') ? 'mainnet' : null;
+    if (network) await useNetwork(pool, network);
     worker = new Worker(
       INGEST_QUEUE,
       async (job) => {

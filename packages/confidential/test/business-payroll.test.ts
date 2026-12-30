@@ -144,7 +144,7 @@ describe('payroll preparation and approval', () => {
     expect(prepared).toMatchObject({ payees: 2, notReady: [employees[KOFI]] });
     const asks = await outbox('PAYROLL_APPROVAL_REQUIRED');
     expect(asks.map((m) => [m.uid, m.data.payees, m.data.period])).toEqual([[CHECKER, 2, 'December 2026']]);
-    await expect(p.prepare(caller(MAKER), business, '2026-12')).rejects.toThrow('Everyone on this payroll is already paid for this date');
+    await expect(p.prepare(caller(MAKER), business, '2026-12')).rejects.toThrow('Everyone here is already on a payroll for this date');
     await expect(p.decide(caller(VIEWER), business, prepared.runId, 'APPROVED', prepared.instructionHash)).rejects.toThrow('You do not have permission to do this');
     await expect(p.decide(caller(MAKER), business, prepared.runId, 'APPROVED', prepared.instructionHash)).rejects.toThrow('Someone else must approve a payroll you prepared');
     await expect(p.decide(caller(CHECKER), business, prepared.runId, 'APPROVED', 'f'.repeat(64))).rejects.toThrow('This payroll changed. Review it again');

@@ -56,6 +56,12 @@ export interface BusinessMember {
   displayName: string;
 }
 
+export interface ApproverStanding {
+  uid: string;
+  held: boolean;
+  recoveredAt: number | null;
+}
+
 export interface TreasuryFundingStart {
   fundingId: string;
   uid: string;
@@ -83,6 +89,7 @@ export interface LiveDirectory {
   business(businessId: string): Promise<CanonicalBusiness | null>;
   access(businessId: string, uid: string): Promise<BusinessAccess | null>;
   members(businessId: string): Promise<BusinessMember[]>;
+  approverStanding(businessId: string, uids: string[]): Promise<ApproverStanding[]>;
   beginTreasuryFunding(input: TreasuryFundingStart): Promise<{ status: string; fundingId: string | null; state: string | null }>;
   completeTreasuryFunding(fundingId: string, transferId: string): Promise<string>;
   failTreasuryFunding(fundingId: string, reason: string): Promise<string>;
@@ -156,6 +163,10 @@ const toProfile = (r: ProfileRow): LiveProfile => ({ uid: r.uid, handle: r.handl
 export class PgLiveDirectory implements LiveDirectory {
   constructor(private readonly live: Pool) {}
 
+  async network(): Promise<string | null> {
+    return (await this.live.query<{ n: string | null }>('select bridge.network() as n')).rows[0]?.n ?? null;
+  }
+
   async profile(uid: string): Promise<LiveProfile | null> {
     const { rows } = await this.live.query<ProfileRow>('select $1::text as uid, handle, display_name, active from bridge.profile($1)', [uid]);
     return rows[0] ? toProfile(rows[0]) : null;
@@ -183,6 +194,14 @@ export class PgLiveDirectory implements LiveDirectory {
   async members(businessId: string): Promise<BusinessMember[]> {
     const { rows } = await this.live.query<{ uid: string; role: BusinessRole; display_name: string }>('select uid, role, display_name from bridge.business_members($1)', [businessId]);
     return rows.map((r) => ({ uid: r.uid, role: r.role, displayName: r.display_name }));
+  }
+
+  async approverStanding(businessId: string, uids: string[]): Promise<ApproverStanding[]> {
+    const { rows } = await this.live.query<{ uid: string; held: boolean; recovered_at: string | null }>(
+      'select uid, held, extract(epoch from recovered_at)::text as recovered_at from bridge.approver_standing($1, $2::text[])',
+      [businessId, uids],
+    );
+    return rows.map((r) => ({ uid: r.uid, held: r.held, recoveredAt: r.recovered_at === null ? null : Number(r.recovered_at) }));
   }
 
   async beginTreasuryFunding(i: TreasuryFundingStart): Promise<{ status: string; fundingId: string | null; state: string | null }> {

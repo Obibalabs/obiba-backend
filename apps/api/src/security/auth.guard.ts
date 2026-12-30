@@ -53,9 +53,12 @@ export class AuthGuard implements CanActivate {
     req.identity = identity;
 
     const rows = await withUserTx(this.pool, identity.uid, (c) =>
-      c.query<Profile>('select uid, status, pilot_allowed, merchant, phone_verified_at is not null as phone_verified from identity.users where uid = $1', [identity.uid]),
+      c.query<Profile & { recovered_at: Date | null }>('select uid, status, pilot_allowed, merchant, phone_verified_at is not null as phone_verified, ops.recovered_at(uid) as recovered_at from identity.users where uid = $1', [
+        identity.uid,
+      ]),
     );
     const profile = rows.rows[0];
+    if (profile?.recovered_at && identity.authTime * 1000 < profile.recovered_at.getTime()) throw appError('UNAUTHENTICATED');
     if (profile?.status === 'disabled') throw appError('ACCOUNT_DISABLED');
     if (!profile && !this.flag(WITHOUT_PROFILE, ctx) && !this.flag(PUBLIC, ctx)) throw appError('PROFILE_REQUIRED');
     req.profile = profile;

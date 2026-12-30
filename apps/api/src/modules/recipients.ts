@@ -34,20 +34,21 @@ export async function resolveRecipient(
   config: AppConfig,
   query: RecipientQuery,
 ): Promise<Recipient | null> {
+  const ready = async (account: string) => !config.RECOVERY_DESKS || (await c.query<{ ok: boolean }>('select ops.recovery_ready_account($1) as ok', [account])).rows[0]?.ok === true;
   if (query.by === 'handle' || query.by === 'phone') {
     const fn = query.by === 'handle' ? 'ops.resolve_recipient' : 'ops.resolve_recipient_by_phone';
     const r = await c.query<{ display_name: string; account_id: string }>(`select display_name, account_id from ${fn}($1)`, [query.value]);
     const row = r.rows[0];
     if (!row?.account_id) return null;
     const h = await c.query<{ handle: string | null }>('select handle from ops.resolve_recipient_by_account($1)', [row.account_id]);
-    return { kind: 'OBIBA', accountId: row.account_id, displayName: row.display_name, handle: h.rows[0]?.handle ?? null, canReceive: true, network: null };
+    return { kind: 'OBIBA', accountId: row.account_id, displayName: row.display_name, handle: h.rows[0]?.handle ?? null, canReceive: await ready(row.account_id), network: null };
   }
   const own = await c.query<{ display_name: string; account_id: string; handle: string | null; active: boolean }>(
     'select display_name, account_id, handle, active from ops.resolve_recipient_by_account($1)',
     [query.value],
   );
   const o = own.rows[0];
-  if (o) return { kind: 'OBIBA', accountId: o.account_id, displayName: o.display_name, handle: o.handle, canReceive: o.active, network: null };
+  if (o) return { kind: 'OBIBA', accountId: o.account_id, displayName: o.display_name, handle: o.handle, canReceive: o.active && (await ready(o.account_id)), network: null };
   if (query.value.endsWith(config.ACCOUNT_SUFFIX) || query.value === config.PAY_CONTRACT || query.value === config.USDC_CONTRACT) return null;
   let registered: boolean;
   try {

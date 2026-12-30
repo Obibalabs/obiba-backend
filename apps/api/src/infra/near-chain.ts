@@ -1,4 +1,6 @@
 import { Inject, Injectable } from '@nestjs/common';
+import { UNCAPPED_USD } from '@obiba/domain';
+import type { AccountPolicyV2 } from '@obiba/near';
 import { APP_CONFIG, type AppConfig } from '../config';
 
 export interface AccountPolicy {
@@ -16,12 +18,31 @@ export interface AccountPolicy {
   recovery: { new_key: string; executable_at_ns: string } | null;
 }
 
+export function readablePolicy(p: AccountPolicy | AccountPolicyV2): AccountPolicy {
+  if (!('version' in p) || p.version !== 2) return p as AccountPolicy;
+  return {
+    ...p,
+    invoice_payer_binding: true,
+    tokens: p.tokens.map((t) => ({ ...t, enabled: true })),
+    devices: [],
+    effective_daily_limit: p.daily_limit,
+    max_op_amount: p.max_op_amount ?? UNCAPPED_USD.toString(),
+    pending_limit: null,
+    recovery: p.recovery_at_ns === null ? null : { new_key: '', executable_at_ns: p.recovery_at_ns },
+  };
+}
+
 export class UnknownEntityError extends Error {}
 
 export abstract class NearChain {
   async supportsRestrictedInvoices(_accountId: string): Promise<boolean> { return false; }
   abstract finalBlockHeight(): Promise<bigint>;
   abstract policy(accountId: string): Promise<AccountPolicy>;
+  async passkeyPolicy(accountId: string): Promise<AccountPolicyV2> {
+    const policy = (await this.policy(accountId)) as unknown as AccountPolicyV2;
+    if (policy.version !== 2) throw new Error('unexpected account version');
+    return policy;
+  }
   abstract storageRegistered(token: string, accountId: string): Promise<boolean>;
   abstract accessKeyNonce(accountId: string, publicKey: string): Promise<bigint | null>;
   abstract tokenBalance(token: string, accountId: string): Promise<bigint>;
@@ -83,7 +104,7 @@ export class RpcNearChain extends NearChain {
   }
 
   async policy(accountId: string): Promise<AccountPolicy> {
-    return this.view<AccountPolicy>(accountId, 'get_policy', {});
+    return readablePolicy(await this.view<AccountPolicy | AccountPolicyV2>(accountId, 'get_policy', {}));
   }
 
   async accessKeyNonce(accountId: string, publicKey: string): Promise<bigint | null> {
@@ -108,11 +129,11 @@ export class RpcNearChain extends NearChain {
   }
 
   override async supportsRestrictedInvoices(accountId: string): Promise<boolean> {
-    const [config, policy] = await Promise.all([
+    const [config, policy]: [{ invoice_payer_binding?: boolean }, AccountPolicy & { version?: number }] = await Promise.all([
       this.view<{ invoice_payer_binding?: boolean }>(this.config.PAY_CONTRACT, 'get_config', {}),
       this.policy(accountId),
     ]);
-    return config.invoice_payer_binding === true && policy.invoice_payer_binding === true;
+    return config.invoice_payer_binding === true && (policy.invoice_payer_binding === true || policy.version === 2);
   }
 
   async storageRegistered(token: string, accountId: string): Promise<boolean> {

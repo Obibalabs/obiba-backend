@@ -38,7 +38,7 @@ const MESSAGES: Record<ErrorCode, string> = {
   INSUFFICIENT_FUNDS: 'Your available balance is too low.',
   SIGNED_OP_MISMATCH: 'The signed request does not match the prepared payment.',
   RECIPIENT_NOT_REGISTERED: 'This address cannot receive USDC yet.',
-  RECOVERY_SETUP_REQUIRED: 'Add a passkey or save your Recovery Kit before adding money.',
+  RECOVERY_SETUP_REQUIRED: 'Finish setting up account recovery before adding money.',
   EXPIRED: 'This request has expired. Start again.',
   VIEW_ONLY: 'This session is view-only. Sign in on your own device to make changes.',
   HUMAN_CHECK_FAILED: 'We could not confirm this request is from a person.',

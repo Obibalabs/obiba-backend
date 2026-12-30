@@ -13,6 +13,8 @@ import {
   StarknetAccountService,
   StarknetDepositTracking,
   StarknetPasskeyRotations,
+  StarknetRecoveryMoves,
+  type CouncilParties,
   StarknetPaymentOrchestrator,
   StarknetReconciler,
   StarknetSavingsReturns,
@@ -45,6 +47,7 @@ export interface StarknetLoopConfig {
   workerId: string;
   depositScanFromBlock?: number;
   provisioning?: { classHash: string; appOrigin: string; admission?: { address: string; sponsor: string } };
+  recovery?: CouncilParties;
 }
 
 export interface SettledDraw {
@@ -78,6 +81,7 @@ export class StarknetWorkerLoop {
   readonly reconciler: StarknetReconciler;
   readonly returns: StarknetSavingsReturns;
   readonly rotations: StarknetPasskeyRotations | null;
+  readonly recoveries: StarknetRecoveryMoves | null;
   private readonly assetAddress: string;
   private readonly chainId: string;
   private tickCount = 0;
@@ -121,12 +125,13 @@ export class StarknetWorkerLoop {
     this.provisioning = cfg.provisioning && provisioningSigner
       ? new StarknetAccountProvisioning(pool, this.store, this.accounts,
           new RpcStarknetClient(deployment.rpcUrl, provisioningSigner), deployment,
-          cfg.provisioning.classHash, cfg.provisioning.appOrigin, undefined, cfg.provisioning.admission)
+          cfg.provisioning.classHash, cfg.provisioning.appOrigin, undefined, cfg.provisioning.admission, cfg.recovery?.council)
       : null;
     this.relayer = new StarknetRelayerService(this.store, this.chain, deployment, cfg.workerId);
     this.deposits = new StarknetDepositTracking(pool, this.store, this.chain, deployment, cfg.depositScanFromBlock, undefined, onDepositSettled, onDepositDetected);
     this.returns = new StarknetSavingsReturns(pool, new StarknetPaymentOrchestrator(this.store, deployment), onSavingsSettled, onSavingsQueued);
     this.rotations = submitter ? new StarknetPasskeyRotations(pool, this.chain) : null;
+    this.recoveries = submitter && cfg.recovery ? new StarknetRecoveryMoves(pool, this.chain, cfg.recovery) : null;
     this.reconciler = new StarknetReconciler(this.store, this.chain, this.accounts, deployment);
     this.assetAddress = normalizeHex(deployment.asset.address);
     this.chainId = deployment.chainId;
@@ -349,6 +354,11 @@ export class StarknetWorkerLoop {
       this.log.error({ err }, 'savings passkey moves unavailable');
       return null;
     });
+    const recoveries = await this.recoveries?.run().catch((err: unknown) => {
+      this.log.warn({ err: err instanceof Error ? err.message : 'unknown' }, 'savings recovery failed');
+      return null;
+    });
+    if (recoveries && (recoveries.moved || recoveries.stopped || recoveries.retrying)) this.log.info(recoveries, 'savings recoveries');
     if (rotations && (rotations.moved || rotations.failed || rotations.retrying)) this.log.info(rotations, 'savings passkey moves');
     const relayerRes = await this.relayer.processBatch(20);
     const confirmRes = await this.reconciler.reconcileSubmittedOperations(30);

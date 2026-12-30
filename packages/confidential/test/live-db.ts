@@ -1,4 +1,5 @@
-import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql';
+import { nativePostgres, type Server } from '../../db/test/harness';
+import { PostgreSqlContainer } from '@testcontainers/postgresql';
 import { Client, Pool } from 'pg';
 import { migrate } from '@obiba/db';
 import { SCHEMA } from '../src/schema';
@@ -6,7 +7,7 @@ import { BUSINESS_SCHEMA } from '../src/business/schema';
 import { PERSONAL_SCHEMA } from '../src/personal/schema';
 
 export interface TwoDatabases {
-  container: StartedPostgreSqlContainer;
+  container: Server;
   liveAdmin: Pool;
   bridge: Pool;
   confidential: Pool;
@@ -14,7 +15,7 @@ export interface TwoDatabases {
 }
 
 export async function startTwoDatabases(): Promise<TwoDatabases> {
-  const container = await new PostgreSqlContainer('postgres:16').start();
+  const container = process.env.OBIBA_NATIVE_SERVICES ? await nativePostgres() : await new PostgreSqlContainer('postgres:16').start();
   const url = (user: string, password: string, db: string) => `postgres://${user}:${password}@${container.getHost()}:${container.getPort()}/${db}`;
   const root = new Client({ connectionString: container.getConnectionUri() });
   await root.connect();

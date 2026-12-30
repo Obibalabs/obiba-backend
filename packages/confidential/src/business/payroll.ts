@@ -669,6 +669,9 @@ export class Payroll {
     const { run, items, own, funded, requiredApprovals, approverUids } = await this.verifyPendingLocked(c, businessId, runId, approverUid, reviewedHash, auto);
     if (items.some((i) => i.recipient_kind === 'external_wallet') && (!run.public_confirmed || !publicConfirmed)) throw new BusinessError('INVALID_INPUT', 'Confirm the public payroll payouts');
     if (!auto) {
+      const given = await c.query('SELECT approver_uid AS uid, extract(epoch FROM approved_at)::float8 AS at FROM payroll_run_approvals WHERE run_id = $1', [runId]);
+      const { lapsed } = await this.team.approvals(c, businessId, given.rows);
+      if (lapsed.size) await c.query('DELETE FROM payroll_run_approvals WHERE run_id = $1 AND approver_uid = ANY($2::text[])', [runId, [...lapsed]]);
       const dup = await c.query('SELECT 1 FROM payroll_run_approvals WHERE run_id = $1 AND approver_uid = $2', [runId, approverUid]);
       if (dup.rowCount) throw new BusinessError('ALREADY_APPROVED', 'You already approved this payroll');
     }
@@ -756,6 +759,9 @@ export class Payroll {
       );
       if (approvals[0].total < Number(run.required_approvals)) return this.block(run, 'approval_invalid', 'warn');
     }
+    const standing = await this.approvalStanding(run);
+    if (standing === 'held') return 'skipped';
+    if (standing === 'lapsed') return this.block(run, 'approval_invalid', 'warn');
     if (run.funding === 'treasury') return this.executeTreasury(run);
     const client = await this.db.connect();
     let items: Item[];
@@ -828,6 +834,43 @@ export class Payroll {
       await this.alerts.fire({ rule: 'payroll_partially_submitted', severity: 'warn', summary: 'Part of an approved payroll is waiting to be sent', metrics: { submitted: submitted.length, batches: batches.length }, at: this.opts.now() });
     }
     return 'executing';
+  }
+
+  private async approvalStanding(run: Record<string, any>): Promise<'good' | 'held' | 'lapsed'> {
+    const { rows } = await this.db.query<{ uid: string; at: number }>(
+      `SELECT approver_uid AS uid, extract(epoch FROM approved_at)::float8 AS at FROM payroll_run_approvals WHERE run_id = $1
+       UNION SELECT decided_by, extract(epoch FROM decided_at)::float8 FROM payroll_runs WHERE id = $1`,
+      [run.id],
+    );
+    const { held, lapsed } = await this.team.approvals(this.db, run.business_id, rows);
+    if (lapsed.size) {
+      const recurring = await this.db.query("SELECT 1 FROM payroll_schedule_runs WHERE run_id = $1 AND outcome = 'approved'", [run.id]);
+      return recurring.rowCount ? 'held' : 'lapsed';
+    }
+    return held.size ? 'held' : 'good';
+  }
+
+  approvals(businessId: string, given: Array<{ uid: string; at: number }>): Promise<{ held: Set<string>; lapsed: Set<string> }> {
+    return this.team.approvals(this.db, businessId, given);
+  }
+
+  async lapseSchedule(businessId: string, uids: string[]): Promise<void> {
+    await this.team.tx(async (c) => {
+      const { rows } = await c.query(
+        `UPDATE payroll_schedules SET approved_hash = NULL, approved_by = NULL, approved_at = NULL, approved_public = false, version = version + 1
+          WHERE business_id = $1 AND approved_hash IS NOT NULL RETURNING business_id`,
+        [businessId],
+      );
+      if (!rows.length) return;
+      await c.query('DELETE FROM payroll_schedule_approvals WHERE business_id = $1 AND approver_uid = ANY($2::text[])', [businessId, uids]);
+      await this.cancelUnpaidScheduledLocked(c, businessId, null);
+      const auditId = await this.team.audit(c, businessId, null, 'schedule.approval_lapsed');
+      const name = ((await c.query('SELECT name FROM businesses WHERE id = $1', [businessId])).rows[0]?.name as string | undefined) ?? 'Your business';
+      const payees = Number((await c.query('SELECT count(*)::int AS n FROM payroll_schedule_lines WHERE business_id = $1', [businessId])).rows[0].n);
+      for (const uid of await this.team.recipients(c, businessId, PAYROLL_APPROVERS)) {
+        await queueEmail(c, emailJob('PAYROLL_APPROVAL_REQUIRED', { uid }, `confidential:schedule:${auditId}:lapsed:${uid}`, { businessName: name, runId: businessId, period: 'Recurring', payees }), this.opts.now());
+      }
+    });
   }
 
   private async block(run: Record<string, any>, reason: string, severity: 'page' | 'warn'): Promise<'blocked'> {
@@ -955,7 +998,7 @@ export class Payroll {
     );
   }
 
-  async cancelUnpaidScheduledLocked(c: PoolClient, businessId: string, actorUid: string): Promise<number> {
+  async cancelUnpaidScheduledLocked(c: PoolClient, businessId: string, actorUid: string | null): Promise<number> {
     const { rows } = await c.query(
       `SELECT r.id, r.business_id, r.funding, r.reserved_units::text AS reserved_units, to_char(sr.pay_date, 'YYYY-MM-DD') AS pay_date
          FROM payroll_schedule_runs sr

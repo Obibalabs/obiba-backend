@@ -85,7 +85,7 @@ export const CAPABILITY_LABEL: Record<string, string> = {
   'audit.read': 'Read the audit trail',
   'reports.export': 'Generate and export reports',
   'incidents.manage': 'Declare, acknowledge and resolve incidents',
-  'cases.approve': 'Approve restore cases verified by someone else',
+  'cases.approve': 'Approve restore cases (recovery desks use their own roster)',
   'accounts.restrict': 'Freeze and unfreeze accounts',
   'pilot.approve': 'Approve pilot access',
   'staff.read': 'View staff and access',

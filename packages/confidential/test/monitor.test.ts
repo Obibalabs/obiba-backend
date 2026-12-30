@@ -1,4 +1,5 @@
-import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql';
+import { nativePostgres, type Server as Database } from '../../db/test/harness';
+import { PostgreSqlContainer } from '@testcontainers/postgresql';
 import { Address, Keypair, StrKey, nativeToScVal } from '@stellar/stellar-sdk';
 import { Pool } from 'pg';
 import { MemorySink } from '../src/alerts';
@@ -20,11 +21,11 @@ const ID = nativeToScVal(Buffer.alloc(32, 8)).toXDR('base64');
 const symbol = (name: string) => nativeToScVal(name, { type: 'symbol' }).toXDR('base64');
 const address = (id: string) => Address.fromString(id).toScVal().toXDR('base64');
 
-let container: StartedPostgreSqlContainer;
+let container: Database;
 let db: Pool;
 
 beforeAll(async () => {
-  container = await new PostgreSqlContainer('postgres:16').start();
+  container = process.env.OBIBA_NATIVE_SERVICES ? await nativePostgres() : await new PostgreSqlContainer('postgres:16').start();
   db = new Pool({ connectionString: container.getConnectionUri() });
   await db.query(SCHEMA);
 });

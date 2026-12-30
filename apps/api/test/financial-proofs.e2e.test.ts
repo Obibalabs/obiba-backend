@@ -17,6 +17,7 @@ import { startTwoDatabases, type TwoDatabases } from '../../../packages/confiden
 import { AdminService } from '../../admin/src/admin';
 import { PrivateBalances } from '../src/modules/private-balance.resolver';
 import { startApp, token, type TestEnv } from './setup';
+import { nativeRedis } from '../../../packages/db/test/harness';
 import { SoftAuthenticator } from './webauthn-authenticator';
 
 const SEED = '22'.repeat(32);
@@ -126,7 +127,7 @@ async function shield(runId: string, offset: number) {
 }
 
 beforeAll(async () => {
-  [dbs, redis] = await Promise.all([startTwoDatabases(), new GenericContainer('redis:7-alpine').withExposedPorts(6379).start()]);
+  [dbs, redis] = await Promise.all([startTwoDatabases(), process.env.OBIBA_NATIVE_SERVICES ? nativeRedis() : new GenericContainer('redis:7-alpine').withExposedPorts(6379).start()]);
   await live("create role app_user login password 'app'");
   await live('grant obiba_app to app_user');
   await live("create role ops_user login password 'ops'");

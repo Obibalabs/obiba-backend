@@ -87,14 +87,23 @@ export class Approvals {
   async paymentOptions(req: ObibaRequest, bound: string): Promise<string | null> {
     const { uid } = identityOf(req);
     const options = await this.options(uid, bound);
-    if (options === null) this.requireFresh(req);
+    if (options === null) {
+      await this.requireNoPasskeyEver(uid);
+      this.requireFresh(req);
+    }
     return options;
   }
 
   async requirePayment(req: ObibaRequest, bound: string, approvalJson: string | null, action: string): Promise<void> {
     const { uid } = identityOf(req);
     if (await this.verify(req, uid, bound, approvalJson, action)) return;
+    await this.requireNoPasskeyEver(uid);
     this.requireFresh(req);
+  }
+
+  private async requireNoPasskeyEver(uid: string): Promise<void> {
+    const r = await withUserTx(this.pool, uid, (c) => c.query("select 1 from identity.passkeys where uid = $1 and status <> 'pending' limit 1", [uid]));
+    if (r.rowCount) throw appError('PASSKEY_REJECTED');
   }
 
   private requireFresh(req: ObibaRequest): void {

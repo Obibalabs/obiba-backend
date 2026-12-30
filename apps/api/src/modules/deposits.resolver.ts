@@ -43,7 +43,7 @@ import { APP_CONFIG, explorerTxUrl, type AppConfig } from '../config';
 import { appError } from '../errors';
 import { AuditService } from '../infra/audit';
 import { PG_POOL, PRIVATE_BALANCES, REDIS } from '../infra/tokens';
-import { Public, RateLimit } from '../security/decorators';
+import { AddsMoney, Public, RateLimit } from '../security/decorators';
 import { KillSwitch } from '../security/kill-switch';
 import { identityOf, type ObibaRequest } from '../security/request';
 import { DEPOSIT_WATCH_SECONDS } from './incoming/sources';
@@ -720,6 +720,7 @@ export class DepositsResolver {
   }
 
   @Query(() => DirectDeposit)
+  @AddsMoney()
   async directDeposit(@Context('req') req: ObibaRequest): Promise<DirectDeposit> {
     const { uid } = identityOf(req);
     const ctx = await this.accountContext(uid);
@@ -739,6 +740,7 @@ export class DepositsResolver {
   @Mutation(() => QuoteView)
   @RateLimit('quote')
   @KillSwitch('deposits')
+  @AddsMoney()
   async quoteDeposit(@Context('req') req: ObibaRequest, @Args('input') input: StartDepositInput): Promise<QuoteView> {
     const { uid } = identityOf(req);
     const { body, origin, destination, units } = await this.quoteBody(uid, input, true);
@@ -908,6 +910,7 @@ export class DepositsResolver {
   @Mutation(() => DepositInstructions)
   @RateLimit('quote')
   @KillSwitch('deposits')
+  @AddsMoney()
   async startDeposit(@Context('req') req: ObibaRequest, @Args('input') input: StartDepositInput): Promise<DepositInstructions> {
     const { uid } = identityOf(req);
     return this.openDeposit(uid, input, req.requestId, null);
@@ -1230,6 +1233,7 @@ export class DepositsResolver {
   @Mutation(() => DepositInstructions)
   @RateLimit('money', 'money_daily')
   @KillSwitch('deposits')
+  @AddsMoney()
   async startBusinessStarknetDeposit(
     @Context('req') req: ObibaRequest,
     @Args('businessId', { type: () => ID }) businessId: string,
@@ -1337,6 +1341,7 @@ export class DepositsResolver {
   @Mutation(() => DepositInstructions)
   @RateLimit('money', 'money_daily')
   @KillSwitch('deposits')
+  @AddsMoney()
   async startBusinessAddressDeposit(
     @Context('req') req: ObibaRequest,
     @Args('businessId', { type: () => ID }) businessId: string,
