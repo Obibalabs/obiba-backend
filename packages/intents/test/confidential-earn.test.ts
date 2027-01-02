@@ -62,7 +62,7 @@ function makeSignedQuote(req: QuoteRequest, quote: Record<string, string | numbe
 
 describe('BNB Chain origins, Earn catalog, and two-layer ERC-4626 valuation', () => {
   it('keeps old USDT_BSC signedAssetId accepted while defaulting to active USDT_BSC and without widening public origins', () => {
-    expect(validateOrigins(MAINNET_ORIGINS).length).toBe(7);
+    expect(validateOrigins(MAINNET_ORIGINS).length).toBe(10);
     const usdt = MAINNET_ORIGINS.find((o) => o.key === 'USDT_BSC')!;
     expect(usdt.assetId).toBe(BNB_USDT_ASSET_ID);
     expect(usdt.signedAssetIds).toContain(BNB_USDT_ASSET_ID);

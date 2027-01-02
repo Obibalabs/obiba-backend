@@ -1,22 +1,25 @@
 import { Inject, Logger, Optional } from '@nestjs/common';
+import type Redis from 'ioredis';
 import { Args, Context, Field, ID, Int, Mutation, ObjectType, Query, Resolver } from '@nestjs/graphql';
 import type { Pool, PoolClient } from 'pg';
 import { withUserTx } from '@obiba/db';
+import { WATCH_HOT_KEY, WATCH_HOT_MS } from '@obiba/domain';
 import {
   DepositRouteRegistry,
   IncomingDepositRegistry,
   STELLAR_PASSPHRASES,
   StellarMemoDepositAdapter,
   type DepositAccountKind,
+  originsFor,
   type IncomingDepositFeed,
 } from '@obiba/intents';
 import { businessDepositScanner, depositScanner } from '@obiba/starknet-service';
 import { APP_CONFIG, type AppConfig } from '../config';
 import { appError } from '../errors';
-import { PG_POOL, PRIVATE_BALANCES } from '../infra/tokens';
+import { PG_POOL, PRIVATE_BALANCES, REDIS } from '../infra/tokens';
 import { AddsMoney, RateLimit } from '../security/decorators';
 import { identityOf, type ObibaRequest } from '../security/request';
-import { DEPOSIT_WATCH_SECONDS, RouteDepositSource, StarknetDepositSource, StellarWalletDepositSource } from './incoming/sources';
+import { DEPOSIT_WATCH_SECONDS, NearDepositSource, QuotedDepositSource, nearDepositAccount, RouteDepositSource, StarknetDepositSource, StellarWalletDepositSource } from './incoming/sources';
 import { personalDepositAccount } from './incoming/starknet-accounts';
 import type { PrivateBalances } from './private-balance.resolver';
 import { StarknetBackendService } from './starknet.service';
@@ -137,6 +140,7 @@ export class ReceiveResolver {
     @Inject(DEPOSIT_ROUTES) private readonly routes: DepositRouteRegistry,
     private readonly starknet: StarknetBackendService,
     @Optional() @Inject(PRIVATE_BALANCES) privateBalances?: PrivateBalances | null,
+    @Optional() @Inject(REDIS) redis?: Redis | null,
   ) {
     const mainnet = config.NEAR_NETWORK === 'mainnet';
     const wallets = privateBalances?.service;
@@ -151,6 +155,39 @@ export class ReceiveResolver {
           mainnet ? { network: 'stellar', networkName: 'Stellar' } : { network: 'stellar-testnet', networkName: 'Stellar Testnet' },
         ),
       );
+    if (config.DEPOSIT_NETWORKS === 'mainnet') this.incoming.register(new QuotedDepositSource(pool, new Map(originsFor('mainnet').map((o) => [o.key, o]))));
+    if (mainnet) {
+      this.incoming.register(
+        new NearDepositSource(pool, { network: 'near', networkName: 'NEAR', ownSuffix: config.ACCOUNT_SUFFIX.startsWith('.') ? config.ACCOUNT_SUFFIX : `.${config.ACCOUNT_SUFFIX}` }, (uid) => {
+          void redis?.zadd(WATCH_HOT_KEY, Date.now() + WATCH_HOT_MS, uid).catch(() => undefined);
+        }),
+      );
+    }
+  }
+
+  private async nearRoute(c: PoolClient, personalAccountId: string, label: string): Promise<ReceiveRoute | null> {
+    if (this.config.NEAR_NETWORK !== 'mainnet') return null;
+    const address = await nearDepositAccount(c, personalAccountId);
+    if (!address) return null;
+    return {
+      routeId: null,
+      adapter: 'near_wallet',
+      chain: 'near',
+      network: 'near',
+      networkName: 'NEAR',
+      assetSymbol: 'USDC',
+      assetIssuer: null,
+      assetDecimals: 6,
+      attribution: 'DEDICATED_ADDRESS',
+      address,
+      memo: null,
+      memoType: null,
+      minAmount: '0',
+      available: true,
+      unavailableReason: null,
+      creditsAccountId: personalAccountId,
+      creditsAccountLabel: label,
+    };
   }
 
   private readonly incoming: IncomingDepositRegistry;
@@ -301,6 +338,8 @@ export class ReceiveResolver {
       }
 
       if (kind === 'PERSONAL') {
+        const near = await this.nearRoute(c, account, ctx.account_label);
+        if (near) routes.push(near);
         const starknet = await this.starknetRoute(c, uid);
         if (starknet) routes.push(starknet);
       } else {

@@ -8,7 +8,9 @@ import { AdminService } from './admin';
 import { AdminModule } from './app';
 import { loadAdminConfig } from './config';
 import { DevIapVerifier, GoogleIapVerifier } from './iap';
+import { FeesService } from './fees';
 import { OpsService } from './ops';
+import { SecurityService, type SecurityGuardian } from './security';
 import { HttpDesk } from './desks';
 import { FirebaseIdentityAdmin } from './identity';
 import { DevSupportGuardian, HttpSupportGuardian, SupportService, type RecoveryTeam, type SupportGuardian } from './support';
@@ -19,7 +21,7 @@ async function main() {
   if (cfg.NEAR_NETWORK) await useNetwork(pool, cfg.NEAR_NETWORK);
   const redis = new Redis(cfg.REDIS_URL, { maxRetriesPerRequest: 1, enableOfflineQueue: false });
   redis.on('error', () => process.stderr.write('redis connection error\n'));
-  const guardian: SupportGuardian | null = cfg.GUARDIAN_URL
+  const guardian: (SupportGuardian & SecurityGuardian) | null = cfg.GUARDIAN_URL
     ? cfg.GUARDIAN_DEV_TOKEN
       ? new DevSupportGuardian(cfg.GUARDIAN_URL, cfg.GUARDIAN_DEV_TOKEN)
       : cfg.GUARDIAN_AUDIENCE
@@ -46,7 +48,7 @@ async function main() {
     watchAccounts: cfg.WATCH_ACCOUNTS,
     staff: cfg.STAFF_ROLES,
   });
-  const app = await NestFactory.create<NestExpressApplication>(AdminModule.create(new AdminService(pool, redis), iap, cfg.STAFF_ROLES, support, { devStaff: devLogin ? [...cfg.STAFF_ROLES.keys()] : null }, ops), {
+  const app = await NestFactory.create<NestExpressApplication>(AdminModule.create(new AdminService(pool, redis), iap, cfg.STAFF_ROLES, support, { devStaff: devLogin ? [...cfg.STAFF_ROLES.keys()] : null }, ops, new SecurityService(pool, guardian), new FeesService(pool)), {
     logger: ['error', 'warn'],
     bodyParser: false,
   });

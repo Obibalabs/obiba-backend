@@ -9,11 +9,11 @@ import { TreasuryArrivals } from '../src/treasury-arrival';
 jest.setTimeout(120_000);
 
 const log = pino({ level: 'silent' });
-const TREASURY = 'treasury.obiba.near';
+const TREASURY = 'treasury.obibajk.near';
 const TOKEN = 'usdc.near';
 const TX = '7xV9q3Wn2Bf6Lk4Jp8Rt1Ys5Uh3Gd2Ce6Fa9Hb4Mm7N';
 const UID = 'uid-arrival-001';
-const ACCOUNT = 'u-arrival001.obiba.near';
+const ACCOUNT = 'u-arrival001.obibajk.near';
 const BUSINESS = 'a1'.repeat(12);
 const CHAIN_ID = 'c3'.repeat(16);
 const quote = JSON.stringify({ quoteRequest: { customRecipientMsg: `business:${CHAIN_ID}` } });

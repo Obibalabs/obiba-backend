@@ -7,6 +7,7 @@ import { Dialog, useToast } from '@/components/overlay';
 import { useSession } from '@/components/shell';
 import { DataTable } from '@/components/table';
 import { Amount, Banner, Button, Copyable, Empty, ExternalLink, Field, Freshness, KeyValues, LoadError, PageHeader, Panel, Skeleton, Status, TextArea, Time } from '@/components/ui';
+import { SecurityActionDialog, SecurityActions } from '@/features/security-actions';
 import { txColumns } from '@/features/tx-columns';
 import { api, ApiError, qs, useResource } from '@/lib/api';
 import { shortId } from '@/lib/format';
@@ -17,8 +18,8 @@ import type { CustomerDetail, Page, TxRow } from '@/lib/types';
 function Block({ title, children, action }: { title: string; children: ReactNode; action?: ReactNode }) {
   return (
     <Panel className="mb-6">
-      <div className="flex items-center justify-between border-b border-hairline px-5 py-3">
-        <h2 className="text-sm font-semibold text-ink">{title}</h2>
+      <div className="flex items-center justify-between pt-5 pb-1">
+        <h2 className="text-md font-semibold text-ink">{title}</h2>
         {action}
       </div>
       {children}
@@ -35,6 +36,7 @@ export default function CustomerPage() {
   const [revealed, setRevealed] = useState<{ email: string; phone: string; until: number } | null>(null);
   const [freezeOpen, setFreezeOpen] = useState(false);
   const [pilotOpen, setPilotOpen] = useState(false);
+  const [stopOpen, setStopOpen] = useState(false);
   const [now, setNow] = useState(0);
   const c = res.data;
 
@@ -85,16 +87,19 @@ export default function CustomerPage() {
             <Freshness observedAt={c.observedAt} refreshing={res.refreshing} onRefresh={res.refresh} />
             {can('pilot.approve') && !c.flags.pilot && <Button onClick={() => setPilotOpen(true)}>Approve pilot access</Button>}
             {can('accounts.restrict') && c.account && (c.account.status === 'active' || frozen) && (
+              <>
+              <Button onClick={() => setStopOpen(true)}>Stop pending changes</Button>
               <Button variant={frozen ? 'secondary' : 'danger'} onClick={() => setFreezeOpen(true)}>
                 {frozen ? 'Unfreeze account' : 'Freeze account'}
               </Button>
+              </>
             )}
           </>
         }
       />
 
       {c.restrictions.length > 0 && (
-        <Banner tone="caution" className="mb-6" title="Active restrictions and their actual effect">
+        <Banner tone="caution" className="mb-6" title="Restricted">
           <ul className="space-y-0.5">
             {c.restrictions.map((r) => (
               <li key={r.kind}>
@@ -105,24 +110,23 @@ export default function CustomerPage() {
         </Banner>
       )}
 
-      <div className="grid items-start gap-8 xl:grid-cols-[minmax(0,1fr)_360px]">
+      <div className="grid items-start gap-6 xl:grid-cols-[minmax(0,1fr)_340px]">
         <div className="min-w-0">
-          <Block title="Balances" action={<span className="text-xs text-muted">From the ledger, not the chain</span>}>
-            <div className="grid divide-y divide-hairline sm:grid-cols-3 sm:divide-x sm:divide-y-0">
+          <Block title="Balances">
+            <div className="grid divide-y divide-hairline sm:grid-cols-3 sm:gap-6 sm:divide-y-0">
               {[
-                { label: 'Posted', value: usdc?.posted, hint: 'Sum of posted journal entries' },
-                { label: 'Reserved', value: usdc?.held, hint: 'Active holds for pending operations' },
-                { label: 'Available', value: usdc?.available, hint: 'Posted minus reserved' },
+                { label: 'Posted', value: usdc?.posted },
+                { label: 'Reserved', value: usdc?.held },
+                { label: 'Available', value: usdc?.available },
               ].map((m) => (
-                <div key={m.label} className="px-5 py-4">
+                <div key={m.label} className="py-4">
                   <div className="text-sm text-muted">{m.label}</div>
-                  <div className="mt-1">{m.value === undefined ? <span className="text-lg text-subtle">No ledger account</span> : <Amount value={m.value} currency="USDC" size="xl" />}</div>
-                  <div className="mt-1 text-xs text-muted">{m.hint}</div>
+                  <div className="mt-1">{m.value === undefined ? <span className="text-lg text-subtle">None</span> : <Amount value={m.value} currency="USDC" size="xl" />}</div>
                 </div>
               ))}
             </div>
             {c.localBalances.length > 0 && (
-              <div className="border-t border-hairline px-5 py-3 text-sm text-ink-3">
+              <div className="border-t border-hairline py-3 text-sm text-ink-3">
                 Pilot ledger balance{' '}
                 {c.localBalances.map((b) => (
                   <Amount key={b.currency} value={b.available} currency={b.currency} className="font-medium" />
@@ -131,7 +135,7 @@ export default function CustomerPage() {
               </div>
             )}
             {c.account?.lastReconciliation && (
-              <div className="border-t border-hairline px-5 py-3 text-sm text-muted">
+              <div className="border-t border-hairline py-3 text-sm text-muted">
                 Last chain reconciliation{' '}
                 <Status tone={c.account.lastReconciliation.matched ? 'positive' : 'critical'}>{c.account.lastReconciliation.matched ? 'matched' : 'did not match'}</Status> · <Time iso={c.account.lastReconciliation.checkedAt} relative />
               </div>
@@ -140,33 +144,33 @@ export default function CustomerPage() {
 
           <div className="mb-6">
             <div className="mb-3 flex items-end justify-between">
-              <h2 className="text-md font-semibold text-ink">Transactions</h2>
+              <h2 className="text-md font-semibold text-ink">Payments</h2>
               <Link href={`/transactions?uid=${encodeURIComponent(c.uid)}`} className="text-sm text-brand-ink hover:underline">
-                View all with filters
+                View all
               </Link>
             </div>
             <DataTable
               caption="Customer transactions"
-              columns={txColumns.filter((col) => ['created', 'type', 'counterparty', 'amount', 'status'].includes(col.key)).map((col) => ({ ...col, hideable: false }))}
+              columns={txColumns.filter((col) => ['created', 'counterparty', 'amount', 'status'].includes(col.key)).map((col) => ({ ...col, hideable: false }))}
               rows={tx.data?.rows ?? null}
               rowKey={(r) => `${r.type}:${r.id}`}
               rowHref={(r) => `/transactions/${r.type}/${encodeURIComponent(r.id)}`}
               loading={tx.loading}
               error={tx.error}
               onRetry={tx.refresh}
-              minWidth={640}
-              empty={<Empty title="No transactions">This customer has no recorded operations.</Empty>}
+              minWidth={500}
+              empty={<Empty title="No payments" />}
             />
           </div>
 
-          <Block title="Cases and recoveries">
+          <Block title="Account restores">
             {c.cases.length + c.recoveries.length === 0 ? (
-              <Empty title="No cases or recoveries" className="py-8" />
+              <Empty title="None" className="py-8" />
             ) : (
               <ul className="divide-y divide-hairline">
                 {c.cases.map((k) => (
                   <li key={k.id}>
-                    <Link href={`/cases?tab=restores&case=${k.id}`} className="flex items-center justify-between gap-4 px-5 py-3 hover:bg-hover">
+                    <Link href={`/cases?tab=restores&case=${k.id}`} className="flex items-center justify-between gap-4 py-3 hover:bg-hover">
                       <div>
                         <div className="text-sm font-medium text-ink">{k.kind}</div>
                         <div className="text-xs text-muted">
@@ -179,7 +183,7 @@ export default function CustomerPage() {
                   </li>
                 ))}
                 {c.recoveries.map((r) => (
-                  <li key={r.id} className="flex items-center justify-between gap-4 px-5 py-3">
+                  <li key={r.id} className="flex items-center justify-between gap-4 py-3">
                     <div>
                       <div className="text-sm font-medium text-ink">Recovery by {r.method.toLowerCase()}</div>
                       <div className="text-xs text-muted">
@@ -194,13 +198,13 @@ export default function CustomerPage() {
             )}
           </Block>
 
-          <Block title="Device keys" action={<span className="text-xs text-muted">Public keys only</span>}>
+          <Block title="Devices">
             {c.devices.length === 0 ? (
               <Empty title="No devices registered" className="py-8" />
             ) : (
               <ul className="divide-y divide-hairline">
                 {c.devices.map((d) => (
-                  <li key={d.publicKey} className="flex items-center justify-between gap-4 px-5 py-3">
+                  <li key={d.publicKey} className="flex items-center justify-between gap-4 py-3">
                     <div className="min-w-0">
                       <Copyable value={d.publicKey} display={shortId(d.publicKey, 16, 6)} />
                       <div className="text-xs text-muted">
@@ -218,8 +222,8 @@ export default function CustomerPage() {
 
         <aside className="space-y-6 xl:sticky xl:top-20">
           <Panel>
-            <div className="flex items-center justify-between border-b border-hairline px-5 py-3">
-              <h2 className="text-sm font-semibold text-ink">Contact</h2>
+            <div className="flex items-center justify-between pt-5 pb-1">
+              <h2 className="text-md font-semibold text-ink">Contact</h2>
               {revealed ? (
                 <span className="tnum text-xs text-caution">Visible for {Math.max(0, Math.ceil((revealed.until - now) / 1000))}s</span>
               ) : (
@@ -230,7 +234,7 @@ export default function CustomerPage() {
                 )
               )}
             </div>
-            <div className="px-5 py-2">
+            <div className="py-2">
               <KeyValues
                 rows={[
                   { label: 'Email', value: <span className={revealed ? 'font-medium text-ink' : 'tnum'}>{revealed?.email ?? c.email}</span> },
@@ -242,13 +246,13 @@ export default function CustomerPage() {
           </Panel>
 
           <Panel>
-            <div className="border-b border-hairline px-5 py-3 text-sm font-semibold text-ink">Verification</div>
-            <div className="px-5 py-2">
+            <div className="pt-5 text-md font-semibold text-ink">Verification</div>
+            <div className="py-2">
               <KeyValues
                 rows={[
-                  { label: 'Email', value: c.verification.email },
-                  { label: 'Phone', value: c.verification.phone },
-                  { label: 'Financial identity', value: c.verification.identity },
+                  { label: 'Email', value: /^verified/i.test(c.verification.email) ? 'Confirmed' : c.verification.email },
+                  { label: 'Phone', value: /^verified/i.test(c.verification.phone) ? 'Confirmed' : /^not verified/i.test(c.verification.phone) ? 'Not confirmed' : c.verification.phone },
+                  { label: 'ID check', value: /not performed/.test(c.verification.identity) ? 'Not done' : c.verification.identity },
                   { label: 'Recovery kit', value: c.verification.recoveryKit },
                 ]}
               />
@@ -256,15 +260,14 @@ export default function CustomerPage() {
           </Panel>
 
           <Panel>
-            <div className="border-b border-hairline px-5 py-3 text-sm font-semibold text-ink">Account and custody</div>
-            <div className="px-5 py-2">
+            <div className="pt-5 text-md font-semibold text-ink">Account</div>
+            <div className="py-2">
               {c.account ? (
                 <KeyValues
                   rows={[
-                    { label: 'NEAR account', value: <ExternalLink href={explorerAccount(session.network, c.account.id)}><span className="break-all">{c.account.id}</span></ExternalLink> },
+                    { label: 'Name', value: <ExternalLink href={explorerAccount(session.network, c.account.id)}><span className="break-all">{c.account.id}</span></ExternalLink> },
                     { label: 'Status', value: <Status tone={c.account.status === 'active' ? 'positive' : 'critical'}>{statusLabel(c.account.status)}</Status> },
-                    { label: 'Custody', value: c.account.custody },
-                    { label: 'Created', value: <Time iso={c.account.createdAt} /> },
+                    { label: 'Created', value: <Time iso={c.account.createdAt} short /> },
                   ]}
                 />
               ) : (
@@ -274,8 +277,8 @@ export default function CustomerPage() {
           </Panel>
 
           <Panel>
-            <div className="border-b border-hairline px-5 py-3 text-sm font-semibold text-ink">Access</div>
-            <div className="px-5 py-2">
+            <div className="pt-5 text-md font-semibold text-ink">Access</div>
+            <div className="py-2">
               <KeyValues
                 rows={[
                   { label: 'Profile', value: statusLabel(c.status) },
@@ -286,7 +289,7 @@ export default function CustomerPage() {
               />
             </div>
           </Panel>
-          <p className="text-xs text-muted">Staff cannot view or set passwords, sign in as the customer, or move customer funds. Account access recovery runs through the restore case workflow.</p>
+          {c.account && <SecurityActions accountId={c.account.id} />}
         </aside>
       </div>
 
@@ -296,6 +299,17 @@ export default function CustomerPage() {
           setRevealed({ email: r.email, phone: r.phone, until: t + r.expiresInSeconds * 1000 });
         }} />
       {c.account && <FreezeDialog open={freezeOpen} onClose={() => setFreezeOpen(false)} accountId={c.account.id} frozen={frozen} name={c.name} onDone={res.refresh} />}
+      {c.account && (
+        <SecurityActionDialog
+          open={stopOpen}
+          onClose={() => setStopOpen(false)}
+          path={`/v1/accounts/${encodeURIComponent(c.account.id)}/stop-changes`}
+          title="Stop pending changes"
+          target={`${c.name} · ${c.account.id}`}
+          effects={['Cancels a guardian replacement, contract upgrade or higher limit that is still waiting.', 'Payments and recoveries are not affected.', 'The customer is told by email.']}
+          onDone={res.refresh}
+        />
+      )}
       <PilotDialog open={pilotOpen} onClose={() => setPilotOpen(false)} uid={c.uid} name={c.name} onDone={res.refresh} />
     </>
   );
@@ -344,7 +358,7 @@ function RevealDialog({ open, onClose, uid, name, onRevealed }: { open: boolean;
         </>
       }
     >
-      <Field label="Business reason" required htmlFor="reveal-reason" error={reason.touched ? reason.error : null} description="Recorded with your identity in the audit trail. Example: calling the customer about support case 7f0b1b03.">
+      <Field label="Business reason" required htmlFor="reveal-reason" error={reason.touched ? reason.error : null} description="Saved in the audit trail">
         <TextArea id="reveal-reason" data-autofocus value={reason.value} onChange={(e) => reason.setValue(e.target.value)} invalid={reason.touched && !!reason.error} maxLength={300} />
       </Field>
       {error && <p className="mt-3 text-sm text-critical" role="alert">{error}</p>}
@@ -363,8 +377,8 @@ function FreezeDialog({ open, onClose, accountId, frozen, name, onDone }: { open
     setBusy(true);
     setError(null);
     try {
-      await api(`/v1/accounts/${encodeURIComponent(accountId)}/status`, { method: 'POST', body: { status: frozen ? 'active' : 'frozen', note: note.value.trim() } });
-      toast({ tone: 'positive', title: frozen ? 'Account unfrozen' : 'Account frozen', body: `The server recorded the change for ${accountId}.` });
+      const done = await api<{ chain?: { state: string } }>(`/v1/accounts/${encodeURIComponent(accountId)}/status`, { method: 'POST', body: { status: frozen ? 'active' : 'frozen', note: note.value.trim() } });
+      toast({ tone: 'positive', title: frozen ? 'Account unfrozen' : 'Account frozen', body: done.chain ? (done.chain.state === 'SIGNED' ? 'Blocked here and being frozen on chain.' : 'Blocked here, but the on-chain freeze was not signed. Check the account page.') : `The server recorded the change for ${accountId}.` });
       note.reset();
       onClose();
       onDone();
@@ -390,13 +404,14 @@ function FreezeDialog({ open, onClose, accountId, frozen, name, onDone }: { open
         </>
       }
     >
-      <div className="mb-4 rounded-md bg-raised px-4 py-3 text-sm text-ink-3">
+      <div className="mb-4 text-base text-ink-2">
         <div className="mb-1 font-medium text-ink-2">Effect</div>
         {frozen ? (
           <p>Obiba resumes relaying and co-signing new operations for this account. The customer is notified in the app.</p>
         ) : (
           <ul className="list-disc space-y-1 pl-4">
             <li>Obiba stops relaying and co-signing new operations for this account.</li>
+            <li>The account is also frozen on chain for up to 3 days. It can be frozen on chain once a week.</li>
             <li>Transactions already submitted to NEAR are not cancelled.</li>
             <li>The funds stay in the customer-owned account; Obiba cannot move them.</li>
           </ul>

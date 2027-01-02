@@ -1,9 +1,10 @@
+import { GoogleAuth } from 'google-auth-library';
 import type { IntentsPayoutLine, PasskeyApproval, TreasuryOrder } from '@obiba/domain';
 import type { QuoteResponse, RawEd25519SignedPayload } from '@obiba/intents';
 import { actions, buildSignedTx, isFailure, neverIncluded, RpcError, type NearRpc, type NonceSource, type Signer } from '@obiba/near';
 
 const TGAS = 1_000_000_000_000n;
-const GAS = { register_business: 30n, approve_order: 100n, open_run: 30n, fund_run: 200n, close_run: 30n } as const;
+const GAS = { register_business: 30n, approve_order: 100n, open_run: 30n, fund_run: 200n, close_run: 30n, begin_recovery: 60n, complete_recovery: 30n } as const;
 
 export interface TreasuryOrderState {
   digest: string;
@@ -16,12 +17,15 @@ export interface TreasuryBusinessState {
   members: Array<{ key: string; roles: number }>;
   threshold: number;
   policy_version: number;
+  nonce: string;
   recovery_at_ns: string | null;
 }
 
 export type TreasuryCall =
   | { method: 'register_business'; args: { founder: string; salt: string } }
-  | { method: 'approve_order'; args: { business: string; order: TreasuryOrder; approvals: PasskeyApproval[] } }
+  | { method: 'approve_order'; args: { business: string; order: TreasuryOrder; approvals: PasskeyApproval[]; guardian_sig: string } }
+  | { method: 'begin_recovery'; args: { business: string; old_key: string; new_key: string; expires_at_ns: string; guardian_sig: string; desks: { keys: string[]; sigs: string[] } } }
+  | { method: 'complete_recovery'; args: { business: string } }
   | { method: 'open_run' | 'fund_run' | 'close_run'; args: { business: string; order_id: string } };
 
 export interface TreasuryChain {
@@ -102,19 +106,26 @@ export class SignerRefusal extends Error {
   }
 }
 
+export function googleCaller(audience: string): () => Promise<string> {
+  const auth = new GoogleAuth();
+  return async () => (await auth.getIdTokenClient(audience)).idTokenProvider.fetchIdToken(audience);
+}
+
 export class HttpTreasurySigner implements TreasurySigner {
   constructor(
     private readonly url: string,
     private readonly token: string,
     private readonly timeoutMs = 20_000,
+    private readonly caller: (() => Promise<string>) | null = null,
   ) {
     if (!/^https:\/\//.test(url) && !/^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(url)) throw new Error('payroll signer URL must be https or local');
   }
 
   private async request<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
+    const caller: Record<string, string> = this.caller ? { 'x-serverless-authorization': `Bearer ${await this.caller()}` } : {};
     const res = await fetch(`${this.url.replace(/\/$/, '')}${path}`, {
       method,
-      headers: { authorization: `Bearer ${this.token}`, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+      headers: { authorization: `Bearer ${this.token}`, ...caller, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: AbortSignal.timeout(this.timeoutMs),
       redirect: 'error',

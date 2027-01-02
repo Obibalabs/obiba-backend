@@ -8,7 +8,7 @@ import { startDb, type Harness } from '../../../packages/db/test/harness';
 
 jest.setTimeout(180_000);
 
-const RELAYER = 'relay.obiba.near';
+const RELAYER = 'relay.obibajk.near';
 const OK: FinalTxStatus = { status: { SuccessValue: '' }, receipts_outcome: [] } as unknown as FinalTxStatus;
 const REJECTED: FinalTxStatus = { status: { Failure: { ActionError: {} } }, receipts_outcome: [] } as unknown as FinalTxStatus;
 
@@ -42,7 +42,7 @@ function runner(rpc: FakeRpc, ensure: () => Promise<unknown> = async () => undef
     new LocalSigner(randomBytes(32).toString('hex'), false),
     new MemoryNonceSource(),
     { take: async () => true },
-    { relayerAccount: RELAYER, accountSuffix: '.obiba.near', maxGas: 300_000_000_000_000n, maxRelaysPerUserPerDay: 100 },
+    { relayerAccount: RELAYER, accountSuffix: '.obibajk.near', maxGas: 300_000_000_000_000n, maxRelaysPerUserPerDay: 100 },
     pino({ level: 'silent' }),
     { publish: async () => 0 },
     { ensure } as never,
@@ -52,7 +52,7 @@ function runner(rpc: FakeRpc, ensure: () => Promise<unknown> = async () => undef
 async function seed(method: 'add_device' | 'remove_device', kind: string, passkey: boolean) {
   seq += 1;
   const uid = `uid-devcall-${seq}`;
-  const account = `u-devcall${String(seq).padStart(3, '0')}.obiba.near`;
+  const account = `u-devcall${String(seq).padStart(3, '0')}.obibajk.near`;
   const browser = KeyPair.fromRandom('ed25519');
   const target = KeyPair.fromRandom('ed25519').getPublicKey().toString();
   await db.admin.query("insert into identity.users(uid, display_name, phone_e164, email) values ($1, 'Ama', '+233241234567', $1 || '@example.com')", [uid]);
@@ -230,7 +230,7 @@ describe('a completed recovery leaves no old way in', () => {
       view: async () => ({ devices: [newKey], recovery: null }),
       viewAccessKeyList: async () => [{ public_key: newKey, access_key: { permission: 'FullAccess' } }],
     } as unknown as NearRpc;
-    const recoveries = new RecoveryRunner(db.as.worker, rpc, new LocalSigner(randomBytes(32).toString('hex'), false), new MemoryNonceSource(), { take: async () => true }, { relayerAccount: RELAYER, accountSuffix: '.obiba.near', maxGas: 300_000_000_000_000n }, pino({ level: 'silent' }), { publish: async () => 0 }, { ensure: async () => undefined } as never);
+    const recoveries = new RecoveryRunner(db.as.worker, rpc, new LocalSigner(randomBytes(32).toString('hex'), false), new MemoryNonceSource(), { take: async () => true }, { relayerAccount: RELAYER, accountSuffix: '.obibajk.near', maxGas: 300_000_000_000_000n }, pino({ level: 'silent' }), { publish: async () => 0 }, { ensure: async () => undefined } as never);
     expect(await recoveries.tick()).toBeGreaterThanOrEqual(1);
     const devices = (await db.admin.query<{ public_key: string; status: string }>('select public_key, status from identity.devices where uid = $1', [uid])).rows;
     expect(devices.filter((d) => d.status !== 'revoked').map((d) => d.public_key)).toEqual([newKey]);

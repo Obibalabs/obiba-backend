@@ -87,7 +87,7 @@ beforeAll(async () => {
   for (const uid of ['uid-honest-0001', 'uid-thief-00001', 'uid-viewer-0001']) {
     await db.admin.query("insert into identity.users(uid, display_name, email) values ($1, 'U', $1 || '@example.com')", [uid]);
   }
-  for (const [biz, owner, account] of [[BIZ, 'uid-honest-0001', 'u-honest0001.obiba.near'], [OTHER_BIZ, 'uid-thief-00001', 'u-thief00001.obiba.near']]) {
+  for (const [biz, owner, account] of [[BIZ, 'uid-honest-0001', 'u-honest0001.obibajk.near'], [OTHER_BIZ, 'uid-thief-00001', 'u-thief00001.obibajk.near']]) {
     await db.admin.query("insert into chain.accounts(account_id, uid, status) values ($1, $2, 'active')", [account, owner]);
     await db.admin.query("insert into ops.businesses(business_id, owner_uid, owner_account, name, legal_name, category, city, support_email, prefix) values ($1, $2, $3, 'Shop', 'Shop Ltd', 'Services', 'Accra', 'team@example.com', 'KA')", [biz, owner, account]);
     await db.admin.query("insert into ops.business_members(business_id, uid, role, added_by) values ($1, $2, 'admin', $2)", [biz, owner]);

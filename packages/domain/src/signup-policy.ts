@@ -20,7 +20,7 @@ export const DISPOSABLE_EMAIL_DOMAINS = [
 
 export type EmailVerdict = { ok: true } | { ok: false; reason: 'malformed' | 'disposable' | 'reserved' };
 
-export function checkSignupEmail(email: string, extraDisposable: readonly string[] = [], reservedSuffixes: readonly string[] = ['obibajk.com', 'obiba.app', 'obiba.near', 'obiba.com']): EmailVerdict {
+export function checkSignupEmail(email: string, extraDisposable: readonly string[] = [], reservedSuffixes: readonly string[] = ['obibajk.com', 'obiba.app', 'obibajk.near', 'obiba.com']): EmailVerdict {
   const m = /^[^@\s]{1,64}@([a-z0-9.-]{1,190})$/.exec(email.toLowerCase());
   if (!m) return { ok: false, reason: 'malformed' };
   const domain = m[1]!;

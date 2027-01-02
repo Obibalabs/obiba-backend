@@ -118,7 +118,7 @@ it('refuses a missing, foreign, confidential, inactive or chain-mirrored source 
   const foreign = await account('other', 50_000_000n);
   const confidential = await account('racer', 0n, { type: 'CONFIDENTIAL' });
   const frozen = await account('crash', 50_000_000n, { status: 'SUSPENDED' });
-  const mirror = await account('ghost', 50_000_000n, { ref: 'wallet:u-ghost00000.obiba.near' });
+  const mirror = await account('ghost', 50_000_000n, { ref: 'wallet:u-ghost00000.obibajk.near' });
   const ownerSource = (await dbs.liveAdmin.query("SELECT id FROM identity.personal_accounts WHERE uid = $1 AND slot = 1 AND account_type = 'PUBLIC'", [uid('owner')])).rows[0].id;
 
   await expect(treasury.fund(caller('owner'), kova, { units: '1000000', clientId: 'fund-nosrc-001' })).rejects.toThrow('Choose the account');

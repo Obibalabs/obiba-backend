@@ -232,7 +232,9 @@ export class TreasuryRuns {
     if (!view) {
       const approvals = await this.approvals(c, o);
       if (!approvals) return this.set(c, o, 'CLOSING', 'approval_not_valid', false);
-      await this.act(o, { method: 'approve_order', args: { business: o.chain_id, order: o.body, approvals } });
+      const guardian = (await c.query<{ guardian_sig: string | null }>('select guardian_sig from ops.treasury_orders where order_id = $1', [o.order_id])).rows[0]?.guardian_sig;
+      if (!guardian) return this.set(c, o, 'CLOSING', 'approval_not_valid', false);
+      await this.act(o, { method: 'approve_order', args: { business: o.chain_id, order: o.body, approvals, guardian_sig: guardian } });
       throw new Hold('funding', 1);
     }
     const refused = await this.act(o, { method: view.run ? 'fund_run' : 'open_run', args: ref }, view.run ? ['ERR_EXPIRED', 'ERR_STALE_POLICY'] : ['ERR_STALE_POLICY']);

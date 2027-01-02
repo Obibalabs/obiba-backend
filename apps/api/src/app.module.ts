@@ -9,6 +9,7 @@ import { APP_CONFIG, type AppConfig } from './config';
 import { loadPersistedOperations, yogaConfig } from './graphql/yoga';
 import { HealthController } from './health.controller';
 import { AuditService } from './infra/audit';
+import { FeeEngine } from './infra/fees';
 import { GuardianClient, HttpGuardianClient } from './infra/guardian-client';
 import { InfraLifecycle } from './infra/lifecycle';
 import { InvoiceSigner, KmsInvoiceSigner, LocalInvoiceSigner } from './infra/invoice-signer';
@@ -115,6 +116,7 @@ export class AppModule {
       { provide: GuardianClient, useClass: HttpGuardianClient },
       { provide: ONECLICK, useFactory: () => new OneClickClient(config.ONECLICK_BASE_URL, config.ONECLICK_API_KEY) },
       AuditService,
+      FeeEngine,
       InfraLifecycle,
       IdempotencyService,
       RateLimitService,

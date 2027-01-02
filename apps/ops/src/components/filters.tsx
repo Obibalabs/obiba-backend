@@ -33,7 +33,7 @@ export function SearchField({ value, onCommit, placeholder, className, label = '
           }
         }}
         placeholder={placeholder}
-        className="h-8 w-full rounded-md border border-field bg-surface pr-8 pl-8 text-sm text-ink shadow-control placeholder:text-subtle hover:border-faint focus:border-brand focus:ring-3 focus:ring-brand/15 focus:outline-none [&::-webkit-search-cancel-button]:hidden"
+        className="h-10 w-full rounded-md border border-field bg-surface pr-8 pl-8 text-sm text-ink shadow-control placeholder:text-subtle hover:border-faint focus:border-brand focus:ring-3 focus:ring-brand/15 focus:outline-none [&::-webkit-search-cancel-button]:hidden"
       />
       {draft && (
         <button type="button" onClick={() => { setDraft(''); onCommit(''); }} className="absolute top-1/2 right-1.5 inline-flex size-5 -translate-y-1/2 items-center justify-center rounded text-subtle hover:bg-wash hover:text-ink" aria-label="Clear search">

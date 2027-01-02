@@ -303,6 +303,10 @@ export function normalizeAccountLabel(raw: string): string {
   return collapsed;
 }
 
+function walletBacked(account: Pick<PersonalAccountRow, 'ledger_ref'>): boolean {
+  return account.ledger_ref?.startsWith('wallet:') ?? false;
+}
+
 function capabilitiesFor(account: PersonalAccountRow, privateMoves: boolean, confidentialToPublic: boolean): string[] {
   if (account.status !== 'ACTIVE') {
     if (account.status === 'INACTIVE') return ['view_history', 'recovery_only', 'reactivate'];
@@ -315,6 +319,7 @@ function capabilitiesFor(account: PersonalAccountRow, privateMoves: boolean, con
     if (confidentialToPublic) caps.push('transfer_to_public');
     return caps;
   }
+  if (walletBacked(account)) return ['wallet_backed', 'send_obiba', 'receive_wallet', 'deposit_other_networks', 'withdraw_other_networks', 'request', 'pay'];
   const caps = ['send_obiba', 'receive_wallet', 'deposit_other_networks', 'withdraw_other_networks', 'transfer_to_public', 'request', 'pay'];
   if (privateMoves) caps.push('transfer_to_confidential');
   return caps;
@@ -615,6 +620,10 @@ export class PersonalAccountsService {
     return out;
   }
 
+  private maxPublic(): number {
+    return this.config.NEAR_NETWORK === 'mainnet' ? 1 : MAX_PUBLIC;
+  }
+
   private holdsNetworkBalances(row: PersonalAccountRow): boolean {
     return row.account_type === 'PUBLIC' && row.slot === 1 && row.status !== 'ARCHIVED';
   }
@@ -757,11 +766,11 @@ export class PersonalAccountsService {
         accounts,
         limits: {
           maxConfidential: MAX_CONFIDENTIAL,
-          maxPublic: MAX_PUBLIC,
+          maxPublic: this.maxPublic(),
           confidentialCount,
           publicCount,
           canCreateConfidential: confidentialCount < MAX_CONFIDENTIAL,
-          canCreatePublic: publicCount < MAX_PUBLIC,
+          canCreatePublic: publicCount < this.maxPublic(),
         },
       };
     });
@@ -855,11 +864,11 @@ export class PersonalAccountsService {
         accounts,
         limits: {
           maxConfidential: MAX_CONFIDENTIAL,
-          maxPublic: MAX_PUBLIC,
+          maxPublic: this.maxPublic(),
           confidentialCount,
           publicCount,
           canCreateConfidential: confidentialCount < MAX_CONFIDENTIAL,
-          canCreatePublic: publicCount < MAX_PUBLIC,
+          canCreatePublic: publicCount < this.maxPublic(),
         },
         transactions,
         hasMore,
@@ -883,7 +892,7 @@ export class PersonalAccountsService {
         )
       ).rows;
 
-      const maxAllowed = input.accountType === 'CONFIDENTIAL' ? MAX_CONFIDENTIAL : MAX_PUBLIC;
+      const maxAllowed = input.accountType === 'CONFIDENTIAL' ? MAX_CONFIDENTIAL : this.maxPublic();
       if (existing.length >= maxAllowed) {
         throw appError('CONFLICT', 'accountType');
       }

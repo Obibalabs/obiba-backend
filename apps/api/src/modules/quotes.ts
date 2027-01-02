@@ -1,4 +1,5 @@
 import { Field, Int, ObjectType } from '@nestjs/graphql';
+import { chargedBps, obibaFeeUnits } from '@obiba/domain';
 import { computeExchangeRate, formatTokenUnits } from '@obiba/intents';
 
 export const QUOTE_SOURCE = 'NEAR Intents 1Click';
@@ -10,6 +11,7 @@ export class QuoteFees {
   @Field(() => String, { nullable: true }) amountOutUsd!: string | null;
   @Field(() => String, { nullable: true }) providerSpreadUsd!: string | null;
   @Field(() => Int) appFeeBps!: number;
+  @Field() obibaFee!: string;
 }
 
 @ObjectType()
@@ -49,15 +51,26 @@ function fmt(v: bigint): string {
   return `${neg ? '-' : ''}${w}${f ? `.${f}` : ''}`;
 }
 
-export function feesOf(quote: Record<string, unknown> | undefined, appFeeBps: number): QuoteFees {
+export interface PricedQuote {
+  quote?: Record<string, unknown>;
+  quoteRequest?: unknown;
+}
+
+export function feesOf(res: PricedQuote | null | undefined, amountIn?: string): QuoteFees {
+  const quote = res?.quote;
+  const appFeeBps = chargedBps(res?.quoteRequest);
+  const units = String(quote?.amountIn ?? amountIn ?? '');
   const inUsd = usdCents(quote?.amountInUsd);
   const outUsd = usdCents(quote?.amountOutUsd);
+  const ours = inUsd === null ? 0n : obibaFeeUnits(inUsd, appFeeBps);
+  const spread = inUsd === null || outUsd === null ? null : inUsd - outUsd - ours;
   return {
     source: QUOTE_SOURCE,
     amountInUsd: inUsd === null ? null : fmt(inUsd),
     amountOutUsd: outUsd === null ? null : fmt(outUsd),
-    providerSpreadUsd: inUsd === null || outUsd === null ? null : fmt(inUsd - outUsd),
+    providerSpreadUsd: spread === null ? null : fmt(spread < 0n && appFeeBps > 0 ? 0n : spread),
     appFeeBps,
+    obibaFee: /^\d{1,39}$/.test(units) ? obibaFeeUnits(BigInt(units), appFeeBps).toString() : '0',
   };
 }
 
@@ -70,11 +83,11 @@ export interface QuoteMeta {
 
 export function quoteView(
   asset: string,
-  q: Record<string, unknown>,
+  res: PricedQuote,
   fallbackAmount: string,
-  appFeeBps: number,
   meta: QuoteMeta = {},
 ): QuoteView {
+  const q = res.quote ?? {};
   const amountIn = String(q.amountIn ?? fallbackAmount);
   const amountOut = String(q.amountOut ?? '');
   const sourceDecimals = meta.sourceDecimals ?? null;
@@ -111,6 +124,6 @@ export function quoteView(
     destinationDecimals,
     amountInFormatted,
     amountOutFormatted,
-    fees: feesOf(q, appFeeBps),
+    fees: feesOf(res, fallbackAmount),
   };
 }

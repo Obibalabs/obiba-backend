@@ -3,7 +3,7 @@ import { Args, Context, Field, ID, Mutation, ObjectType, Query, Resolver } from 
 import type { AuthenticationResponseJSON } from '@simplewebauthn/server';
 import type { Pool, PoolClient } from 'pg';
 import { withUserTx } from '@obiba/db';
-import { ed25519KeyBytes, passkeyApproval, passkeyFromCose, recoveryDigest, verifyPasskeyApproval, type PasskeyApproval, recoveryKitChallenge, recoveryMethodFor, recoveryKitRegistrationMessage, verifyEd25519 } from '@obiba/domain';
+import { ed25519KeyBytes, passkeyApproval, passkeyFromCose, cancelRecoveryDigest, recoveryDigest, recoveryExpiryNs, RECOVERY_APPROVAL_LIFE_MS, verifyPasskeyApproval, type PasskeyApproval, recoveryKitChallenge, recoveryMethodFor, recoveryKitRegistrationMessage, verifyEd25519 } from '@obiba/domain';
 import { APP_CONFIG, type AppConfig } from '../config';
 import { notifyUser } from '../infra/notify';
 import { checkSignedDelegate, type AccountCallV2, type AccountPolicyV2 } from '@obiba/near';
@@ -53,6 +53,7 @@ export class RecoveryPasskeyOptions {
   @Field() prfSalt!: string;
   @Field() accountId!: string;
   @Field() nonce!: string;
+  @Field() expiresAtNs!: string;
   @Field() recoveryWords!: boolean;
 }
 
@@ -348,7 +349,7 @@ export class RecoveryResolver {
     const policy = await this.policyOf(accountId);
     if (policy.recovery_at_ns !== null) throw appError('CONFLICT');
     const options = await withUserTx(this.pool, uid, (c) => this.passkeys.options(c, uid));
-    return { ...options, accountId, nonce: policy.nonce, recoveryWords: policy.recovery_key !== null };
+    return { ...options, accountId, nonce: policy.nonce, expiresAtNs: recoveryExpiryNs(Date.now()), recoveryWords: policy.recovery_key !== null };
   }
 
   @Mutation(() => RecoveryView)
@@ -359,10 +360,14 @@ export class RecoveryResolver {
     @Args('input') input: FinishPasskeyRegistrationInput,
     @Args('nonce') nonce: string,
     @Args('kitSignature') kitSignature: string,
+    @Args('expiresAtNs') expiresAtNs: string,
   ): Promise<RecoveryView> {
     const { uid, emailVerified } = identityOf(req);
     if (!emailVerified) throw appError('EMAIL_NOT_VERIFIED');
     if (!SIG.test(kitSignature)) throw appError('BAD_INPUT', 'kitSignature');
+    if (!/^\d{1,20}$/.test(expiresAtNs)) throw appError('BAD_INPUT', 'expiresAtNs');
+    const left = Number(BigInt(expiresAtNs) / 1_000_000n) - Date.now();
+    if (left <= 0 || left > RECOVERY_APPROVAL_LIFE_MS) throw appError('EXPIRED');
     if (!/^\d{1,20}$/.test(nonce)) throw appError('BAD_INPUT', 'nonce');
     const idToken = /^Bearer (\S+)$/.exec(req.headers.authorization ?? '')?.[1];
     if (!idToken) throw appError('UNAUTHENTICATED');
@@ -372,7 +377,7 @@ export class RecoveryResolver {
     const policy = await this.policyOf(accountId);
     if (policy.recovery_at_ns !== null) throw appError('CONFLICT');
     if (policy.nonce !== nonce) throw appError('EXPIRED');
-    const digest = recoveryDigest(this.config.NEAR_NETWORK, accountId, nonce, passkey.key, 'begin');
+    const digest = recoveryDigest(this.config.NEAR_NETWORK, accountId, nonce, passkey.key, expiresAtNs);
     if (policy.recovery_key === null || !verifyEd25519(policy.recovery_key, digest, Buffer.from(kitSignature, 'base64'))) {
       await this.audit.record({ actor: uid, action: 'recovery.request', outcome: 'DENIED', requestId: req.requestId, details: { reason: 'recovery_words' } });
       throw appError('BAD_INPUT', 'kitSignature');
@@ -382,8 +387,8 @@ export class RecoveryResolver {
       if (busy.rowCount) throw appError('CONFLICT');
       await this.passkeys.save(c, uid, passkey, true);
       const r = await c.query<RecoveryRow>(
-        `insert into ops.recoveries(uid, account_id, new_public_key, status, method, kit_signature) values ($1, $2, $3, 'REQUESTED', 'KIT', $4) returning ${COLUMNS}`,
-        [uid, accountId, input.devicePublicKey, kitSignature],
+        `insert into ops.recoveries(uid, account_id, new_public_key, status, method, kit_signature, approval_expires_ns) values ($1, $2, $3, 'REQUESTED', 'KIT', $4, $5) returning ${COLUMNS}`,
+        [uid, accountId, input.devicePublicKey, kitSignature, expiresAtNs],
       );
       await this.audit.record({ actor: uid, action: 'recovery.request', target: r.rows[0]!.id, outcome: 'ALLOWED', requestId: req.requestId }, c);
       return r.rows[0]!;
@@ -439,7 +444,7 @@ export class RecoveryResolver {
     }));
     const policy = await this.policyOf(rec.accountId);
     if (policy.recovery_at_ns === null) throw appError('CONFLICT');
-    const digest = recoveryDigest(this.config.NEAR_NETWORK, rec.accountId, policy.nonce, rec.newPasskey, 'cancel');
+    const digest = cancelRecoveryDigest(this.config.NEAR_NETWORK, rec.accountId, policy.nonce, rec.newPasskey);
     const cose = Buffer.from(passkey?.public_key ?? '', 'base64url');
     let approval: PasskeyApproval | null;
     try {

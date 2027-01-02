@@ -1,5 +1,6 @@
 import type { RecoveryDesk } from '@obiba/domain';
 import type { SavingsCosigner, StarkSignature } from '@obiba/starknet-service';
+import { cloudCaller } from '@obiba/near';
 import { GoogleAuth } from 'google-auth-library';
 
 const FELT = /^0x[0-9a-f]{1,64}$/;
@@ -31,7 +32,7 @@ export function guardianCosigner(cfg: { url: string; audience?: string; devToken
       const url = `${cfg.url}/v1/savings-recovery`;
       const data = { move_id: moveId, action };
       if (cfg.devToken) return signatureOf(await post(url, data, { authorization: `Bearer ${cfg.devToken}` }));
-      const client = await auth.getIdTokenClient(cfg.audience!);
+      const client = await cloudCaller(auth, cfg.audience!);
       return signatureOf((await client.request({ url, method: 'POST', data, timeout: 10_000 })).data);
     },
   };

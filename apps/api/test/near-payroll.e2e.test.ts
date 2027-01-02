@@ -108,12 +108,12 @@ beforeAll(async () => {
     APP_ORIGIN: ORIGIN, PASSKEY_ACCOUNTS: 'on', BUSINESS_DATABASE_URL: url, BUSINESS_BRIDGE_DATABASE_URL: `postgres://bridge_user:bridge@${at}/obiba`,
     ONECLICK_BASE_URL: `http://127.0.0.1:${(quotes.address() as { port: number }).port}`, ONECLICK_QUOTE_PUBLIC_KEY: await quoteSigner.publicKey(), DEPOSIT_ORIGINS: JSON.stringify([BASE_ORIGIN]),
     TREASURY_CONTRACT: TREASURY, TREASURY_TOKEN: USDC, TREASURY_SIGNER_URL: `http://127.0.0.1:${(accounts.address() as { port: number }).port}`, TREASURY_SIGNER_READ_TOKEN: 'r'.repeat(40),
-  });
-  await seedUser(db, OWNER, { account: 'u-owner00001.obiba.near', device: KeyPair.fromRandom('ed25519'), handle: 'owner_np', merchant: true });
-  await seedUser(db, AMA, { account: 'u-ama0000001.obiba.near', device: KeyPair.fromRandom('ed25519'), handle: 'ama_np' });
+  }, { approveOrder: async (orderId: string, token: string) => { asked.push({ orderId, token }); return answer; } });
+  await seedUser(db, OWNER, { account: 'u-owner00001.obibajk.near', device: KeyPair.fromRandom('ed25519'), handle: 'owner_np', merchant: true });
+  await seedUser(db, AMA, { account: 'u-ama0000001.obibajk.near', device: KeyPair.fromRandom('ed25519'), handle: 'ama_np' });
   await addPasskey(OWNER, phone);
   business = randomBytes(12).toString('hex');
-  await db.admin.query("insert into ops.businesses(business_id, owner_uid, owner_account, name, legal_name, category, city, support_email, prefix) values ($1, $2, 'u-owner00001.obiba.near', 'Shop', 'Shop Ltd', 'Services', 'Accra', 't@example.com', 'KA')", [business, OWNER]);
+  await db.admin.query("insert into ops.businesses(business_id, owner_uid, owner_account, name, legal_name, category, city, support_email, prefix) values ($1, $2, 'u-owner00001.obibajk.near', 'Shop', 'Shop Ltd', 'Services', 'Accra', 't@example.com', 'KA')", [business, OWNER]);
   await db.admin.query("insert into ops.business_members(business_id, uid, role, added_by) values ($1, $2, 'admin', $2) on conflict do nothing", [business, OWNER]);
 });
 
@@ -149,9 +149,9 @@ test('money is added from the owner account, in full, to that business only', as
   expect(res.body.errors).toBeUndefined();
   const { withdrawal, op } = res.body.data.prepareTreasuryFunding;
   expect(withdrawal).toMatchObject({ destination: 'TREASURY', amountIn: '12500000', minAmountOut: '12500000' });
-  expect(op).toMatchObject({ amount: '12500000', accountId: 'u-owner00001.obiba.near' });
+  expect(op).toMatchObject({ amount: '12500000', accountId: 'u-owner00001.obibajk.near' });
   expect(op.receiver).toMatch(/^[0-9a-f]{64}$/);
-  expect(quoted.last).toMatchObject({ recipient: TREASURY, customRecipientMsg: `business:${chainId}`, refundTo: 'u-owner00001.obiba.near', slippageTolerance: 0 });
+  expect(quoted.last).toMatchObject({ recipient: TREASURY, customRecipientMsg: `business:${chainId}`, refundTo: 'u-owner00001.obibajk.near', slippageTolerance: 0 });
   expect(quoted.last).not.toHaveProperty('appFees');
 
   const saved = async () => (await db.admin.query('select count(*)::int as n from ops.withdrawals')).rows[0].n;
@@ -189,9 +189,13 @@ test('a deposit from another network goes to the Treasury contract with the busi
   expect(code(await gql(START, { i: input }, AMA))).toBe('FORBIDDEN');
   const personal = await gql(START, { i: { ...input, businessId: null } });
   expect(personal.body.errors).toBeUndefined();
-  expect(quoted.last).toMatchObject({ recipient: 'u-owner00001.obiba.near' });
+  expect(quoted.last).toMatchObject({ recipient: 'u-owner00001.obibajk.near' });
   expect(quoted.last).not.toHaveProperty('customRecipientMsg');
 });
+
+const asked: Array<{ orderId: string; token: string }> = [];
+const SIGNED = { ok: true as const, signature: Buffer.alloc(64, 7).toString('base64') };
+let answer: { ok: true; signature: string } | { ok: false; reason: string } = SIGNED;
 
 test('the passkey signs the exact order the contract will check', async () => {
   const key = randomBytes(32).toString('hex');
@@ -212,7 +216,16 @@ test('the passkey signs the exact order the contract will check', async () => {
   const digest = orderDigest('sandbox', TREASURY, o.chain_id, o.body);
   expect(Buffer.from(options.challenge, 'base64url')).toEqual(digest);
   expect(options.allowCredentials.map((c) => c.id)).toEqual([phone.id]);
-  expect((await gql(DECIDE, { ...v, a: phone.assert(options) })).body.errors).toBeUndefined();
+  answer = { ok: false, reason: 'daily_cap' };
+  expect(code(await gql(DECIDE, { ...v, a: phone.assert(options) }))).toBe('PAYROLL_LIMIT');
+  expect((await confidential.query('select state from payroll_runs where id = $1', [run.runId])).rows[0].state).not.toBe('approved');
+  answer = { ok: false, reason: 'not_frozen' };
+  const retry = async () => JSON.parse((await gql(BEGIN, v)).body.data.beginPayrollApproval.optionsJson) as { challenge: string };
+  expect(code(await gql(DECIDE, { ...v, a: phone.assert(await retry()) }))).toBe('FORBIDDEN');
+  answer = SIGNED;
+  expect((await gql(DECIDE, { ...v, a: phone.assert(await retry()) })).body.errors).toBeUndefined();
+  expect(asked).toHaveLength(3);
+  expect((await db.admin.query('select guardian_sig from ops.treasury_orders where run_id = $1', [run.runId])).rows[0].guardian_sig).toBe(SIGNED.signature);
   const a = (await db.admin.query('select approval from ops.treasury_order_approvals')).rows[0].approval;
   expect(verifyApprovalByKey(a, RP, digest)).toBe(true);
   expect((await confidential.query('select state from payroll_runs where id = $1', [run.runId])).rows[0].state).toBe('approved');

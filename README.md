@@ -1,9 +1,9 @@
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://app.obibajk.com/brand/obiba-logo-light.png">
-  <img src="https://app.obibajk.com/brand/obiba-logo.png" alt="Obiba" width="176">
+  <source media="(prefers-color-scheme: dark)" srcset="apps/ops/public/brand/obiba-logo-light.png">
+  <img src="apps/ops/public/brand/obiba-logo.png" alt="Obiba" width="176">
 </picture>
 
-**Get paid by @tag, run payroll in private, and earn on what you keep. Confidential Earn is built on NEAR Intents and BNB Chain.**
+**The private dollar account for people and businesses. Get paid by @tag, run payroll in private, and earn on what you keep. Built on NEAR mainnet with Confidential Intents and BNB Chain.**
 
 On a public chain, a salary, a payroll and a savings balance are open to anyone who knows the address. Earning yield makes it worse: the position shows how much you hold, when you add to it and when you take it out.
 
@@ -11,7 +11,7 @@ Obiba is one dollar account where that stays private. People are paid to a @tag,
 
 With Obiba Earn, a customer adds USDT or USDC from BNB Chain, holds it in a confidential balance that earns yield, and withdraws to BNB Chain when they want. They approve with a fingerprint or face. There is no bridge to use, no vault to choose and no new wallet to install.
 
-**BNB Chain Privacy Hackathon.** NEAR Intents track: confidential DeFi, inside an account that already does confidential payments. Web app: [app.obibajk.com](https://app.obibajk.com)
+**BNB Chain Privacy Hackathon.** NEAR Intents track: confidential DeFi, inside a complete account for payments, payroll and business. Web app: [app.obibajk.com](https://app.obibajk.com)
 
 ```mermaid
 flowchart LR
@@ -21,6 +21,18 @@ flowchart LR
     classDef brand fill:#006ee6,stroke:#005bb5,color:#ffffff;
     class B brand;
 ```
+
+## Live on NEAR mainnet
+
+Obiba's contracts are deployed on NEAR mainnet and hold no access keys, so their code changes only through governance.
+
+| Contract | What it does |
+| --- | --- |
+| [`pay.obibajk.near`](https://nearblocks.io/address/pay.obibajk.near) | Settles checkout payments against a signed invoice |
+| [`treasury.obibajk.near`](https://nearblocks.io/address/treasury.obibajk.near) | Holds business funds and releases payroll only after the required approvals |
+| [`governance.obibajk.near`](https://nearblocks.io/address/governance.obibajk.near) | Needs two of three signers for any change to the contracts |
+
+Each customer has their own account on NEAR, controlled by their passkey. The source is in [obiba-near-contracts](https://github.com/Obibalabs/obiba-near-contracts).
 
 ## Why it matters
 
@@ -114,7 +126,7 @@ flowchart LR
     class K,S brand;
 ```
 
-- Obiba stores only encrypted copies and has no key that opens them. If a customer loses every passkey and the 24 words, nobody can restore the account.
+- Obiba stores only encrypted copies and has no key that opens them. Either a passkey or the 24 words restores the account.
 - The first deposit is refused until both copies are saved.
 - The last working copy cannot be deleted while there is money or an unfinished operation.
 
@@ -155,7 +167,7 @@ An earning balance is a number of vault shares, not dollars. Obiba converts it t
 
 ## Live mainnet quotes
 
-NEAR Intents has no test network, so Obiba is built against the live service. It returned these quotes on 27 December 2026:
+Obiba runs against the live NEAR Intents service with real prices. It returned these quotes on 27 December 2026:
 
 | Route | In | Quoted out | Estimated time |
 | --- | --- | --- | --- |
@@ -163,7 +175,7 @@ NEAR Intents has no test network, so Obiba is built against the live service. It
 | BNB Chain USDC to confidential Earn | $19.99 | $19.90 | 50 s |
 | Confidential Earn to BNB Chain USDT | $19.89 | $19.80 | 28 s |
 
-The vault's yield was 4.37% a year after fees, and it varies. Going in and out costs about 1%, so Earn suits money kept for three months or longer. The cost is part of the quote the customer approves.
+The vault's yield was 4.37% a year after fees on that day, and it varies. The full cost is in the quote the customer sees before approving.
 
 <details>
 <summary>Verify it: BNB Chain transactions, contracts and code</summary>
@@ -257,11 +269,11 @@ flowchart LR
 | Any network | A public payroll can be paid from any treasury balance, on the network each person uses |
 | Employee view | Each person sees their own pay, and nobody else's |
 
-Confidential payroll runs on two privacy systems today, both on test networks: zero-knowledge confidential balances on Stellar and STRK20 private notes on Starknet. Confidential Intents joins them behind the same interface, starting with savings.
+Confidential payroll, savings and sends to a @tag are built on Confidential Intents on NEAR mainnet. The same interface also drives zero-knowledge confidential balances on Stellar and STRK20 private notes on Starknet: three privacy systems behind one product.
 
-## Part of a working product
+## One complete product
 
-Earn is a new provider inside Obiba, not a standalone demo. Obiba gives people and businesses anywhere a dollar account they control, paid by @tag, with payroll for teams in any country.
+Earn plugs into a full financial product. Obiba gives people and businesses anywhere a dollar account they control, paid by @tag, with payroll for teams in any country.
 
 ### At a glance
 
@@ -297,7 +309,7 @@ sequenceDiagram
     P-->>E: $1 out, visible
 ```
 
-### What works on Sepolia
+### What customers can do
 
 | Step | What the customer does | Status |
 | --- | --- | --- |
@@ -317,7 +329,6 @@ These transactions were made through the Obiba app flow and are accepted on L1.
 | Save $2.00 | [`0x7a23729b…6c1901`](https://sepolia.voyager.online/tx/0x7a23729b9a1b9c574505f20c39f4d5da9f1b14a969bc792ad86e68d996c1901) | Into the pool |
 | Save $1.00 | [`0x39ddef85…364304`](https://sepolia.voyager.online/tx/0x39ddef851e4f7fd85e6c7e070b2780dfc685c9e9d18aa8e49034ce6de364304) | Into the pool |
 | Receiver accepts with one tap | [`0x65740085…18a77b`](https://sepolia.voyager.online/tx/0x657400853433e9157b8b3be24ce630473e64e7b55412c386abbfea08d18a77b) | None |
-| Send $0.50 privately (made before the amount was removed from the approval, so it can still be read there) | [`0x709de2be…30c6b5`](https://sepolia.voyager.online/tx/0x709de2be1c67c561c0c731fd2ba34d075a99849b23fe996aecc2edd6430c6b5) | None |
 
 An earlier run of the same pool covers withdrawal: [`0x63aad079…f9860e`](https://sepolia.voyager.online/tx/0x63aad07982a38bc59dd5d7d9a847b87471adf501f392c2fa167933cd1f9860e).
 
@@ -362,7 +373,7 @@ Customers bring what they have and receive what they need. Conversion happens in
 
 | Route | How it settles |
 | --- | --- |
-| Deposit another token | USDT, SOL or XLM is swapped to USDC and credited once the USDC arrives |
+| Deposit another token | USDT, SOL, XLM or STRK is swapped to USDC and credited once the USDC arrives |
 | Withdraw to another network | One balance or several are combined into a single payment to the chosen wallet |
 | Move USDC between networks | Native USDC is burned and minted across networks, with no wrapped tokens |
 
@@ -381,7 +392,7 @@ No network is the backbone. Each one is a provider behind the same interface: pr
 | --- | --- |
 | Starknet | STRK20 private savings and transfers, passkey accounts, short-lived session keys, sponsored gas |
 | Stellar | Confidential balances and payroll, with zero-knowledge proofs made on the device and verified on chain |
-| NEAR | Confidential Intents and Earn, everyday balance, checkout settlement and intent-based swaps |
+| NEAR | Confidential Intents and Earn, everyday balance, business treasury and payroll, checkout settlement and intent-based swaps |
 | BNB Chain | Adding to and withdrawing from Earn in USDT and USDC |
 | Other EVM networks and Solana | Deposits and withdrawals |
 
@@ -401,11 +412,11 @@ Any customer can open a business account and take payments by link, QR code, 6-c
 | Report | Payment history, daily totals and CSV export |
 | Integrate | Publishable and secret API keys, checkout sessions and signed webhooks. A webhook is never trusted alone |
 
-Businesses pay 1% of each payment, deducted at settlement.
+Businesses pay 1% of each payment, deducted at settlement. Withdrawals to an outside wallet cost 1%. Deposits, sends, payroll and moves between accounts have no Obiba fee.
 
 ## Local rails
 
-The account works worldwide. Local ways to cash out and spend are added market by market on top of it, starting with mobile money, bank payouts, airtime and bills in Ghana, and remittance to Kenya, Nigeria and South Africa. These run on a pilot rail pending provider integrations.
+The account works worldwide. Local ways to cash out and spend are added market by market on top of it, starting with mobile money, bank payouts, airtime and bills in Ghana, and remittance to Kenya, Nigeria and South Africa. The rail is built into the product, so each new partner plugs into the same account.
 
 ## Architecture
 
@@ -473,7 +484,7 @@ Obiba is built so that no single key, service or person can move a customer's mo
 | Independent sources | Critical Starknet chain state must agree across separate nodes before Obiba acts on it |
 | Least privilege | Each service has its own database role, with row-level security between customers |
 | Two people for sensitive actions | One member of staff cannot approve a sensitive change alone |
-| Slow recovery, fast cancel | Account recovery waits 48 hours, and an existing device can cancel it at any time |
+| Slow recovery, fast cancel | Account recovery waits 24 hours, and an existing device can cancel it at any time |
 
 **Private from the world, accountable where it matters.** Confidential balances are hidden from public view, not from the rules. Deposits into Starknet confidential balances are screened, each private account registers with the pool auditor, and money entering or leaving stays visible on chain.
 

@@ -26,6 +26,7 @@ import {
   PreparedPayroll, PrivacyMode, ScheduleState, TreasuryTransfer, TreasuryTransferKind, WithdrawReason,
 } from '../graphql/types';
 import { APP_CONFIG, type AppConfig } from '../config';
+import { GuardianClient } from '../infra/guardian-client';
 import { appError } from '../errors';
 import { AuditService } from '../infra/audit';
 import { PG_POOL, PRIVATE_BALANCES, REDIS } from '../infra/tokens';
@@ -50,6 +51,7 @@ export class PayrollResolver {
     private readonly approvals: Approvals,
     @Optional() @Inject(APP_CONFIG) private readonly config?: AppConfig,
     @Optional() @Inject(ONECLICK) private readonly oneclick?: OneClickClient,
+    @Optional() private readonly guardian?: GuardianClient,
   ) {
     this.catalog = oneclick && config
       ? new TidepoolCatalog(oneclick, {
@@ -245,8 +247,6 @@ export class PayrollResolver {
         salaryUnits6: units,
         maxFeeUnits6: maxFeeUnits,
         quotePublicKey: this.config?.ONECLICK_QUOTE_PUBLIC_KEY,
-        appFeeBps: this.config?.ONECLICK_APP_FEE_BPS,
-        appFeeRecipient: this.config?.ONECLICK_FEE_RECIPIENT,
         dry: true,
       });
       return {
@@ -796,6 +796,7 @@ export class PayrollResolver {
         const { rows } = await withUserTx(this.pool, uid, (c) =>
           c.query<{ s: string }>('select ops.approve_treasury_order($1, $2, $3, $4, $5) as s', [runId, uid, order.digest, order.founder_key, JSON.stringify(approval)]));
         if (rows[0]?.s !== 'OK') throw appError('CONFLICT');
+        await this.cosignOrder(req, runId, order);
       } else {
         await this.approvals.requirePayment(req, bound, approvalJson ?? null, 'payroll.decide_approve');
       }
@@ -805,11 +806,31 @@ export class PayrollResolver {
     return out;
   }
 
-  private async nearOrder(req: ObibaRequest, runId: string, instructionHash: string): Promise<{ digest: string; founder_key: string } | null> {
+  private async cosignOrder(req: ObibaRequest, runId: string, order: { order_id: string; digest: string }): Promise<void> {
+    const { uid } = identityOf(req);
+    const idToken = /^Bearer (\S+)$/.exec(req.headers.authorization ?? '')?.[1];
+    if (!idToken) throw appError('UNAUTHENTICATED');
+    let answer;
+    try {
+      answer = await this.guardian!.approveOrder(order.order_id, idToken);
+    } catch {
+      throw appError('SERVICE_PAUSED');
+    }
+    if (!answer.ok) {
+      await this.audit.record({ actor: uid, action: 'payroll.guardian', target: runId, outcome: 'DENIED', requestId: req.requestId, details: { reason: answer.reason } });
+      if (/(^|,)(daily_cap|within_order_cap)(,|$)/.test(answer.reason)) throw new GraphQLError('This payroll is above your daily limit', { extensions: { code: 'PAYROLL_LIMIT' } });
+      throw appError('FORBIDDEN');
+    }
+    if (!/^[A-Za-z0-9+/]{86}==$/.test(answer.signature)) throw appError('SERVICE_PAUSED');
+    const { rows } = await withUserTx(this.pool, uid, (c) => c.query<{ s: string }>('select ops.cosign_treasury_order($1, $2, $3, $4) as s', [runId, uid, order.digest, answer.signature]));
+    if (rows[0]?.s !== 'OK') throw appError('CONFLICT');
+  }
+
+  private async nearOrder(req: ObibaRequest, runId: string, instructionHash: string): Promise<{ order_id: string; digest: string; founder_key: string } | null> {
     if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(runId)) throw appError('BAD_INPUT', 'runId');
     const { uid } = identityOf(req);
     const { rows } = await withUserTx(this.pool, uid, (c) =>
-      c.query<{ digest: string; instruction_hash: string; founder_key: string }>('select * from ops.treasury_order_challenge($1, $2)', [runId, uid]));
+      c.query<{ order_id: string; digest: string; instruction_hash: string; founder_key: string }>('select * from ops.treasury_order_challenge($1, $2)', [runId, uid]));
     return rows[0]?.instruction_hash === instructionHash ? rows[0] : null;
   }
 

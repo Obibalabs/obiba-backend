@@ -4,7 +4,7 @@ import { base58 } from '@scure/base';
 import { Pool } from 'pg';
 import { withUserTx } from '@obiba/db';
 import pino from 'pino';
-import { approvalByKey, buildNearPayroll, businessId, nearPayrollOrderId, orderDigest, verifyApprovalByKey, type TreasuryOrder } from '@obiba/domain';
+import { approvalByKey, buildNearPayroll, businessId, nearPayrollOrderId, orderDigest, verifyApprovalByKey, verifyEd25519, type TreasuryOrder } from '@obiba/domain';
 import {
   confidentialImtAssetId, INTENTS_FAR_SALT_HEX, INTENTS_NEAR_SALT_HEX, MAX_QUOTE_DEADLINE_EXTENSION_MS, quoteHash, validateRawEd25519MultiPayload,
   type QuoteRequest, type QuoteResponse,
@@ -21,6 +21,8 @@ import { TreasurySignerService } from '../../treasury-signer/src/signer';
 import { prepare as prepareSigner } from '../../treasury-signer/src/store';
 import { HttpTreasurySigner, type TreasuryCall, type TreasuryChain } from '../src/treasury-clients';
 import { TreasuryRuns } from '../src/treasury-runs';
+import { LocalSigner } from '@obiba/near';
+import { Safeguards } from '../../guardian/src/safeguards';
 
 jest.setTimeout(120_000);
 
@@ -48,6 +50,7 @@ function phone() {
 
 class Contract implements TreasuryChain {
   halted = false;
+  frozen = '0';
   members = new Map<string, string>();
   version = 1;
   money = new Map<string, bigint>();
@@ -59,7 +62,7 @@ class Contract implements TreasuryChain {
   async paused() { return this.halted; }
   async business(id: string) {
     const key = this.members.get(id);
-    return key ? { members: [{ key, roles: 3 }], threshold: 1, policy_version: this.version, recovery_at_ns: null } : null;
+    return key ? { members: [{ key, roles: 3 }], threshold: 1, policy_version: this.version, nonce: '0', recovery_at_ns: null, action_nonce: '0', daily_limit: '0', approved_today: '0', pending_limit: null, frozen_until_ns: this.frozen } : null;
   }
   async balance(id: string) { return this.money.get(id) ?? 0n; }
   async order(b: string, id: string) {
@@ -77,12 +80,14 @@ class Contract implements TreasuryChain {
       this.members.set(businessId(NETWORK, TREASURY, call.args.founder, call.args.salt), call.args.founder);
       return null;
     }
+    if (call.method === 'begin_recovery' || call.method === 'complete_recovery') throw new Error('unused');
     const b = call.args.business;
     if (call.method === 'approve_order') {
-      const { order, approvals } = call.args;
+      const { order, approvals, guardian_sig } = call.args;
       if (this.halted) return 'ERR_PAUSED';
       if (this.runs.has(`${b}:${order.order_id}`)) return 'ERR_ORDER_EXISTS';
       const d = orderDigest(NETWORK, TREASURY, b, order);
+      if (!guardian_sig || !verifyEd25519(guardianKey, d, Buffer.from(guardian_sig, 'base64'))) return 'ERR_GUARDIAN_REQUIRED';
       if (approvals.length !== 1 || approvals[0]!.key !== this.members.get(b) || !verifyApprovalByKey(approvals[0]!, RP, d)) return 'ERR_NOT_ALLOWED';
       this.runs.set(`${b}:${order.order_id}`, { order, state: 'active', runs: 0, run: null });
       return null;
@@ -200,6 +205,18 @@ let restart: () => void;
 let business: BusinessService;
 let confidential: Pool;
 const halt = { value: false };
+const guardianSigner = new LocalSigner(randomBytes(32).toString('hex'), false);
+let guardianKey: string;
+let safeguards: Safeguards;
+const ORDER_CAP = 5_000_000_000n;
+const DAY_CAP = 6_000_000_000n;
+
+async function guard(runId: string, uid: string): Promise<string> {
+  const c = (await h.as.app.query('select * from ops.treasury_order_challenge($1, $2)', [runId, uid])).rows[0];
+  const answer = await safeguards.approveOrder(c.order_id, uid);
+  if (!answer.ok) return answer.reason;
+  return (await h.as.app.query('select ops.cosign_treasury_order($1, $2, $3, $4) as s', [runId, uid, c.digest, answer.signature])).rows[0].s;
+}
 const cache = pino({ level: 'silent' });
 
 const one = async (sql: string, args: unknown[] = []) => (await h.admin.query(sql, args)).rows[0];
@@ -243,7 +260,8 @@ async function payroll(biz: Awaited<ReturnType<typeof shop>>, people: Array<{ ui
   const open = async (i = 0) => (await bridge.query('select bridge.open_near_payout($1, $2, $3, $4, $5, $6) as s', [payees[i]!.payoutId, biz.id, runId, payees[i]!.employeeId, payees[i]!.uid, payees[i]!.units])).rows[0].s;
   const approve = async () => {
     const c = (await h.as.app.query('select * from ops.treasury_order_challenge($1, $2)', [runId, biz.uid])).rows[0];
-    return (await h.as.app.query('select ops.approve_treasury_order($1, $2, $3, $4, $5) as s', [runId, biz.uid, c.digest, by.key, JSON.stringify(by.approve(Buffer.from(c.digest, 'hex')))])).rows[0].s;
+    const saved = (await h.as.app.query('select ops.approve_treasury_order($1, $2, $3, $4, $5) as s', [runId, biz.uid, c.digest, by.key, JSON.stringify(by.approve(Buffer.from(c.digest, 'hex')))])).rows[0].s;
+    return saved === 'OK' ? guard(runId, biz.uid) : saved;
   };
   const state = async () => (await one('select state from ops.treasury_orders where run_id = $1', [runId])).state as string;
   const payouts = async () => (await bridge.query('select payout_id, status, failure from bridge.payroll_payout_states($1)', [runId])).rows;
@@ -275,6 +293,10 @@ beforeAll(async () => {
   signerPool = new Pool({ connectionString: `postgres://test:test@${at}/signer` });
   await prepareSigner(signerPool);
   intents = new Intents();
+  guardianKey = await guardianSigner.publicKey();
+  safeguards = new Safeguards(h.as.guardian, { view: async (_c: string, _m: string, args: { business: string }) => chain.business(args.business) } as never, guardianSigner, {
+    verify: async (token: string) => ({ uid: token, emailVerified: true, authTime: 0, secondFactor: null }), credentialsChangedAt: async () => null,
+  }, { networkId: NETWORK, rpId: RP, decimals: new Map([[TOKEN, 6]]), treasury: { contract: TREASURY, orderMaxUsd: ORDER_CAP, dailyMaxUsd: DAY_CAP } }, () => clock);
   chain = new Contract((account, units) => intents.add(`open:${account}`, units));
   intents.onReturn = (msg, units) => { const id = msg.replace('business:', ''); chain.money.set(id, (chain.money.get(id) ?? 0n) + units); };
   const service = new TreasurySignerService(signerPool, new SignerKeys(randomBytes(32), NETWORK, TREASURY), chain as never, { status: (a: string) => intents.status(a) } as never, {
@@ -493,6 +515,36 @@ test('a payroll larger than the contract balance is refused before anything move
   expect(await q.state()).toBe('VOID');
 });
 
+test('the guardian refuses a payroll over its limits, a frozen business and another sign-in', async () => {
+  const biz = await shop(20_000_000_000n);
+  const over = await payroll(biz, [{ ...(await person()), units: '5000000001' }]);
+  expect(await over.approve()).toContain('within_order_cap');
+  expect((await bridge.query('select bridge.near_order_approved($1, $2) as ok', [over.runId, sha(over.runId).toString('hex')])).rows[0].ok).toBe(false);
+  const first = await payroll(biz, [{ ...(await person()), units: '4000000000' }]);
+  expect(await first.approve()).toBe('OK');
+  expect(await guard(first.runId, biz.uid)).toBe('OK');
+  const second = await payroll(biz, [{ ...(await person()), units: '2000000001' }]);
+  expect(await second.approve()).toBe('daily_cap');
+  const third = await payroll(biz, [{ ...(await person()), units: '1000000' }]);
+  chain.frozen = String(BigInt(clock + 60_000) * 1_000_000n);
+  expect(await third.approve()).toBe('not_frozen');
+  chain.frozen = '0';
+  expect(await safeguards.approveOrder(third.orderId, 'uid-somebody')).toEqual({ ok: false, reason: 'identity_matches' });
+  expect(await guard(third.runId, biz.uid)).toBe('OK');
+  await h.admin.query("update identity.users set status = 'disabled' where uid = $1", [biz.uid]);
+  expect(await safeguards.approveOrder(third.orderId, biz.uid)).toEqual({ ok: false, reason: 'user_active' });
+});
+
+test('a payroll nobody at the guardian signed never reaches the contract', async () => {
+  const biz = await shop(10_000_000n);
+  const p = await payroll(biz, [{ ...(await person()), units: '1000000' }]);
+  const c = await one('select digest from ops.treasury_orders where run_id = $1', [p.runId]);
+  await h.as.app.query('select ops.approve_treasury_order($1, $2, $3, $4, $5)', [p.runId, biz.uid, c.digest, biz.owner.key, JSON.stringify(biz.owner.approve(Buffer.from(c.digest, 'hex')))]);
+  expect((await bridge.query('select bridge.near_order_approved($1, $2) as ok', [p.runId, sha(p.runId).toString('hex')])).rows[0].ok).toBe(false);
+  expect(await guard(p.runId, biz.uid)).toBe('OK');
+  expect((await bridge.query('select bridge.near_order_approved($1, $2) as ok', [p.runId, sha(p.runId).toString('hex')])).rows[0].ok).toBe(true);
+});
+
 test('two payrolls cannot share the same money', async () => {
   const biz = await shop(6_000_000n);
   const a = await person();
@@ -529,6 +581,7 @@ describe('from the business screens to paid salaries', () => {
     await business.desk.draftNearOrder(as(biz.uid), biz.id, run.runId, run.instructionHash);
     const c = (await h.as.app.query('select * from ops.treasury_order_challenge($1, $2)', [run.runId, biz.uid])).rows[0];
     expect((await h.as.app.query('select ops.approve_treasury_order($1, $2, $3, $4, $5) as s', [run.runId, biz.uid, c.digest, c.founder_key, JSON.stringify(biz.owner.approve(Buffer.from(c.digest, 'hex')))])).rows[0].s).toBe('OK');
+    expect(await guard(run.runId, biz.uid)).toBe('OK');
     return c.digest as string;
   }
 

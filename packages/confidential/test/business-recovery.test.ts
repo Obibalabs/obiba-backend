@@ -38,7 +38,7 @@ let month = 0;
 const period = () => `2033-${String(++month).padStart(2, '0')}`;
 
 async function recovery(uid: string, status: string, at = clock): Promise<string> {
-  await live("insert into chain.accounts(account_id, uid, status) values ($1, $2, 'active') on conflict (uid) do nothing", [`u-${Buffer.from(uid).toString('hex').slice(-10)}.obiba.near`, uid]);
+  await live("insert into chain.accounts(account_id, uid, status) values ($1, $2, 'active') on conflict (uid) do nothing", [`u-${Buffer.from(uid).toString('hex').slice(-10)}.obibajk.near`, uid]);
   const id = (await live(
     "insert into ops.recoveries(uid, account_id, new_public_key, status, method, created_at, updated_at) select $1, account_id, $2, $3, 'TOTP', to_timestamp($4), to_timestamp($4) from chain.accounts where uid = $1 returning id",
     [uid, `ed25519:${'2'.repeat(43)}`, status, at],

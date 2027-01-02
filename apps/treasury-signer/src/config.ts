@@ -11,6 +11,7 @@ const Schema = z
   .object({
     NODE_ENV: z.enum(['development', 'test', 'production']),
     PORT: z.coerce.number().int().min(1).max(65535).default(8096),
+    HOST: z.enum(['127.0.0.1', '0.0.0.0']).default('127.0.0.1'),
     SIGNER_TOKEN: z.string().min(32),
     SIGNER_READ_TOKEN: z.string().min(32).optional(),
     SIGNER_SEED_FILE: z.string().min(1),

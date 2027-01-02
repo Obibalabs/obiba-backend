@@ -7,7 +7,7 @@ export const HEALTH: Record<HealthState, { label: string; tone: Tone; rank: numb
   STALE: { label: 'Stale', tone: 'caution', rank: 1 },
   WARNING: { label: 'Warning', tone: 'caution', rank: 2 },
   UNKNOWN: { label: 'Unknown', tone: 'muted', rank: 3 },
-  NOT_CONFIGURED: { label: 'Not configured', tone: 'muted', rank: 4 },
+  NOT_CONFIGURED: { label: 'Not set up', tone: 'muted', rank: 4 },
   HEALTHY: { label: 'Healthy', tone: 'positive', rank: 5 },
 };
 
@@ -85,7 +85,7 @@ export const CAPABILITY_LABEL: Record<string, string> = {
   'audit.read': 'Read the audit trail',
   'reports.export': 'Generate and export reports',
   'incidents.manage': 'Declare, acknowledge and resolve incidents',
-  'cases.approve': 'Approve restore cases (recovery desks use their own roster)',
+  'cases.approve': 'Approve restore cases',
   'accounts.restrict': 'Freeze and unfreeze accounts',
   'pilot.approve': 'Approve pilot access',
   'staff.read': 'View staff and access',

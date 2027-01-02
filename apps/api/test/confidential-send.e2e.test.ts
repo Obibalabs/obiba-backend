@@ -113,10 +113,10 @@ beforeAll(async () => {
   });
   await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
   ({ db, redis } = await startInfra());
-  await seedUser(db, ama.uid, { account: 'u-ama0000001.obiba.near', handle: 'ama_s' });
-  await seedUser(db, kofi.uid, { account: 'u-kofi000001.obiba.near', handle: 'kofi_s' });
-  await seedUser(db, esi.uid, { account: 'u-esi0000001.obiba.near', handle: 'esi_s' });
-  await seedUser(db, yaw.uid, { account: 'u-yaw0000001.obiba.near', handle: 'yaw_s' });
+  await seedUser(db, ama.uid, { account: 'u-ama0000001.obibajk.near', handle: 'ama_s' });
+  await seedUser(db, kofi.uid, { account: 'u-kofi000001.obibajk.near', handle: 'kofi_s' });
+  await seedUser(db, esi.uid, { account: 'u-esi0000001.obibajk.near', handle: 'esi_s' });
+  await seedUser(db, yaw.uid, { account: 'u-yaw0000001.obibajk.near', handle: 'yaw_s' });
   await start();
   for (const p of [ama, kofi]) await p.register();
   worker = new ConfidentialSends(db.as.worker, new OneClickClient(`http://127.0.0.1:${(server.address() as AddressInfo).port}`, undefined), { warn: () => undefined } as never, {
@@ -256,7 +256,7 @@ test('stops when the other person changes their key or either side is being reco
   expect((await ama.route('@kofi_s')).ready).toBe(false);
   await db.admin.query("update identity.users set status = 'active' where uid = $1", [kofi.uid]);
   const to = await ref();
-  for (const [uid, account] of [[kofi.uid, 'u-kofi000001.obiba.near'], [ama.uid, 'u-ama0000001.obiba.near']] as const) {
+  for (const [uid, account] of [[kofi.uid, 'u-kofi000001.obibajk.near'], [ama.uid, 'u-ama0000001.obibajk.near']] as const) {
     const open = await ama.prepareSend(to, '1000000');
     const id = (await db.admin.query("insert into ops.recoveries(uid, account_id, new_public_key, status, guardian_sig, guardian_nonce) values ($1, $2, $3, 'SIGNED', $4, 5) returning id", [uid, account, next.publicKey, `ed25519:${'1'.repeat(80)}`])).rows[0].id;
     await expect(ama.submit(open)).rejects.toThrow();
@@ -270,7 +270,7 @@ test('pays a request once, for the exact amount, and frees it when the payment i
   const id = randomBytes(16).toString('hex');
   await db.admin.query(
     `insert into ops.money_requests(request_id, requester_uid, requester_account, payer_uid, amount, status, permission, privacy)
-     values ($1, $2, 'u-kofi000001.obiba.near', $3, 2000000, 'PENDING', 'NOT_NEEDED', 'CONFIDENTIAL')`, [id, kofi.uid, ama.uid]);
+     values ($1, $2, 'u-kofi000001.obibajk.near', $3, 2000000, 'PENDING', 'NOT_NEEDED', 'CONFIDENTIAL')`, [id, kofi.uid, ama.uid]);
   const status = async () => (await db.admin.query('select status from ops.money_requests where request_id = $1', [id])).rows[0].status;
   const to = await ref();
   await expect(ama.prepareSend(to, '1000000', randomUUID(), id)).rejects.toThrow('CONFLICT');
@@ -343,7 +343,7 @@ test('a confidential request is paid even when the person asking has no account 
     const id = randomBytes(16).toString('hex');
     await db.admin.query(
       `insert into ops.money_requests(request_id, requester_uid, requester_account, payer_uid, amount, status, permission, privacy)
-       values ($1, $2, 'u-yaw0000001.obiba.near', $3, $4, 'PENDING', 'NOT_NEEDED', 'CONFIDENTIAL')`, [id, yaw.uid, ama.uid, amount]);
+       values ($1, $2, 'u-yaw0000001.obibajk.near', $3, $4, 'PENDING', 'NOT_NEEDED', 'CONFIDENTIAL')`, [id, yaw.uid, ama.uid, amount]);
     return id;
   };
   const status = async (id: string) => (await db.admin.query('select status from ops.money_requests where request_id = $1', [id])).rows[0].status;
@@ -390,8 +390,8 @@ test('a confidential request is paid even when the person asking has no account 
 
 test('a statement shows both sides of a payment and only prints balances the records prove', async () => {
   const [abena, kwame] = ['abena', 'kwame'].map((n) => new Person(() => env, `uid-send-${n}`, newPersonKey())) as [Person, Person];
-  await seedUser(db, abena.uid, { account: 'u-abena00001.obiba.near', handle: 'abena_s' });
-  await seedUser(db, kwame.uid, { account: 'u-kwame00001.obiba.near', handle: 'kwame_s' });
+  await seedUser(db, abena.uid, { account: 'u-abena00001.obibajk.near', handle: 'abena_s' });
+  await seedUser(db, kwame.uid, { account: 'u-kwame00001.obibajk.near', handle: 'kwame_s' });
   for (const p of [abena, kwame]) await p.register();
   const range = { f: new Date(Date.now() - 3_600_000).toISOString(), t: new Date(Date.now() + 3_600_000).toISOString() };
   const read = async (p: Person, r = range) =>

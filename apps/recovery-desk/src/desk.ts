@@ -9,7 +9,11 @@ import {
   openBox,
   openWith,
   passkeyPoint,
+  cancelRecoveryDigest,
+  RECOVERY_APPROVAL_LIFE_MS,
+  treasuryRecoveryDigest,
   recoveryDigest,
+  recoveryExpiryNs,
   requestCode,
   sameRequestCode,
   staffDecisionDigest,
@@ -144,6 +148,7 @@ export interface DeskOptions {
   hosts: StaffHosts;
   stopUrl: string;
   savings: { chainId: string; council: string } | null;
+  treasury?: string | null;
   now?: () => number;
 }
 
@@ -400,8 +405,10 @@ export class RecoveryDeskService {
     if (check(own, this.opts.desk) !== null) throw new Refused('not_approved');
     if (this.opts.desk === 'security' && (!r.support || check(r.support, 'support', DECISION_LIFE_MS) !== null)) throw new Refused('not_approved');
     if (r.cleared_by.includes(own.decision.staff)) throw new Refused('same_person');
+    const supported = this.opts.desk === 'support' ? own : r.support!;
     const keys = this.keysOf(row.statement);
-    const signature: DeskSignature = { desk: keys.publicKey, nonce: policy.nonce, signature: keys.sign(recoveryDigest(this.opts.network, r.account, policy.nonce, r.new_key, 'begin')) };
+    const digest = recoveryDigest(this.opts.network, r.account, policy.nonce, r.new_key, recoveryExpiryNs(supported.decision.issuedAt));
+    const signature: DeskSignature = { desk: keys.publicKey, nonce: policy.nonce, signature: keys.sign(digest) };
     await this.write(async (c) => {
       const moved = await c.query("update cases set status = 'APPROVED', approved_by = $2, approval = $3, signature = $4, updated_at = now() where id = $1 and status in ('OPEN', 'APPROVED')", [r.id, own.decision.staff, JSON.stringify(own), JSON.stringify(signature)]);
       if (!moved.rowCount) throw new Refused('blocked');
@@ -415,7 +422,7 @@ export class RecoveryDeskService {
     const { policy } = await this.live(r.account);
     const expected = { network: this.opts.network, caseId: r.id, account: r.account, nonce: policy.nonce, newKey: r.new_key, desk: 'support' as const, decision: 'approve' as const };
     if (decisionProblem(support, expected, this.opts.staff, this.opts.hosts, this.now(), DECISION_LIFE_MS) !== null) throw new Refused('not_approved');
-    const saved = await this.pool.query("update cases set support = $2, updated_at = now() where id = $1 and status = 'OPEN' and support is null", [r.id, JSON.stringify(support)]);
+    const saved = await this.pool.query("update cases set support = $2, updated_at = now() where id = $1 and status = 'OPEN' and (support is null or (support->'decision'->>'issuedAt')::numeric < $3)", [r.id, JSON.stringify(support), support.decision.issuedAt]);
     if (saved.rowCount) await this.tellStaff('Account recovery needs your approval', r.id);
   }
 
@@ -551,7 +558,7 @@ export class RecoveryDeskService {
     if (r.status !== 'STOPPED' || policy.recovery_at_ns === null || policy.recovery_passkey !== r.new_key) throw new Refused('not_ready');
     await this.write((c) => this.note(c, 'cancel_signed', r.account, { case: r.id }));
     const keys = this.keysOf(row.statement);
-    return { desk: keys.publicKey, nonce: policy.nonce, signature: keys.sign(recoveryDigest(this.opts.network, r.account, policy.nonce, r.new_key, 'cancel')) };
+    return { desk: keys.publicKey, nonce: policy.nonce, signature: keys.sign(cancelRecoveryDigest(this.opts.network, r.account, policy.nonce, r.new_key)) };
   }
 
   async anchor(seq: string, hash: string): Promise<void> {
@@ -596,6 +603,27 @@ export class RecoveryDeskService {
     await this.event(input.account, 'savings_signed');
     const keys = this.keysOf(row.statement);
     return { digest, desk: keys.starkPublic, signature: keys.signStark(digest) };
+  }
+
+  async treasury(input: { account: string; newKey: string; oldKey: string; business: string; expiresAtNs: string }): Promise<{ desk: string; nonce: string; signature: string }> {
+    const contract = this.opts.treasury;
+    if (!contract) throw new Refused('unavailable');
+    if (!/^[0-9a-f]{32}$/.test(input.business) || !/^\d{1,20}$/.test(input.expiresAtNs)) throw new Refused('bad_request');
+    const left = Number(BigInt(input.expiresAtNs) / 1_000_000n) - this.now();
+    if (left <= 0 || left > RECOVERY_APPROVAL_LIFE_MS) throw new Refused('bad_request');
+    const { row, policy } = await this.live(input.account);
+    if (!row.confirmed_at) throw new Refused('not_found');
+    if (policy.recovery_at_ns !== null || policy.passkeys.length !== 1 || policy.passkeys[0] !== input.newKey || input.oldKey === input.newKey || !row.passkeys.includes(input.oldKey)) throw new Refused('not_approved');
+    let live;
+    try {
+      live = await this.chain.business(contract, input.business);
+    } catch {
+      throw new Refused('unavailable');
+    }
+    if (live.recovery_at_ns !== null || live.members.some((m) => m.key === input.newKey) || !live.members.some((m) => m.key === input.oldKey)) throw new Refused('account_changed');
+    await this.event(input.account, 'treasury_signed');
+    const keys = this.keysOf(row.statement);
+    return { desk: keys.publicKey, nonce: live.nonce, signature: keys.sign(treasuryRecoveryDigest(this.opts.network, contract, input.business, live.nonce, input.oldKey, input.newKey, input.expiresAtNs)) };
   }
 
   async release(r: VaultRelease, approval: PasskeyApproval): Promise<{ role: number; box: SealedBox }> {

@@ -40,7 +40,7 @@ export const txColumns: Column<TxRow>[] = [
     sort: (r) => r.phase,
   },
   { key: 'rail', header: 'Rail', cell: (r) => <span className="whitespace-nowrap text-ink-3">{r.rail}</span>, hideable: true, defaultHidden: true, label: 'Rail' },
-  { key: 'reference', header: 'Reference', cell: (r) => (r.reference ? <Copyable value={r.reference} display={shortId(r.reference, 10, 6)} /> : <span className="text-subtle">—</span>), hideable: true, label: 'Reference' },
+  { key: 'reference', header: 'Reference', cell: (r) => (r.reference ? <Copyable value={r.reference} display={shortId(r.reference, 10, 6)} /> : <span className="text-subtle">—</span>), hideable: true, defaultHidden: true, label: 'Reference' },
   { key: 'id', header: 'Operation ID', cell: (r) => <Copyable value={r.id} display={shortId(r.id)} />, hideable: true, defaultHidden: true, label: 'Operation ID' },
   { key: 'updated', header: 'Last change', cell: (r) => <Time iso={r.updatedAt} relative className="text-muted" />, hideable: true, defaultHidden: true, label: 'Last change', sort: (r) => r.updatedAt },
 ];

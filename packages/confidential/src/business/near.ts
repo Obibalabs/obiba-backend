@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { NEAR_PAYROLL_PROVIDER } from '@obiba/domain';
+import { GoogleAuth } from 'google-auth-library';
 import { Pool } from 'pg';
 import type { AlertSink } from '../alerts';
 import { PayrollDesk } from './desk';
@@ -169,11 +170,18 @@ export function openBusinessService(o: BusinessServiceOptions): BusinessService 
   };
 }
 
-export function signerAccounts(url: string, token: string): NearPayrollRail['accounts'] {
+export function cloudIdentity(url: string): (() => Promise<string>) | null {
+  const { origin, hostname } = new URL(url);
+  if (!hostname.endsWith('.run.app')) return null;
+  const auth = new GoogleAuth();
+  return async () => (await auth.getIdTokenClient(origin)).idTokenProvider.fetchIdToken(origin);
+}
+
+export function signerAccounts(url: string, token: string, identity = cloudIdentity(url)): NearPayrollRail['accounts'] {
   if (!/^https:\/\//.test(url) && !/^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(url)) throw new Error('payroll signer URL must be https or local');
   return async (business, orderId, count) => {
     const q = new URLSearchParams({ business, order_id: orderId, count: String(count) });
-    const res = await fetch(`${url.replace(/\/$/, '')}/v1/accounts?${q}`, { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(10_000), redirect: 'error' });
+    const res = await fetch(`${url.replace(/\/$/, '')}/v1/accounts?${q}`, { headers: { authorization: `Bearer ${token}`, ...(identity ? { 'x-serverless-authorization': `Bearer ${await identity()}` } : {}) }, signal: AbortSignal.timeout(10_000), redirect: 'error' });
     const body = (await res.json().catch(() => null)) as { accounts?: string[] } | null;
     if (!res.ok || !Array.isArray(body?.accounts) || body.accounts.length !== count || body.accounts.some((a) => !/^[0-9a-f]{64}$/.test(a))) throw new Error('payroll signer unavailable');
     return body.accounts;

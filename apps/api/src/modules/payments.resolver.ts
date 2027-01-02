@@ -1,14 +1,15 @@
 import { Inject } from '@nestjs/common';
-import { Args, Context, Mutation, Resolver } from '@nestjs/graphql';
+import { Args, Context, Mutation, Resolver, ID } from '@nestjs/graphql';
 import type { Pool, PoolClient } from 'pg';
 import { withUserTx } from '@obiba/db';
-import { deviceOpPreimage, passkeyApproval, paymentDigest, verifyPasskeyApproval, type OpV2, type PasskeyApproval, type SignedInvoiceV2, emailJob, enqueueEmail, isHexId, newHexId, originLabel, sha256, usdUnits, UNCAPPED_USD, USDC_DECIMALS, type Op } from '@obiba/domain';
+import { deviceOpPreimage, passkeyApproval, paymentDigest, verifyPasskeyApproval, isNearAccountId, type OpV2, type PasskeyApproval, type SignedInvoiceV2, emailJob, enqueueEmail, isHexId, newHexId, originLabel, sha256, usdUnits, UNCAPPED_USD, USDC_DECIMALS, type Op } from '@obiba/domain';
 import type { AuthenticationResponseJSON } from '@simplewebauthn/server';
 import { checkSignedDelegate, type AccountCallV2 } from '@obiba/near';
 import { APP_CONFIG, appOrigin, type AppConfig } from '../config';
 import { appError } from '../errors';
 import { PreparedOp, PrepareTransferInput, SubmitResult } from '../graphql/types';
 import { AuditService } from '../infra/audit';
+import { FeeEngine } from '../infra/fees';
 import { NearChain } from '../infra/near-chain';
 import { PG_POOL, REDIS } from '../infra/tokens';
 import type Redis from 'ioredis';
@@ -107,6 +108,7 @@ export class PaymentsResolver {
     private readonly audit: AuditService,
     private readonly guardian: GuardianClient,
     @Inject(REDIS) private readonly redis: Redis,
+    private readonly fees: FeeEngine,
   ) {}
 
   @Mutation(() => PreparedOp)
@@ -198,6 +200,7 @@ export class PaymentsResolver {
       const receiver = found.accountId;
       if (receiver === accountId || usdcContracts(this.config).includes(receiver)) throw appError('BAD_INPUT', 'recipient');
       if (!found.canReceive) throw appError('RECIPIENT_NOT_REGISTERED', field);
+      if (found.kind === 'EXTERNAL' && (await this.fees.decide('WITHDRAWAL')).bps > 0) throw appError('BAD_INPUT', field);
       const token = await spendToken(this.chain, this.config, accountId, units);
       if (token !== this.config.USDC_CONTRACT) {
         let registered: boolean;
@@ -218,6 +221,32 @@ export class PaymentsResolver {
         memo: null,
       };
       return storePreparedOp(c, this.config, uid, accountId, op, 'execute', { op, guardian_sig: null }, null, requestId);
+    });
+  }
+
+  @Mutation(() => PreparedOp)
+  @RateLimit('quote')
+  @KillSwitch('transfers')
+  async prepareSavingsFunding(@Context('req') req: ObibaRequest, @Args('operationId', { type: () => ID }) operationId: string): Promise<PreparedOp> {
+    const { uid } = identityOf(req);
+    if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(operationId)) throw appError('BAD_INPUT', 'operationId');
+    const due = await withUserTx(this.pool, uid, async (c) => (await c.query<{ deposit_address: string; amount: string; free: boolean; deadline: Date }>('select * from ops.savings_funding_due($1)', [operationId])).rows[0]);
+    if (!due || !isNearAccountId(due.deposit_address)) throw appError('EXPIRED');
+    if (!due.free) throw appError('CONFLICT', 'operationId');
+    const registered = await this.chain.storageRegistered(this.config.USDC_CONTRACT, due.deposit_address).catch(() => false);
+    if (!registered) throw appError('SERVICE_PAUSED');
+    return withUserTx(this.pool, uid, async (c) => {
+      const accountId = await activeAccount(c, uid);
+      const op: Op = {
+        op_id: newHexId(),
+        kind: 'Transfer',
+        token: this.config.USDC_CONTRACT,
+        receiver: due.deposit_address,
+        amount: due.amount,
+        expires_at_ns: (BigInt(Math.min(Date.now() + Number(OP_TTL_NS / 1_000_000n), due.deadline.getTime() - 60_000)) * 1_000_000n).toString(),
+        memo: null,
+      };
+      return storePreparedOp(c, this.config, uid, accountId, op, 'execute', { op, guardian_sig: null }, null);
     });
   }
 

@@ -219,6 +219,36 @@ function csvCell(v: unknown): string {
   return /[",\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
 }
 
+interface ContractsSummary {
+  governance: { signers: string[]; suspended: string | null; standby_at_ns: string | null; proposals: Array<{ id: string; ready_at_ns: string | null }> };
+  pay: { paused: boolean };
+  treasury: { paused: boolean } | null;
+  balances: Array<{ account: string; free: string; low: boolean }>;
+}
+
+const CONTRACTS_STALE_MS = 5 * 60_000;
+
+function contractsSignal(row: { value: ContractsSummary; observed_at: Date } | null): Signal {
+  const base = { key: 'contracts', label: 'Contracts', source: 'NEAR governance, payment and Treasury contracts', href: '/settings' } as const;
+  if (!row) return { ...base, state: 'UNKNOWN', summary: 'The contract watch has not reported yet', observedAt: null };
+  const v = row.value;
+  const observedAt = new Date(row.observed_at).toISOString();
+  if (Date.now() - Date.parse(observedAt) > CONTRACTS_STALE_MS) return { ...base, state: 'STALE', summary: 'The contract watch has stopped reporting', observedAt };
+  const approved = v.governance.proposals.filter((p) => p.ready_at_ns !== null).length;
+  const low = v.balances.filter((b) => b.low).map((b) => b.account);
+  const urgent = [
+    v.pay.paused ? 'Payments are paused on chain' : null,
+    v.treasury?.paused ? 'The Treasury is paused on chain' : null,
+    approved ? `${approved} approved contract change${approved === 1 ? '' : 's'} waiting to take effect` : null,
+    v.governance.suspended ? 'A signer is suspended' : null,
+    v.governance.standby_at_ns ? 'Standby signers are taking over' : null,
+    low.length ? `Low on NEAR: ${low.join(', ')}` : null,
+  ].filter((x): x is string => x !== null);
+  if (urgent.length) return { ...base, state: 'CRITICAL', summary: urgent.join('. '), observedAt };
+  if (v.governance.proposals.length) return { ...base, state: 'WARNING', summary: `${v.governance.proposals.length} contract change${v.governance.proposals.length === 1 ? '' : 's'} proposed`, observedAt };
+  return { ...base, state: 'HEALTHY', summary: 'Contracts running, no changes proposed', observedAt };
+}
+
 export class OpsService {
   private probeCache = new Map<string, { at: number; value: unknown }>();
 
@@ -526,7 +556,13 @@ export class OpsService {
       last.observedAt = balances.find((b) => b.observedAt)?.observedAt ?? null;
     }
     signals.push({ key: 'backups', label: 'Backups', state: 'NOT_CONFIGURED', summary: 'Backup attestations are not reported to this console', source: 'Recovery attestations', observedAt: null, href: '/settings?tab=recovery' });
-    signals.push({ key: 'alerts', label: 'Alert delivery', state: 'NOT_CONFIGURED', summary: 'No external alert channel reports delivery to this console', source: 'Alert delivery records', observedAt: null, href: '/cases?tab=incidents' });
+    const [watched, unsent] = await Promise.all([
+      this.pool.query<{ value: ContractsSummary; observed_at: Date }>("select value, observed_at from ops.chain_state where key = 'contracts'"),
+      this.pool.query<{ total: string; waiting: string }>("select count(*)::text as total, count(*) filter (where sent_at is null and created_at < now() - interval '5 minutes')::text as waiting from ops.security_alerts"),
+    ]);
+    signals.push(contractsSignal(watched.rows[0] ?? null));
+    const late = Number(unsent.rows[0]!.waiting);
+    signals.push({ key: 'alerts', label: 'Alert delivery', state: late > 0 ? 'CRITICAL' : Number(unsent.rows[0]!.total) > 0 ? 'HEALTHY' : 'UNKNOWN', summary: late > 0 ? `${late} security alerts have not been emailed` : Number(unsent.rows[0]!.total) > 0 ? 'Every security alert was handed to email' : 'No security alert has been raised yet', source: 'ops.security_alerts', observedAt: nowIso, href: '/cases?tab=incidents' });
 
     const attention: { key: string; severity: 'CRITICAL' | 'HIGH' | 'MEDIUM'; title: string; detail: string; count: number; since: string | null; href: string }[] = [];
     if (recon.mismatched > 0) attention.push({ key: 'mismatch', severity: 'CRITICAL', title: 'Ledger does not match the chain', detail: `${recon.mismatched} account balances differ from on-chain balances`, count: recon.mismatched, since: recon.oldestMismatch, href: '/ledger?tab=reconciliation' });
@@ -1463,7 +1499,7 @@ export class OpsService {
 export function capabilitiesFor(role: StaffRole): string[] {
   const viewer = ['overview.read', 'transactions.read', 'customers.read.masked', 'ledger.read', 'treasury.read', 'providers.read', 'jobs.read', 'cases.read'];
   const operator = [...viewer, 'customers.search.contact', 'customers.reveal', 'cases.verify', 'review.resolve', 'incidents.manage', 'controls.pause', 'audit.read', 'reports.export', 'employers.read'];
-  const admin = [...operator, 'cases.approve', 'accounts.restrict', 'pilot.approve', 'staff.read', 'employers.review'];
+  const admin = [...operator, 'cases.approve', 'accounts.restrict', 'pilot.approve', 'staff.read', 'employers.review', 'fees.manage'];
   return role === 'admin' ? admin : role === 'operator' ? operator : viewer;
 }
 

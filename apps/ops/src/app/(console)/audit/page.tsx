@@ -21,13 +21,13 @@ const columns: Column<AuditRow>[] = [
   { key: 'action', header: 'Action', cell: (r) => <span className="font-mono text-[12.5px] text-ink">{r.action}</span> },
   { key: 'target', header: 'Resource', cell: (r) => (r.target ? <Copyable value={r.target} display={shortId(r.target, 14, 6)} /> : <span className="text-subtle">—</span>) },
   { key: 'outcome', header: 'Outcome', cell: (r) => <Status tone={OUTCOME[r.outcome]![0]} strong={r.outcome !== 'ALLOWED'}>{OUTCOME[r.outcome]![1]}</Status> },
-  { key: 'details', header: 'Details', cell: (r) => <span className="block max-w-[280px] truncate font-mono text-[12px] text-muted">{Object.keys(r.details).length ? JSON.stringify(r.details) : '—'}</span>, hideable: true, label: 'Details' },
+  { key: 'details', header: 'Details', cell: (r) => <span className="block max-w-[180px] truncate font-mono text-[12px] text-muted">{Object.keys(r.details).length ? JSON.stringify(r.details) : '—'}</span>, hideable: true, label: 'Details' },
 ];
 
 export default function AuditPage() {
   return (
     <>
-      <PageHeader title="Audit trail" description="Append-only record of sensitive views, exports, access changes, requests, approvals and outcomes." />
+      <PageHeader title="Audit trail" />
       <Gated capability="audit.read">
         <AuditBody />
       </Gated>
@@ -46,7 +46,7 @@ function AuditBody() {
   return (
     <>
       <div className="mb-4 flex items-center justify-between gap-4 text-sm text-muted">
-        <span>{res.data?.integrity}</span>
+        <span></span>
         <Freshness observedAt={res.data?.observedAt} refreshing={res.refreshing} onRefresh={res.refresh} />
       </div>
       <DataTable
@@ -85,7 +85,7 @@ function AuditBody() {
               { label: 'Recorded at (UTC)', value: <span className="tnum">{open.at}</span> },
             ]}
           />
-          <h3 className="mt-6 mb-2 text-xs font-medium tracking-[0.04em] text-muted uppercase">Recorded details</h3>
+          <h3 className="mt-6 mb-2 text-md font-semibold text-ink">Recorded details</h3>
           {Object.keys(open.details).length === 0 ? (
             <p className="text-sm text-muted">No additional details were recorded.</p>
           ) : (

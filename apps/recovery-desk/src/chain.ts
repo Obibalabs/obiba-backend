@@ -1,10 +1,11 @@
-import type { AccountPolicyV2, NearRpc } from '@obiba/near';
+import type { AccountPolicyV2, NearRpc, TreasuryBusinessView } from '@obiba/near';
 import { readCouncilAccount, type CouncilAccount } from '@obiba/starknet-service';
 import { hash } from 'starknet';
 
 export interface DeskChain {
   policy(account: string): Promise<AccountPolicyV2 | null>;
   savings(council: string, account: string): Promise<CouncilAccount>;
+  business(treasury: string, id: string): Promise<TreasuryBusinessView>;
 }
 
 export class LiveChain implements DeskChain {
@@ -15,6 +16,10 @@ export class LiveChain implements DeskChain {
     const p = await this.near.view<AccountPolicyV2>(account, 'get_policy', {});
     if (p.version !== 2 || !Array.isArray(p.passkeys) || !/^\d{1,20}$/.test(p.nonce)) throw new Error('account unreadable');
     return p;
+  }
+
+  business(treasury: string, id: string): Promise<TreasuryBusinessView> {
+    return this.near.view<TreasuryBusinessView>(treasury, 'get_business', { business: id });
   }
 
   private async call(to: string, method: string, calldata: string[]): Promise<string[]> {

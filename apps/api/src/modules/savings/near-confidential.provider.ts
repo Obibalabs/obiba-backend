@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import { withUserTx } from '@obiba/db';
+import { appFeesOf, chargedBps, decideFee, type FeeDecision, type TransactionKind } from '@obiba/domain';
 import {
   EvmRpc,
   MAX_QUOTE_DEADLINE_EXTENSION_MS,
@@ -21,6 +22,8 @@ import {
   defaultEarnInstrument,
   deriveEd25519SignerId,
   findBnbConfidentialOrigin,
+  findSavingsRoute,
+  PUBLIC_BALANCE_KEY,
   rescaleUnits,
   validRefundAddress,
   validateRawEd25519MultiPayload,
@@ -90,6 +93,8 @@ export interface HeldSend {
 
 export type EarnVerb = 'ADD' | 'WITHDRAW' | 'EARN_ON' | 'EARN_OFF' | 'MOVE' | 'SEND';
 export type EarnPlace = 'BALANCE' | 'EARN';
+
+const FEE_KIND: Record<EarnVerb, TransactionKind> = { ADD: 'DEPOSIT', WITHDRAW: 'WITHDRAWAL', EARN_ON: 'EARN_ON', EARN_OFF: 'EARN_OFF', MOVE: 'INTERNAL_TRANSFER', SEND: 'CONFIDENTIAL_TRANSFER' };
 
 export interface StoredEarnSigner {
   uid: string;
@@ -262,6 +267,8 @@ function placeAsset(place: EarnPlace): string {
   return place === 'EARN' ? defaultEarnInstrument().assetId : PRIVATE_USDC_ASSET_ID;
 }
 
+const EARN_ON_MINIMUM = 12_000_000n;
+const ON_THE_WAY: ReadonlySet<SavingsOperationState> = new Set(['AUTHORIZED', 'SUBMITTED', 'SUBMISSION_UNKNOWN']);
 const DUST: Readonly<Record<EarnPlace, bigint>> = { BALANCE: 10_000n, EARN: 10_000_000_000_000_000_000_000n };
 
 function accountOfOperation(op: StoredEarnOperation): string {
@@ -350,6 +357,8 @@ export interface NearConfidentialEarnStore {
   hasUnfinishedOperations(uid: string): Promise<boolean>;
   setEarnOn(uid: string, on: boolean): Promise<void>;
   markEmpty(uid: string, emptyAt: string | null): Promise<void>;
+  publicAccount(uid: string): Promise<string | null>;
+  publicArrival(uid: string, hashes: string[], atLeast: string): Promise<string | null>;
 }
 
 function closesForNewRequest(
@@ -363,6 +372,15 @@ function closesForNewRequest(
 
 export class PostgresNearConfidentialEarnStore implements NearConfidentialEarnStore {
   constructor(private readonly pool: Pool) {}
+
+  async publicAccount(uid: string): Promise<string | null> {
+    return withUserTx(this.pool, uid, async (c) => (await c.query<{ account_id: string }>("select account_id from chain.accounts where uid = $1 and status = 'active'", [uid])).rows[0]?.account_id ?? null);
+  }
+
+  async publicArrival(uid: string, hashes: string[], atLeast: string): Promise<string | null> {
+    if (!hashes.length) return null;
+    return withUserTx(this.pool, uid, async (c) => (await c.query<{ tx: string | null }>('select ops.my_public_arrival($1, $2) as tx', [hashes, atLeast])).rows[0]?.tx ?? null);
+  }
 
   async getSigner(uid: string): Promise<StoredEarnSigner | null> {
     return withUserTx(this.pool, uid, async (c) => {
@@ -826,6 +844,18 @@ export class PostgresNearConfidentialEarnStore implements NearConfidentialEarnSt
 }
 
 export class InMemoryNearConfidentialEarnStore implements NearConfidentialEarnStore {
+  readonly publicAccounts = new Map<string, string>();
+  readonly publicArrivals = new Map<string, { txHash: string; units: bigint }>();
+
+  async publicAccount(uid: string): Promise<string | null> {
+    return this.publicAccounts.get(uid) ?? null;
+  }
+
+  async publicArrival(uid: string, hashes: string[], atLeast: string): Promise<string | null> {
+    const seen = this.publicArrivals.get(uid);
+    return seen && hashes.includes(seen.txHash) && seen.units >= BigInt(atLeast) ? seen.txHash : null;
+  }
+
   private readonly signers = new Map<string, StoredEarnSigner>();
   private readonly copies = new Map<string, Map<string, StoredEarnKeyCopy>>();
   private readonly ops = new Map<string, StoredEarnOperation>();
@@ -1053,8 +1083,6 @@ export type NearConfidentialEarnConfig = Pick<
   | 'ONECLICK_BASE_URL'
   | 'ONECLICK_API_KEY'
   | 'ONECLICK_QUOTE_PUBLIC_KEY'
-  | 'ONECLICK_APP_FEE_BPS'
-  | 'ONECLICK_FEE_RECIPIENT'
   | 'NEAR_CONFIDENTIAL_EARN_ENABLED'
   | 'BASE_RPC_PRIMARY_URL'
   | 'BASE_RPC_SECONDARY_URL'
@@ -1143,6 +1171,7 @@ export interface EarnWithdrawalPrepared {
   intentStandard: 'raw_ed25519';
   intentPayload: string;
   signedQuote: string;
+  obibaFeeBps: number;
 }
 
 export interface EarnWithdrawalSubmitResult {
@@ -1193,6 +1222,7 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
   private readonly baseRpcB: VaultRpcClient;
   private readonly bscRpc: BscReceiptRpc;
   private readonly now: () => number;
+  private readonly fees: { decide(kind: TransactionKind): Promise<FeeDecision> } | null;
   private readonly sessions = new Map<string, EarnSession>();
   private readonly challenges = new Map<string, PendingChallenge>();
   private readonly copyChallenges = new Map<string, { challenge: string; expiresAtMs: number }>();
@@ -1207,8 +1237,10 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
       baseRpcB?: VaultRpcClient;
       bscRpc?: BscReceiptRpc;
       now?: () => number;
+      fees?: { decide(kind: TransactionKind): Promise<FeeDecision> };
     } = {},
   ) {
+    this.fees = deps.fees ?? null;
     this.maturity = config.NEAR_NETWORK === 'mainnet' ? 'production_ready' : 'testnet_ready';
     this.client = deps.client ?? new OneClickClient(config.ONECLICK_BASE_URL, config.ONECLICK_API_KEY);
     this.store = deps.store ?? new PostgresNearConfidentialEarnStore(pool);
@@ -1226,11 +1258,9 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
     return this.enabled && this.config.NEAR_CONFIDENTIAL_SENDS_ENABLED === true;
   }
 
-  private appFees(): Array<{ recipient: string; fee: number }> | undefined {
-    if (this.config.ONECLICK_APP_FEE_BPS > 0 && this.config.ONECLICK_FEE_RECIPIENT) {
-      return [{ recipient: this.config.ONECLICK_FEE_RECIPIENT, fee: this.config.ONECLICK_APP_FEE_BPS }];
-    }
-    return undefined;
+  private async feeFor(verb: EarnVerb): Promise<FeeDecision> {
+    const kind = FEE_KIND[verb];
+    return this.fees ? this.fees.decide(kind) : decideFee(kind, 0, null);
   }
 
   private activeSession(signerId: string): EarnSession | null {
@@ -1959,10 +1989,10 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
     if ((await this.store.keyState(ctx.uid)).due) throw new SavingsError('ACCOUNT_NOT_READY', 'the signing key must be replaced first');
     if (!input.dry && !input.requestKey) throw new SavingsError('UNSUPPORTED_VERB', 'requestKey is required');
 
-    const origin = findBnbConfidentialOrigin(input.originKey);
+    const origin = findSavingsRoute(input.originKey);
     if (!origin) throw new SavingsError('UNSUPPORTED_VERB', 'unsupported deposit origin');
     if (!/^[1-9]\d*$/.test(input.amountUnits)) throw new SavingsError('UNSUPPORTED_VERB', 'invalid amount');
-    if (!validRefundAddress('evm', input.refundAddress)) {
+    if (!validRefundAddress(origin.chain, input.refundAddress) || (origin.key === PUBLIC_BALANCE_KEY && input.refundAddress !== (await this.store.publicAccount(ctx.uid)))) {
       throw new SavingsError('UNSUPPORTED_VERB', 'invalid refund address');
     }
 
@@ -1977,7 +2007,7 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
       deadlineIso: requestedDeadline,
       destinationAssetId: into,
       confidentiality: 'basic',
-      appFees: this.appFees(),
+      ...(origin.depositMode ? { depositMode: origin.depositMode } : {}),
     });
     const requestQuote = async () => {
       const res = await this.client.quote(body);
@@ -2054,10 +2084,11 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
     assertPersonalScope(ctx);
     const signer = await this.store.getSigner(ctx.uid);
     if (!signer) throw new SavingsError('ACCOUNT_NOT_READY', 'signer not registered');
-    const dest = findBnbConfidentialOrigin(input.destinationKey);
+    const own = input.destinationKey === PUBLIC_BALANCE_KEY;
+    const dest = own ? findSavingsRoute(PUBLIC_BALANCE_KEY) : findBnbConfidentialOrigin(input.destinationKey);
     if (!dest) throw new SavingsError('UNSUPPORTED_VERB', 'unsupported destination asset');
     if (!/^[1-9]\d*$/.test(input.shareAmountUnits)) throw new SavingsError('UNSUPPORTED_VERB', 'invalid amount');
-    if (!validRefundAddress('evm', input.destinationAddress)) {
+    if (own ? input.destinationAddress !== (await this.store.publicAccount(ctx.uid)) : !validRefundAddress('evm', input.destinationAddress)) {
       throw new SavingsError('UNSUPPORTED_VERB', 'invalid destination address');
     }
 
@@ -2083,6 +2114,7 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
     const signer = await this.store.getSigner(ctx.uid);
     if (!signer) throw new SavingsError('ACCOUNT_NOT_READY', 'signer not registered');
     if (!/^[1-9]\d*$/.test(input.amountUnits)) throw new SavingsError('UNSUPPORTED_VERB', 'invalid amount');
+    if (input.on && BigInt(input.amountUnits) < EARN_ON_MINIMUM) throw new SavingsError('UNSUPPORTED_VERB', 'amount below the earn minimum');
     const wanted = this.newReservation(ctx.uid, {
       requestKey: input.requestKey,
       verb: input.on ? 'EARN_ON' : 'EARN_OFF',
@@ -2167,9 +2199,18 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
   async setEarnOn(ctx: SavingsContext, on: boolean): Promise<boolean> {
     assertPersonalScope(ctx);
     if (on && !this.enabled) throw new SavingsError('PROVIDER_NOT_CONFIGURED', 'earn is disabled');
-    if (!(await this.store.getSigner(ctx.uid))) throw new SavingsError('ACCOUNT_NOT_READY', 'signer not registered');
+    const signer = await this.store.getSigner(ctx.uid);
+    if (!signer) throw new SavingsError('ACCOUNT_NOT_READY', 'signer not registered');
+    if (on && !(await this.hasEarnMoney(signer))) throw new SavingsError('ILLEGAL_TRANSITION', 'no money in earn');
     await this.store.setEarnOn(ctx.uid, on);
     return on;
+  }
+
+  private async hasEarnMoney(signer: StoredEarnSigner): Promise<boolean> {
+    const moves = await this.store.listOperations(signer.uid, 25);
+    if (moves.some((op) => op.verb === 'EARN_ON' && ON_THE_WAY.has(op.state))) return true;
+    const held = await this.fetchHoldings(signer.signerId);
+    return held.ok && BigInt(held.units(placeAsset('EARN'))) >= DUST.EARN;
   }
 
   async readPosition(ctx: SavingsContext): Promise<EarnPosition> {
@@ -2208,6 +2249,7 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
       intentStandard: 'raw_ed25519',
       intentPayload: op.intentPayloadJson,
       signedQuote: op.signedQuoteJson,
+      obibaFeeBps: chargedBps((JSON.parse(op.signedQuoteJson) as QuoteResponse).quoteRequest),
     };
   }
 
@@ -2216,6 +2258,7 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
     destinationAssetId: string,
     op: StoredEarnOperation,
   ): Promise<Omit<OperationPatch, 'updatedAt'>> {
+    const fee = await this.feeFor(op.originKey === PUBLIC_BALANCE_KEY ? 'MOVE' : op.verb);
     const body = buildConfidentialEarnRedeemQuote({
       dry: false,
       earnAssetId: op.originAssetId,
@@ -2227,7 +2270,7 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
       deadlineIso: op.requestedDeadline,
       confidentiality: 'basic',
       ...(op.verb === 'SEND' ? { slippageBps: 0 } : {}),
-      appFees: op.verb === 'MOVE' || op.verb === 'SEND' ? undefined : this.appFees(),
+      ...appFeesOf(fee),
     });
     const res = await this.client.quote(body);
     this.verifiedQuote(res, body, [op.originAssetId], false);
@@ -2297,6 +2340,7 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
       recipient: op.recipientAddress,
       recipientType: op.verb === 'WITHDRAW' ? 'DESTINATION_CHAIN' : 'CONFIDENTIAL_INTENTS',
       confidentiality: 'basic',
+      ...(op.verb === 'WITHDRAW' ? { appFees: parsed.quoteRequest?.appFees as QuoteRequest['appFees'] } : {}),
     };
     const quoteKey = this.config.ONECLICK_QUOTE_PUBLIC_KEY ?? ONECLICK_QUOTE_KEY;
     const sig = checkSignedQuote(parsed, expected, { signedAssetIds: [op.originAssetId] }, quoteKey, { dry: false });
@@ -2469,6 +2513,15 @@ export class NearConfidentialEarnProvider implements ConfidentialSavingsProvider
 
     if (current.verb !== 'WITHDRAW') {
       const moved = await this.move(ctx.uid, current, ['SUBMITTED'], { state: 'CONFIRMED', reason: null, settledUnits });
+      return moved ? settled(moved) : waiting('state_changed');
+    }
+
+    if (current.originKey === PUBLIC_BALANCE_KEY) {
+      const details = statusRes.swapDetails as { destinationChainTxHashes?: Array<{ hash?: unknown }>; nearTxHashes?: unknown[] } | undefined;
+      const hashes = [...(details?.destinationChainTxHashes ?? []).map((h) => h.hash), ...(details?.nearTxHashes ?? [])].filter((h): h is string => typeof h === 'string');
+      const arrivedTx = await this.store.publicArrival(ctx.uid, hashes, current.minOutUnits);
+      if (!arrivedTx) return waiting('awaiting_public_balance');
+      const moved = await this.move(ctx.uid, current, ['SUBMITTED'], { state: 'CONFIRMED', reason: null, destinationTxHash: arrivedTx, settledUnits });
       return moved ? settled(moved) : waiting('state_changed');
     }
 

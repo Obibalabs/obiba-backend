@@ -50,6 +50,22 @@ const Schema = z
     TREASURY_TOKEN: account.optional(),
     TREASURY_SIGNER_URL: z.string().url().optional(),
     TREASURY_SIGNER_TOKEN: z.string().min(32).optional(),
+    TREASURY_SIGNER_AUDIENCE: z.string().url().optional(),
+    SECURITY_ALERT_EMAILS: z
+      .string()
+      .default('')
+      .transform((v) => v.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean))
+      .pipe(z.array(z.string().email()).max(10)),
+    SECURITY_MIN_NEAR: z.coerce.number().min(0.05).max(1000).default(0.5),
+    SECURITY_CONTRACT_MIN_NEAR: z.coerce.number().min(0.005).max(1000).default(0.03),
+    SECURITY_ALERT_PHONES: z
+      .string()
+      .default('')
+      .transform((v) => v.split(',').map((s) => s.trim()).filter(Boolean))
+      .pipe(z.array(z.string().regex(/^\+[1-9]\d{7,14}$/)).max(5)),
+    SASUSYNC_BASE_URL: z.string().url().refine((u) => u.startsWith('https://')).default('https://sms.sasusync.com'),
+    SASUSYNC_API_KEY: z.string().regex(/^[A-Za-z0-9_]{16,128}$/).optional(),
+    SASUSYNC_SENDER_ID: z.string().regex(/^[A-Za-z0-9 ]{3,11}$/).optional(),
     TREASURY_RUNS_INTERVAL_MS: z.coerce.number().int().min(1_000).max(60_000).default(3_000),
     ACCOUNT_DAILY_LIMIT_USD: z.coerce.number().int().min(0).max(100_000).default(0),
     ACCOUNT_CODE_HASH: z.string().regex(/^[1-9A-HJ-NP-Za-km-z]{43,44}$/).optional(),
@@ -160,6 +176,10 @@ const Schema = z
     if (c.RECOVERY_DESKS?.some((v) => v.publicKey === c.GUARDIAN_PUBLIC_KEY)) fail('the recovery desks cannot share a key with the guardian');
     const treasury = [c.TREASURY_CONTRACT, c.TREASURY_TOKEN, c.TREASURY_SIGNER_URL, c.TREASURY_SIGNER_TOKEN];
     if (treasury.some(Boolean) && !treasury.every(Boolean)) fail('TREASURY_CONTRACT, TREASURY_TOKEN, TREASURY_SIGNER_URL and TREASURY_SIGNER_TOKEN go together');
+    if (c.SECURITY_ALERT_PHONES.length > 0 && (!c.SASUSYNC_API_KEY || !c.SASUSYNC_SENDER_ID)) fail('SECURITY_ALERT_PHONES needs SASUSYNC_API_KEY and SASUSYNC_SENDER_ID');
+    if (c.TREASURY_SIGNER_URL && new URL(c.TREASURY_SIGNER_URL).hostname.endsWith('.run.app') && !c.TREASURY_SIGNER_AUDIENCE) fail('TREASURY_SIGNER_AUDIENCE is required for a signer on Cloud Run');
+    if (c.NEAR_NETWORK === 'mainnet' && (!c.GOVERNANCE_CONTRACT || c.SECURITY_ALERT_EMAILS.length === 0)) fail('GOVERNANCE_CONTRACT and SECURITY_ALERT_EMAILS are required on mainnet');
+    if (c.NEAR_NETWORK === 'mainnet' && c.TREASURY_CONTRACT && (!c.RECOVERY_DESKS || !c.GUARDIAN_URL || !c.GUARDIAN_AUDIENCE)) fail('the Treasury needs RECOVERY_DESKS, GUARDIAN_URL and GUARDIAN_AUDIENCE on mainnet');
     if (c.TREASURY_CONTRACT && !c.ONECLICK_QUOTE_PUBLIC_KEY) fail('ONECLICK_QUOTE_PUBLIC_KEY is required for the Treasury');
     if (c.TREASURY_SIGNER_URL && !/^https:\/\//.test(c.TREASURY_SIGNER_URL) && !/^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(c.TREASURY_SIGNER_URL)) fail('TREASURY_SIGNER_URL must be https or local');
     if (c.NEAR_NETWORK === 'mainnet' && [c.TREASURY_CONTRACT, c.TREASURY_TOKEN].some((v) => v && /\.(testnet|sandbox)$/.test(v))) fail('the Treasury contract does not match mainnet');

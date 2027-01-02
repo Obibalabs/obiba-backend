@@ -20,7 +20,7 @@ async function person(tag: string): Promise<Person> {
   await h.admin.query('insert into identity.users(uid, display_name, phone_e164, email, handle, account_name) values ($1, $2, $3, $4, $5, $5)', [
     uid, `Name ${tag}`, `+23320${String(1000000 + seq)}`, `${handle}@example.com`, handle,
   ]);
-  await h.admin.query("insert into chain.accounts(account_id, uid, status) values ($1, $2, 'active')", [`${handle}.obiba.near`, uid]);
+  await h.admin.query("insert into chain.accounts(account_id, uid, status) values ($1, $2, 'active')", [`${handle}.obibajk.near`, uid]);
   const savings = randomUUID();
   await h.admin.query(
     `insert into starknet.accounts(id, owner_uid, account_class, smart_account_address, asset_contract, status, passkey_enabled, gateway_admitted,

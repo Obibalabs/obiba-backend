@@ -15,6 +15,7 @@ test('statements and salary evidence can be undone and applied again', async () 
             to_regprocedure('bridge.treasury_books(text)') is not null as books,
             pg_get_functiondef('ops.payroll_settlement_problem(ops.payroll_payouts)'::regprocedure) as settled,
             pg_get_functiondef('ops.salary_evidence_for(text,text[])'::regprocedure) as evidence`)).rows[0];
+  await db.admin.query(sql('0147_launch_safeguards.rollback.sql'));
   const before = await state();
   expect(before).toMatchObject({ columns: 2, moves: true, books: true });
   expect(before.settled).toContain('near-confidential');
@@ -26,6 +27,7 @@ test('statements and salary evidence can be undone and applied again', async () 
   expect(undone.evidence).not.toContain('self_funded_treasury');
   await db.admin.query(sql('0145_near_statements_and_salary_evidence.sql'));
   expect(await state()).toEqual(before);
+  await db.admin.query(sql('0147_launch_safeguards.sql'));
 });
 
 test('it also applies when the newer tables belong to someone else, as on the server', async () => {

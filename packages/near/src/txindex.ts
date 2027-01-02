@@ -49,7 +49,7 @@ export class FastNearTxIndex {
     return JSON.parse(text) as T;
   }
 
-  async accountTxs(accountId: string, sinceHeight: number, maxPages = 5): Promise<TxHint[]> {
+  async accountTxs(accountId: string, sinceHeight: number, maxPages = 5, everything = false): Promise<TxHint[]> {
     if (!ACCOUNT.test(accountId)) throw new Error('invalid account id');
     const out: TxHint[] = [];
     let max: number | null = null;
@@ -62,10 +62,10 @@ export class FastNearTxIndex {
         const height = r.tx_block_height;
         if (typeof hash !== 'string' || !HASH.test(hash) || typeof height !== 'number' || !Number.isSafeInteger(height)) continue;
         lowest = Math.min(lowest, height);
-        if (height > sinceHeight && r.is_success !== false) out.push({ hash, height });
+        if (height > sinceHeight && (everything || r.is_success !== false)) out.push({ hash, height });
       }
       if (rows.length === 0 || lowest <= sinceHeight || !Number.isFinite(lowest)) break;
-      max = lowest - 1;
+      max = everything && lowest !== max ? lowest : lowest - 1;
     }
     return [...new Map(out.map((h) => [h.hash, h])).values()];
   }

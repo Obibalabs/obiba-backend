@@ -58,7 +58,9 @@ export interface TreasuryOrder {
 export type TreasuryAction =
   | { type: 'pause_order' | 'cancel_order' | 'resume_order'; order_id: string }
   | { type: 'set_policy'; members: Array<{ key: string; roles: number }>; threshold: number }
-  | { type: 'dispute_recovery' };
+  | { type: 'dispute_recovery' }
+  | { type: 'set_limit'; daily_limit: string }
+  | { type: 'unfreeze' };
 
 export interface PayoutLine {
   receiver: string;
@@ -195,8 +197,18 @@ export function deskSetHash(keys: readonly string[]): string {
   return sha256(new Bytes().text('obiba-recovery-desks/v1').raw(deskKeyBytes(keys)).done()).toString('hex');
 }
 
-export function recoveryDigest(networkId: string, account: string, nonce: string, newKey: string, step: 'begin' | 'cancel'): Buffer {
-  return accountDigest(networkId, account, step === 'begin' ? 'BeginRecovery' : 'CancelRecovery', new Bytes().uint(nonce, 8).raw(passkeyBytes(newKey)).done());
+export const RECOVERY_APPROVAL_LIFE_MS = 36 * 3_600_000;
+
+export function recoveryExpiryNs(approvedAtMs: number): string {
+  return (BigInt(approvedAtMs + RECOVERY_APPROVAL_LIFE_MS) * 1_000_000n).toString();
+}
+
+export function recoveryDigest(networkId: string, account: string, nonce: string, newKey: string, expiresAtNs: string): Buffer {
+  return accountDigest(networkId, account, 'BeginRecovery', new Bytes().uint(nonce, 8).raw(passkeyBytes(newKey)).uint(expiresAtNs, 8).done());
+}
+
+export function cancelRecoveryDigest(networkId: string, account: string, nonce: string, newKey: string): Buffer {
+  return accountDigest(networkId, account, 'CancelRecovery', new Bytes().uint(nonce, 8).raw(passkeyBytes(newKey)).done());
 }
 
 export function freezeDigest(networkId: string, account: string, nonce: string, untilNs: string): Buffer {
@@ -239,15 +251,25 @@ export function treasuryActionDigest(networkId: string, treasury: string, busine
     case 'dispute_recovery':
       b.uint(4, 1);
       break;
+    case 'set_limit':
+      b.uint(5, 1).uint(action.daily_limit, 16);
+      break;
+    case 'unfreeze':
+      b.uint(6, 1);
+      break;
     default:
       throw new EncodingError('unknown action');
   }
   return sha256(b.done());
 }
 
-export function treasuryRecoveryDigest(networkId: string, treasury: string, business: string, nonce: string, oldKey: string, newKey: string, cancel: boolean): Buffer {
-  const b = treasuryBytes('obiba-recovery/v1', networkId, treasury, business).uint(nonce, 8);
-  return sha256(b.raw(passkeyBytes(oldKey)).raw(passkeyBytes(newKey)).uint(cancel ? 1 : 0, 1).done());
+export function treasuryRecoveryDigest(networkId: string, treasury: string, business: string, nonce: string, oldKey: string, newKey: string, expiresAtNs: string | null): Buffer {
+  const b = treasuryBytes('obiba-recovery/v2', networkId, treasury, business).uint(nonce, 8);
+  return sha256(b.raw(passkeyBytes(oldKey)).raw(passkeyBytes(newKey)).uint(expiresAtNs ?? 0, 8).done());
+}
+
+export function treasuryFreezeDigest(networkId: string, treasury: string, business: string, untilNs: string): Buffer {
+  return sha256(treasuryBytes('obiba-freeze/v1', networkId, treasury, business).uint(untilNs, 8).done());
 }
 
 export function payoutTree(lines: readonly PayoutLine[]): { root: string; total: string; lines: ProvenLine[] } {
@@ -366,8 +388,9 @@ export function verifyApprovalByKey(approval: PasskeyApproval, rpId: string, dig
     const signature = Buffer.from(approval.signature, 'base64');
     if (auth.length < 37 || auth.length > MAX_AUTHENTICATOR_DATA || client.length > MAX_CLIENT_DATA || signature.length !== 64) return false;
     if (!auth.subarray(0, 32).equals(sha256(Buffer.from(rpId))) || (auth[32]! & 5) !== 5) return false;
-    const said = JSON.parse(client.toString('utf8')) as { type?: unknown; challenge?: unknown; origin?: unknown };
+    const said = JSON.parse(client.toString('utf8')) as { type?: unknown; challenge?: unknown; origin?: unknown; crossOrigin?: unknown; topOrigin?: unknown };
     if (said.type !== 'webauthn.get' || said.challenge !== Buffer.from(digest).toString('base64url') || said.origin !== `https://${rpId}`) return false;
+    if ((said.crossOrigin !== undefined && said.crossOrigin !== false) || said.topOrigin !== undefined) return false;
     const point = passkeyPoint(approval.key);
     const key = createPublicKey({ key: { kty: 'EC', crv: 'P-256', x: point.x.toString('base64url'), y: point.y.toString('base64url') }, format: 'jwk' });
     return nodeVerify('sha256', Buffer.concat([auth, sha256(client)]), { key, dsaEncoding: 'ieee-p1363' }, signature);

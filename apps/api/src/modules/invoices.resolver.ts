@@ -8,6 +8,7 @@ import { APP_CONFIG, appOrigin, explorerTxUrl, type AppConfig } from '../config'
 import { appError } from '../errors';
 import { CreatedInvoice, CreateInvoiceInput, InvoiceView, MerchantInvoice, PreparedOp } from '../graphql/types';
 import { AuditService } from '../infra/audit';
+import { FeeEngine } from '../infra/fees';
 import { InvoiceSigner } from '../infra/invoice-signer';
 import { PG_POOL } from '../infra/tokens';
 import { AddsMoney, Public, RateLimit, RequireMerchant } from '../security/decorators';
@@ -95,6 +96,7 @@ export class InvoicesResolver {
     @Inject(ONECLICK) private readonly oneclick: OneClickClient,
     private readonly chain: NearChain,
     private readonly verifier: IdTokenVerifier,
+    private readonly fees: FeeEngine,
   ) {
     this.origins = new Map(depositOrigins(config).map((o) => [o.key, o]));
   }
@@ -113,6 +115,7 @@ export class InvoicesResolver {
     const ref = input.reference == null ? null : parse(reference, input.reference, 'reference');
     if (input.payerAccount != null && !isNearAccountId(input.payerAccount)) throw appError('BAD_INPUT', 'payerAccount');
     const token = await invoiceToken(this.chain, this.config);
+    const fee = await this.fees.decide('BUSINESS_COLLECTION');
     return withUserTx(this.pool, uid, async (c) => {
       const merchant = await activeAccount(c, uid);
       if (!(await recoverySetUp(c, uid, this.verifier))) throw appError('RECOVERY_SETUP_REQUIRED');
@@ -128,7 +131,7 @@ export class InvoicesResolver {
         merchant,
         token,
         amount: units.toString(),
-        fee_bps: this.config.INVOICE_FEE_BPS,
+        fee_bps: fee.bps,
         expires_at_ns: (nowNs() + BigInt(input.expiresInMinutes) * MINUTE_NS).toString(),
         reference: ref,
         ...(payer ? { payer: payer.account_id } : {}),
@@ -275,7 +278,6 @@ export class InvoicesResolver {
       recipientType: 'DESTINATION_CHAIN',
       deadline: new Date(Number((expires - CROSSCHAIN_MARGIN_NS) / 1_000_000n)).toISOString(),
       customRecipientMsg: JSON.stringify(signedInvoice),
-      ...(this.config.ONECLICK_APP_FEE_BPS > 0 ? { appFees: [{ recipient: this.config.ONECLICK_FEE_RECIPIENT!, fee: this.config.ONECLICK_APP_FEE_BPS }] } : {}),
     };
     let res;
     try {

@@ -40,6 +40,31 @@ export class WebhookSink implements AlertSink {
   }
 }
 
+export class EmailSink implements AlertSink {
+  constructor(
+    private readonly key: string,
+    private readonly from: string,
+    private readonly to: string[],
+  ) {
+    if (to.length === 0) throw new Error('alert emails need an address');
+  }
+
+  async fire(alert: Alert): Promise<void> {
+    if (alert.severity === 'log') return;
+    const text = [alert.summary, ...Object.entries(alert.metrics).map(([k, v]) => `${k}: ${String(v)}`)].join('\n');
+    for (const to of this.to) {
+      const res = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${this.key}` },
+        body: JSON.stringify({ from: this.from, to: [to], subject: `Obiba payroll alert: ${alert.rule}`, text }),
+        redirect: 'error',
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!res.ok) throw new Error(`alert email returned ${res.status}`);
+    }
+  }
+}
+
 export class NtfySink implements AlertSink {
   private readonly url: string;
 

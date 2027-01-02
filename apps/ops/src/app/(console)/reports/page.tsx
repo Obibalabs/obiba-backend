@@ -61,21 +61,20 @@ export default function ReportsPage() {
 
   return (
     <>
-      <PageHeader title="Reports" description="Reproducible exports. Each run records its filters, schema version, source snapshot time and checksum, and the purpose you give is audited." />
+      <PageHeader title="Reports" />
       <Gated capability="reports.export">
-        <div className="grid items-start gap-8 xl:grid-cols-[420px_minmax(0,1fr)]">
-          <Panel>
-            <div className="border-b border-hairline px-5 py-3 text-sm font-semibold text-ink">New report</div>
-            <div className="space-y-5 px-5 py-5">
+        <div className="grid items-start gap-6 lg:grid-cols-[420px_minmax(0,1fr)]">
+          <div>
+            <div className="space-y-6">
               <fieldset>
-                <legend className="mb-2 text-sm font-medium text-ink-2">Report</legend>
-                <div className="space-y-2">
+                <legend className="mb-3 text-md font-semibold">Report</legend>
+                <div className="sheet">
                   {REPORTS.map((r) => (
-                    <label key={r.kind} className={cx('flex cursor-pointer gap-3 rounded-md border px-3 py-2.5', kind === r.kind ? 'border-brand bg-brand-faint' : 'border-line hover:bg-hover')}>
-                      <input type="radio" name="report" checked={kind === r.kind} onChange={() => { setKind(r.kind); setResult(null); }} className="mt-1 accent-[var(--color-action)]" />
+                    <label key={r.kind} className="flex cursor-pointer items-center gap-3 border-b border-hairline py-3.5 last:border-b-0">
+                      <input type="radio" name="report" checked={kind === r.kind} onChange={() => { setKind(r.kind); setResult(null); }} className="accent-[var(--color-action)]" />
                       <span>
-                        <span className="block text-sm font-medium text-ink">{r.title}</span>
-                        <span className="block text-xs text-muted">{r.body}</span>
+                        <span className="block text-md font-medium text-ink">{r.title}</span>
+                        
                       </span>
                     </label>
                   ))}
@@ -89,7 +88,7 @@ export default function ReportsPage() {
                   <TextInput id="r-to" type="date" value={to} onChange={(e) => setTo(e.target.value)} invalid={touched && !!rangeErr} />
                 </Field>
               </div>
-              <Field label="Business purpose" required htmlFor="r-purpose" error={touched ? purposeErr : null} description="Recorded with your identity. Access to a report does not authorize disclosing customer identity.">
+              <Field label="Business purpose" required htmlFor="r-purpose" error={touched ? purposeErr : null}>
                 <TextArea id="r-purpose" value={purpose} onChange={(e) => setPurpose(e.target.value)} invalid={touched && !!purposeErr} maxLength={300} placeholder="e.g. October operations review for finance" />
               </Field>
               {error && <p className="text-sm text-critical" role="alert">{error}</p>}
@@ -97,18 +96,18 @@ export default function ReportsPage() {
                 Generate report
               </Button>
             </div>
-          </Panel>
+          </div>
 
           <div className="min-w-0">
             {!result ? (
-              <Panel className="px-6 py-14 text-center">
-                <div className="text-md font-medium text-ink-2">No report generated in this session</div>
-                <p className="mx-auto mt-1 max-w-md text-sm text-muted">Exports are delivered to your browser only. No shareable links are created, and nothing is stored after you leave this page.</p>
-              </Panel>
+              <div>
+                <h2 className="mb-3 text-md font-semibold">Your report</h2>
+                <p className="sheet py-5 text-muted">None yet</p>
+              </div>
             ) : (
               <>
                 <Section title={REPORTS.find((r) => r.kind === result.kind)?.title} actions={<Button variant="primary" icon={<IconDownload size={14} />} onClick={download}>Download CSV</Button>}>
-                  <Panel className="mb-4 px-5 py-2">
+                  <Panel className="mb-4 py-2">
                     <KeyValues
                       cols={2}
                       rows={[
@@ -125,7 +124,7 @@ export default function ReportsPage() {
                   <Panel className="overflow-x-auto">
                     <table className="w-full text-left">
                       <thead>
-                        <tr className="border-b border-line bg-raised">
+                        <tr className="border-b border-line">
                           {result.columns.map((c) => (
                             <th key={c} className="h-9 px-4 font-mono text-[11.5px] font-medium whitespace-nowrap text-muted">{c}</th>
                           ))}
@@ -141,9 +140,9 @@ export default function ReportsPage() {
                         ))}
                       </tbody>
                     </table>
-                    {result.rows === 0 && <div className="px-5 py-8 text-center text-sm text-muted">The range contains no rows.</div>}
+                    {result.rows === 0 && <div className="py-6 text-sm text-muted">The range contains no rows.</div>}
                   </Panel>
-                  {result.rows > result.preview.length && <p className="mt-2 text-xs text-muted">Showing the first {result.preview.length} of {formatCount(result.rows)} rows. The download contains all of them.</p>}
+                  {result.rows > result.preview.length && <p className="mt-3 text-sm text-muted">Showing the first {result.preview.length} of {formatCount(result.rows)} rows. The download contains all of them.</p>}
                 </Section>
               </>
             )}

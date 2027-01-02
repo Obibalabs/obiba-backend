@@ -1,3 +1,4 @@
+import { decideFee } from '@obiba/domain';
 import { generateKeyPairSync, sign } from 'node:crypto';
 import {
   ConfidentialSavingsRegistry,
@@ -279,8 +280,6 @@ function makeHarness(overrides: {
     ONECLICK_BASE_URL: 'https://1click.chaindefuser.com',
     ONECLICK_API_KEY: 'test-key',
     ONECLICK_QUOTE_PUBLIC_KEY: quoteSigner.quotePublicKey,
-    ONECLICK_APP_FEE_BPS: 0,
-    ONECLICK_FEE_RECIPIENT: undefined,
     BASE_RPC_PRIMARY_URL: 'https://mainnet.base.org',
     BASE_RPC_SECONDARY_URL: 'https://base-rpc.publicnode.com',
     BSC_RPC_URL: 'https://bsc-dataseed.binance.org',
@@ -309,6 +308,7 @@ function makeHarness(overrides: {
     baseRpcB: rpcB,
     bscRpc,
     now: () => clock,
+    fees: { decide: async (kind) => decideFee(kind, 100, 'fees.near') },
   });
 
   async function setupUser(uid: string, kitRef = 'kit-pub-active-1') {
@@ -412,14 +412,13 @@ describe('NearConfidentialEarnProvider Stage 2 backend guarantees', () => {
       ONECLICK_BASE_URL: 'https://1click.chaindefuser.com',
       ONECLICK_API_KEY: null,
       ONECLICK_QUOTE_PUBLIC_KEY: null,
-      ONECLICK_APP_FEE_BPS: 0,
       ONECLICK_FEE_RECIPIENT: null,
       BASE_RPC_PRIMARY_URL: 'https://mainnet.base.org',
       BASE_RPC_SECONDARY_URL: 'https://base-rpc.publicnode.com',
       BSC_RPC_URL: 'https://bsc-dataseed.binance.org',
     };
     const routing = new ConfidentialPayoutRouting();
-    const disabled = new SavingsProviders({} as never, {} as never, {} as never, baseConfig as never, routing);
+    const disabled = new SavingsProviders({} as never, {} as never, {} as never, baseConfig as never, routing, {} as never);
     expect(disabled.registry.list().map((p) => p.id)).toEqual(['stellar-confidential', 'starknet-strk20']);
 
     const enabled = new SavingsProviders(
@@ -428,6 +427,7 @@ describe('NearConfidentialEarnProvider Stage 2 backend guarantees', () => {
       {} as never,
       { ...baseConfig, NEAR_CONFIDENTIAL_EARN_ENABLED: true } as never,
       new ConfidentialPayoutRouting(),
+      {} as never,
     );
     expect(enabled.registry.list().map((p) => p.id)).toEqual([
       'stellar-confidential',
@@ -928,6 +928,79 @@ describe('NearConfidentialEarnProvider Stage 2 backend guarantees', () => {
       await h.provider.submitEarnWithdrawal(alice.ctx, second.operationId, signed(alice.key, second.intentPayload));
       h.setStatus({ status: 'REFUNDED' });
       expect(await h.provider.reconcile(alice.ctx, second.operationId)).toMatchObject({ state: 'FAILED', reason: 'refunded' });
+    });
+
+    it('turns on only with the minimum, and is marked on only while money is going in or already there', async () => {
+      const h = makeHarness({ shares: '0', cash: '20000000' });
+      const alice = await h.setupUser('uid-alice');
+      await h.unlockUser(alice.ctx, alice.key);
+      await expect(h.provider.prepareSwitch(alice.ctx, { on: true, amountUnits: '11999999', requestKey: key(20) })).rejects.toMatchObject({ code: 'UNSUPPORTED_VERB' });
+      await expect(h.provider.setEarnOn(alice.ctx, true)).rejects.toMatchObject({ code: 'ILLEGAL_TRANSITION' });
+      const prepared = await h.provider.prepareSwitch(alice.ctx, { on: true, amountUnits: '12000000', requestKey: key(21) });
+      await expect(h.provider.setEarnOn(alice.ctx, true)).rejects.toMatchObject({ code: 'ILLEGAL_TRANSITION' });
+      await h.provider.submitEarnWithdrawal(alice.ctx, prepared.operationId, signed(alice.key, prepared.intentPayload));
+      expect(await h.provider.setEarnOn(alice.ctx, true)).toBe(true);
+      expect(await h.provider.setEarnOn(alice.ctx, false)).toBe(false);
+    });
+
+    it('charges Obiba only when money leaves, never for adding, Earn on or Earn off', async () => {
+      const h = makeHarness({ shares: SHARES, cash: '20000000' });
+      const alice = await h.setupUser('uid-alice');
+      await h.unlockUser(alice.ctx, alice.key);
+      await h.provider.prepareSwitch(alice.ctx, { on: true, amountUnits: '20000000', requestKey: key(30) });
+      expect(h.lastBody()!.appFees).toBeUndefined();
+      await h.provider.prepareSwitch(alice.ctx, { on: false, amountUnits: SHARES, requestKey: key(31) });
+      expect(h.lastBody()!.appFees).toBeUndefined();
+      for (const [from, k] of [['BALANCE', 32], ['EARN', 33]] as const) {
+        const out = await h.provider.prepareEarnWithdrawal(alice.ctx, { destinationKey: 'USDT_BSC', shareAmountUnits: '20000000', destinationAddress: WALLET, requestKey: key(k), from });
+        expect(h.lastBody()!.appFees).toEqual([{ recipient: 'fees.near', fee: 100 }]);
+        expect(out).toMatchObject({ obibaFeeBps: 100 });
+      }
+      const added = makeHarness();
+      const bob = await added.setupUser('uid-bob');
+      await added.unlockUser(bob.ctx, bob.key);
+      await added.provider.quoteEarnDeposit(bob.ctx, { originKey: 'USDT_BSC', amountUnits: '20000000000000000000', refundAddress: WALLET, dry: false, requestKey: key(34), into: 'BALANCE' });
+      expect(added.lastBody()!.appFees).toBeUndefined();
+    });
+
+    it('takes money from the Public balance and only ever returns it there', async () => {
+      const h = makeHarness({ cash: '0' });
+      const alice = await h.setupUser('uid-alice');
+      await h.unlockUser(alice.ctx, alice.key);
+      h.store.publicAccounts.set('uid-alice', 'alice.obibajk.near');
+      const ask = (refundAddress: string, n: number) => h.provider.quoteEarnDeposit(alice.ctx, { originKey: 'PUBLIC_BALANCE', amountUnits: '15000000', refundAddress, dry: false, requestKey: key(n), into: 'BALANCE' });
+      await expect(ask('mallory.near', 5)).rejects.toMatchObject({ code: 'UNSUPPORTED_VERB' });
+      const q = await ask('alice.obibajk.near', 6);
+      expect(h.lastBody()).toMatchObject({ originAsset: PRIVATE_USDC_ASSET_ID, destinationAsset: PRIVATE_USDC_ASSET_ID, refundTo: 'alice.obibajk.near', recipientType: 'CONFIDENTIAL_INTENTS' });
+      expect(h.lastBody()!.appFees).toBeUndefined();
+      expect(q.operationId).toBeTruthy();
+    });
+
+    it('asks for a payment note on networks that need one and refuses an answer without it', async () => {
+      const h = makeHarness({ cash: '0' });
+      const alice = await h.setupUser('uid-alice');
+      await h.unlockUser(alice.ctx, alice.key);
+      const refundAddress = 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN';
+      await expect(h.provider.quoteEarnDeposit(alice.ctx, { originKey: 'USDC_STELLAR', amountUnits: '200000000', refundAddress, dry: false, requestKey: key(7), into: 'BALANCE' })).rejects.toMatchObject({ code: 'ILLEGAL_TRANSITION' });
+      expect(h.lastBody()).toMatchObject({ depositMode: 'MEMO', refundTo: refundAddress });
+      await expect(h.provider.quoteEarnDeposit(alice.ctx, { originKey: 'SOL', amountUnits: '1', refundAddress, dry: true, into: 'BALANCE' })).rejects.toMatchObject({ code: 'UNSUPPORTED_VERB' });
+    });
+
+    it('moves money to the Public balance free of charge and finishes only when it has arrived', async () => {
+      const h = makeHarness({ cash: '20000000' });
+      const alice = await h.setupUser('uid-alice');
+      await h.unlockUser(alice.ctx, alice.key);
+      h.store.publicAccounts.set('uid-alice', 'alice.obibajk.near');
+      const ask = (destinationAddress: string, n: number) => h.provider.prepareEarnWithdrawal(alice.ctx, { destinationKey: 'PUBLIC_BALANCE', shareAmountUnits: '5000000', destinationAddress, requestKey: key(n), from: 'BALANCE' });
+      await expect(ask('mallory.near', 8)).rejects.toMatchObject({ code: 'UNSUPPORTED_VERB' });
+      const out = await ask('alice.obibajk.near', 9);
+      expect(h.lastBody()).toMatchObject({ recipient: 'alice.obibajk.near', recipientType: 'DESTINATION_CHAIN', destinationAsset: PRIVATE_USDC_ASSET_ID });
+      expect(h.lastBody()!.appFees).toBeUndefined();
+      await h.provider.submitEarnWithdrawal(alice.ctx, out.operationId, signed(alice.key, out.intentPayload));
+      h.setStatus({ status: 'SUCCESS', swapDetails: { destinationChainTxHashes: [{ hash: 'near-tx' }] } });
+      expect(await h.provider.reconcile(alice.ctx, out.operationId)).toMatchObject({ reconciled: false, reason: 'awaiting_public_balance' });
+      h.store.publicArrivals.set('uid-alice', { txHash: 'near-tx', units: BigInt(out.minOutUnits) });
+      expect(await h.provider.reconcile(alice.ctx, out.operationId)).toMatchObject({ reconciled: true, state: 'CONFIRMED', txRef: 'near-tx' });
     });
 
     it('never reuses one request for the other pocket', async () => {

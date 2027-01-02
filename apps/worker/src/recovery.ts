@@ -40,6 +40,7 @@ interface RecoveryRow {
   status: string;
   guardian_sig: string | null;
   guardian_nonce: string | null;
+  approval_expires_ns: string | null;
   cancel_delegate: string | null;
   cancel_call: AccountCallV2 | null;
   contract_version: number;
@@ -86,7 +87,7 @@ export class RecoveryRunner {
 
   private async load(id: string): Promise<RecoveryRow | null> {
     const r = await this.pool.query<RecoveryRow>(
-      `select r.id, r.uid, r.account_id, r.new_public_key, r.status, r.guardian_sig, r.guardian_nonce::text, r.cancel_delegate, r.cancel_call, r.executable_at, r.tx_hashes,
+      `select r.id, r.uid, r.account_id, r.new_public_key, r.status, r.guardian_sig, r.guardian_nonce::text, r.approval_expires_ns::text, r.cancel_delegate, r.cancel_call, r.executable_at, r.tx_hashes,
               r.method, r.kit_signature, a.contract_version,
               (select coalesce(jsonb_agg(jsonb_build_object('desk', v.desk, 'key', v.desk_key, 'nonce', v.nonce::text, 'signature', v.signature)), '[]') from ops.recovery_approvals v where v.case_id = r.support_case_id and v.superseded_at is null) as desk_proofs,
               coalesce((select s.status = 'ESCALATED' from ops.support_cases s where s.id = r.support_case_id), false) as in_review, p.public_key as new_passkey, r.updated_at < now() - interval '2 minutes' as stale
@@ -121,20 +122,29 @@ export class RecoveryRunner {
   }
 
   private beginCall(rec: RecoveryRow): AccountCallV2 | null {
-    if (!rec.new_passkey || !rec.guardian_sig) return null;
+    if (!rec.new_passkey || !rec.guardian_sig || !rec.approval_expires_ns) return null;
+    const recovery = { new_key: this.newKey(rec), expires_at_ns: rec.approval_expires_ns };
     if (rec.method !== 'SUPPORT') {
       if (!rec.kit_signature) return null;
-      return { method: 'begin_recovery', args: { new_key: this.newKey(rec), proofs: { guardian: rec.guardian_sig, recovery_key: rec.kit_signature } } };
+      return { method: 'begin_recovery', args: { recovery, proofs: { guardian: rec.guardian_sig, recovery_key: rec.kit_signature } } };
     }
     const signed = DESKS.flatMap((d) => rec.desk_proofs.filter((p) => p.desk === d && p.nonce === rec.guardian_nonce));
     if (signed.length !== DESKS.length) return null;
-    return { method: 'begin_recovery', args: { new_key: this.newKey(rec), proofs: { guardian: rec.guardian_sig, desks: { keys: signed.map((p) => p.key), sigs: signed.map((p) => p.signature) } } } };
+    return { method: 'begin_recovery', args: { recovery, proofs: { guardian: rec.guardian_sig, desks: { keys: signed.map((p) => p.key), sigs: signed.map((p) => p.signature) } } } };
+  }
+
+  private async expired(rec: RecoveryRow): Promise<boolean> {
+    return BigInt(rec.approval_expires_ns ?? 0) <= (await this.rpc.finalBlock()).timestampNs;
   }
 
   private async begin(rec: RecoveryRow): Promise<RecoveryOutcome> {
     const call = this.beginCall(rec);
     if (!call) {
       await this.finish(rec, 'FAILED', { reason: 'missing_proof' });
+      return 'failed';
+    }
+    if (await this.expired(rec)) {
+      await this.finish(rec, 'FAILED', { reason: 'approval_expired' });
       return 'failed';
     }
     const status = await this.send(rec, 'begin_recovery', null, BEGIN_GAS, undefined, call);
@@ -214,6 +224,10 @@ export class RecoveryRunner {
   async submit(id: string): Promise<RecoveryOutcome> {
     const rec = await this.load(id);
     if (!rec || rec.status !== 'SIGNED' || !rec.guardian_sig || !rec.guardian_nonce) return 'skipped';
+    if (rec.contract_version === 2 && !rec.approval_expires_ns) {
+      await this.finish(rec, 'FAILED', { reason: 'approval_expired' });
+      return 'failed';
+    }
     if (rec.contract_version === 2 && !this.beginCall(rec)) return 'skipped';
     const claimed = await this.pool.query("update ops.recoveries set status = 'SUBMITTED', updated_at = now() where id = $1 and status = 'SIGNED'", [rec.id]);
     if (!claimed.rowCount) return 'skipped';

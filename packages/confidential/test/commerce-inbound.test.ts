@@ -27,10 +27,10 @@ const treasury = async () =>
 beforeAll(async () => {
   dbs = await startTwoDatabases();
   await dbs.liveAdmin.query("insert into identity.users(uid, display_name, handle, email, phone_e164) values ($1, 'Ama Owner', 'ciowner', 'ci@example.com', '+233260000001')", [OWNER]);
-  await dbs.liveAdmin.query("insert into chain.accounts(account_id, uid, status) values ('u-ciowner001.obiba.near', $1, 'active')", [OWNER]);
+  await dbs.liveAdmin.query("insert into chain.accounts(account_id, uid, status) values ('u-ciowner001.obibajk.near', $1, 'active')", [OWNER]);
   await dbs.liveAdmin.query(
     `insert into ops.businesses(business_id, owner_uid, owner_account, name, legal_name, category, city, support_email, prefix)
-     values ($1, $2, 'u-ciowner001.obiba.near', 'Kova Audio', 'Kova Audio Ltd', 'Retail', 'Accra', 'help@kova.test', 'KA')`,
+     values ($1, $2, 'u-ciowner001.obibajk.near', 'Kova Audio', 'Kova Audio Ltd', 'Retail', 'Accra', 'help@kova.test', 'KA')`,
     [BUSINESS, OWNER],
   );
   await dbs.liveAdmin.query("insert into ops.business_members(business_id, uid, role, added_by) values ($1, $2, 'admin', $2)", [BUSINESS, OWNER]);

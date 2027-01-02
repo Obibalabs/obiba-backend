@@ -19,6 +19,7 @@ export const BLOCK_STREAM = 'blocks';
 export class CursorConflictError extends Error {}
 
 const HEX_ID = /^[0-9a-f]{32}$/;
+const ACCOUNT_WARNINGS = new Set(['guardian_change_proposed', 'upgrade_scheduled', 'recovery_started', 'frozen']);
 const NO_PUBLISH: EventPublisher = { publish: async () => 0 };
 
 type Notice = { uid: string } & UserEvent;
@@ -82,7 +83,7 @@ export class Ingestor {
       const pendingRequests: Array<{ opId: string; txHash: string | null }> = [];
       for (const e of events.obiba) await this.settle(c, e, notices, pendingRequests);
       const fresh: TransferEvent[] = [];
-      for (const t of events.transfers) if (await this.record(c, t, tracked, t.txHash ?? null, height, true)) fresh.push(t);
+      for (const t of events.transfers) if (await this.record(c, t, tracked, t.txHash ?? null, height, true, block?.at ?? null)) fresh.push(t);
       await this.settleRequests(c, pendingRequests, notices);
       for (const t of fresh) await this.emailCredits(c, [t], tracked, t.txHash ?? null);
       notices.push(...(await this.balanceNotices(c, events.transfers, tracked)));
@@ -124,15 +125,15 @@ export class Ingestor {
     return r.rows.map((x) => ({ uid: x.uid, kind: 'balance' as const, id: x.account_id, status: 'POSTED' }));
   }
 
-  private async record(c: PoolClient, t: TransferEvent, tracked: Set<string>, txHash: string | null, height: bigint, onlyRelevant: boolean): Promise<boolean> {
+  private async record(c: PoolClient, t: TransferEvent, tracked: Set<string>, txHash: string | null, height: bigint, onlyRelevant: boolean, at: Date | null = null): Promise<boolean> {
     const token = this.tokens.get(t.token);
     if (!token) return false;
     const relevant = tracked.has(t.from) || tracked.has(t.to) || [t.from, t.to].includes(this.cfg.payContract);
     if (onlyRelevant && !relevant) return false;
     const inserted = await c.query(
-      `insert into chain.events(receipt_id, log_index, block_height, kind, token, from_account, to_account, amount, tx_hash, raw)
-       values ($1, $2, $3, 'ft_transfer', $4, $5, $6, $7, $8, $9) on conflict do nothing`,
-      [t.receiptId, t.logIndex, height.toString(), t.token, t.from, t.to, t.amount.toString(), txHash, JSON.stringify({ memo: t.memo })],
+      `insert into chain.events(receipt_id, log_index, block_height, kind, token, from_account, to_account, amount, tx_hash, raw, block_at)
+       values ($1, $2, $3, 'ft_transfer', $4, $5, $6, $7, $8, $9, $10) on conflict do nothing`,
+      [t.receiptId, t.logIndex, height.toString(), t.token, t.from, t.to, t.amount.toString(), txHash, JSON.stringify({ memo: t.memo }), at],
     );
     if (!relevant) return false;
     const ids: string[] = [];
@@ -334,6 +335,15 @@ export class Ingestor {
         if (settled) pendingRequests.push({ opId, txHash: e.txHash ?? null });
         notices.push({ uid: row.uid, kind: 'op', id: opId, status });
       }
+      return;
+    }
+    if (ACCOUNT_WARNINGS.has(e.event) && e.emitter.endsWith(`.${this.cfg.accountSuffix.replace(/^\./, '')}`)) {
+      const ref = `${e.receiptId}:${e.logIndex}`;
+      const warned = (await c.query<{ uid: string | null }>('select ops.observe_account_event($1, $2, $3) as uid', [e.emitter, e.event, ref])).rows[0]?.uid;
+      if (!warned) return;
+      const made = await c.query("select ops.record_notification($1, 'ACCOUNT_CHANGE_STARTED', $2, 'A security change is waiting', 'If this was not you, contact support now.', '/account', 'security', 'personal')", [warned, ref]);
+      if (made.rowCount) notices.push({ uid: warned, kind: 'notification', id: ref, status: 'ACCOUNT_CHANGE_STARTED' });
+      await c.query("insert into infra.outbox(topic, payload) values ('notify.email', $1)", [JSON.stringify({ uid: warned, kind: 'ACCOUNT_CHANGE_STARTED', ref })]);
       return;
     }
     if (e.event === 'invoice_paid' && e.emitter === this.cfg.payContract) {

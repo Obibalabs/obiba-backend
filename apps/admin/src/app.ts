@@ -1,4 +1,4 @@
-import {
+import { Optional,
   BadRequestException,
   Body,
   CanActivate,
@@ -29,6 +29,8 @@ import { AdminError, AdminService, type ReviewType } from './admin';
 import { ROLES, type StaffRole } from './config';
 import { IapVerifier } from './iap';
 import { CONSOLE_HTML } from './console';
+import { FeesService } from './fees';
+import { SecurityService } from './security';
 import { OpsService } from './ops';
 import { SupportService } from './support';
 
@@ -189,7 +191,10 @@ class SupportController {
 @Controller('v1')
 @UseGuards(StaffGuard)
 class AdminController {
-  constructor(private readonly admin: AdminService) {}
+  constructor(
+    private readonly admin: AdminService,
+    @Optional() private readonly security?: SecurityService,
+  ) {}
 
   @Get('me')
   me(@Req() req: StaffRequest) {
@@ -223,7 +228,11 @@ class AdminController {
   @Role('admin')
   @HttpCode(200)
   accountStatus(@Req() req: StaffRequest, @Param('accountId') accountId: string, @Body() body: { status?: unknown; note?: unknown }) {
-    return run(() => this.admin.setAccountStatus(req.staff!.email, accountId, body?.status, body?.note));
+    return run(async () => {
+      const done = await this.admin.setAccountStatus(req.staff!.email, accountId, body?.status, body?.note);
+      const chain = this.security && done.status === 'frozen' ? await this.security.freezeOnChain(req.staff!.email, accountId, body?.note) : null;
+      return chain ? { ...done, chain } : done;
+    });
   }
 
   @Get('kill-switches')
@@ -280,6 +289,36 @@ class AdminController {
   @HttpCode(200)
   reviewEmployer(@Req() req: StaffRequest, @Param('businessId') businessId: string, @Body() body: { verified?: unknown; note?: unknown }) {
     return run(() => this.admin.reviewEmployer(req.staff!.email, businessId, body?.verified, body?.note));
+  }
+}
+
+@Controller('v1')
+@UseGuards(StaffGuard)
+class SecurityController {
+  constructor(private readonly security: SecurityService) {}
+
+  @Get('ops/security')
+  overview() {
+    return run(() => this.security.overview());
+  }
+
+  @Get('accounts/:accountId/security')
+  account(@Param('accountId') accountId: string) {
+    return run(() => this.security.recent(accountId));
+  }
+
+  @Post('accounts/:accountId/stop-changes')
+  @Role('admin')
+  @HttpCode(200)
+  stopChanges(@Req() req: StaffRequest, @Param('accountId') accountId: string, @Body() body: { note?: unknown }) {
+    return run(() => this.security.request(req.staff!.email, 'STOP_CHANGES', accountId, body?.note));
+  }
+
+  @Post('businesses/:businessId/freeze')
+  @Role('admin')
+  @HttpCode(200)
+  freezeBusiness(@Req() req: StaffRequest, @Param('businessId') businessId: string, @Body() body: { note?: unknown }) {
+    return run(() => this.security.request(req.staff!.email, 'FREEZE_BUSINESS', businessId, body?.note));
   }
 }
 
@@ -400,16 +439,50 @@ class OpsController {
   }
 }
 
+@Controller('v1/ops/fees')
+@UseGuards(StaffGuard)
+class FeesController {
+  constructor(private readonly fees: FeesService) {}
+
+  @Get()
+  overview() {
+    return run(() => this.fees.overview());
+  }
+
+  @Post('changes')
+  @Role('admin')
+  @HttpCode(201)
+  propose(@Req() req: StaffRequest, @Body() body: Record<string, unknown>) {
+    return run(() => this.fees.propose(req.staff!.email, body ?? {}));
+  }
+
+  @Post('changes/:id/approve')
+  @Role('admin')
+  @HttpCode(200)
+  approve(@Req() req: StaffRequest, @Param('id') id: string) {
+    return run(() => this.fees.decide(req.staff!.email, id, true));
+  }
+
+  @Post('changes/:id/reject')
+  @Role('admin')
+  @HttpCode(200)
+  reject(@Req() req: StaffRequest, @Param('id') id: string) {
+    return run(() => this.fees.decide(req.staff!.email, id, false));
+  }
+}
+
 @Module({})
 export class AdminModule {
-  static create(admin: AdminService, iap: IapVerifier, staff: Map<string, StaffRole>, support: SupportService, console: ConsoleSettings = { devStaff: null }, ops?: OpsService): DynamicModule {
+  static create(admin: AdminService, iap: IapVerifier, staff: Map<string, StaffRole>, support: SupportService, console: ConsoleSettings = { devStaff: null }, ops?: OpsService, security?: SecurityService, fees?: FeesService): DynamicModule {
     return {
       module: AdminModule,
-      controllers: ops ? [HealthController, AdminController, SupportController, OpsController] : [HealthController, AdminController, SupportController],
+      controllers: [HealthController, AdminController, SupportController, ...(security ? [SecurityController] : []), ...(fees ? [FeesController] : []), ...(ops ? [OpsController] : [])],
       providers: [
         { provide: AdminService, useValue: admin },
         { provide: SupportService, useValue: support },
         ...(ops ? [{ provide: OpsService, useValue: ops }] : []),
+        ...(security ? [{ provide: SecurityService, useValue: security }] : []),
+        ...(fees ? [{ provide: FeesService, useValue: fees }] : []),
         { provide: IapVerifier, useValue: iap },
         { provide: STAFF, useValue: staff },
         { provide: CONSOLE, useValue: console },

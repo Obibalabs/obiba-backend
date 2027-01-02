@@ -323,7 +323,7 @@ interface DepositPollRow {
   status: string;
   stale: boolean;
   expired: boolean;
-  tx_hashes: unknown;
+  tx_hashes: { origin?: string[]; near?: string[] } | null;
   origin_asset: string;
   amount_formatted: string | null;
   source_chain_id: string | null;
@@ -518,6 +518,16 @@ export class DepositPoller {
     return 'shielding_pending';
   }
 
+  private async askForCredit(depositId: string, txHashes: string[]): Promise<void> {
+    for (const hash of txHashes.filter((h) => /^[1-9A-HJ-NP-Za-km-z]{32,64}$/.test(h))) {
+      await this.pool.query(
+        `insert into infra.outbox(topic, payload) select $1, $2::jsonb
+          where not exists (select 1 from infra.outbox o where o.topic = $1 and o.payload->>'deposit_id' = $3 and o.payload->>'tx_hash' = $4 and o.created_at > now() - interval '1 minute')`,
+        [TOPICS.ingest, JSON.stringify({ tx_hash: hash, sender: this.intentsSender, deposit_id: depositId }), depositId, hash],
+      );
+    }
+  }
+
   async pollBatch(limit = 25): Promise<number> {
     const rows = (
       await this.pool.query<DepositPollRow>(
@@ -531,11 +541,12 @@ export class DepositPoller {
              or (status = 'EXPIRED' and coalesce(provider, '') <> 'starknet_direct' and (next_check_at is null or next_check_at <= now())
                  and exists (select 1 from ops.evm_source_transfers t where t.deposit_id = ops.deposits.id and t.direction = 'in' and t.status = 'final')
                  and not exists (select 1 from ops.evm_source_transfers t where t.deposit_id = ops.deposits.id and t.direction = 'out' and t.status = 'final'))
-          order by updated_at limit $4`,
+          order by next_check_at nulls first, updated_at limit $4`,
         [ACTIVE_DEPOSIT_STATES, VERIFY_TIMEOUT_MINUTES, QUOTE_GRACE_HOURS, limit],
       )
     ).rows;
     let moved = 0;
+    if (rows.length) await this.pool.query('update ops.deposits set next_check_at = clock_timestamp() where id = any($1)', [rows.map((r) => r.id)]);
     for (const d of rows) {
       if (d.status === 'VERIFYING_SETTLEMENT' && d.stale) {
         moved += await this.move(d, 'REVIEW_REQUIRED', { reason: 'settlement_not_verified' });
@@ -555,7 +566,7 @@ export class DepositPoller {
         await this.pool.query('update ops.deposits set check_failures = 0, next_check_at = null, last_error = null, provider_status = $2 where id = $1', [d.id, String(st.status).slice(0, 40)]);
       }
       const hashes = swapHashes(st);
-      const hashesChanged = JSON.stringify(hashes) !== JSON.stringify(d.tx_hashes ?? {});
+      const hashesChanged = hashes.origin.join() !== (d.tx_hashes?.origin ?? []).join() || hashes.near.join() !== (d.tx_hashes?.near ?? []).join();
       let next = depositState(st.status);
       if (d.expired && d.status === 'AWAITING_DEPOSIT' && (!next || next === 'AWAITING_DEPOSIT')) next = 'EXPIRED';
       if (d.status === 'EXPIRED' && (!next || next === 'AWAITING_DEPOSIT' || next === 'EXPIRED')) {
@@ -569,6 +580,7 @@ export class DepositPoller {
         }
         const destChain = (d.destination_chain ?? (d.destination_network?.startsWith('stellar') ? 'stellar' : 'near')).toLowerCase();
         if (d.status === 'VERIFYING_SETTLEMENT' && destChain === 'near' && d.business_id && (await this.settleTreasury(d, hashes.near))) moved++;
+        if (d.status === 'VERIFYING_SETTLEMENT' && destChain === 'near' && !d.business_id) await this.askForCredit(d.id, hashes.near);
         if (d.status === 'VERIFYING_SETTLEMENT' && destChain === 'stellar') {
           const stellarHash =
             (st.swapDetails?.destinationChainTxHashes ?? []).map((x) => x.hash).find((h) => typeof h === 'string' && /^[0-9a-fA-F]{64}$/.test(h)) ??
@@ -697,58 +709,114 @@ export class DepositPoller {
   }
 }
 
+const SETTLED_BLOCKS = 900n;
+const CHECKED_WITHIN_MS = 180_000;
+const LATE_RECORD_MINUTES = 30;
+
 export class Reconciler {
   constructor(
     private readonly pool: Pool,
     private readonly rpc: NearRpc,
     private readonly tokens: TokenSpec[],
     private readonly log: Logger,
+    private readonly checkedAt: ((accountId: string) => Promise<number | null>) | null = null,
+    private readonly rescan: ((accountId: string) => Promise<number>) | null = null,
   ) {}
 
-  async reconcile(limit = 50): Promise<{ checked: number; mismatched: string[]; height: bigint }> {
+  async reconcile(limit = 50): Promise<{ checked: number; mismatched: string[]; recovered: string[]; late: string[]; height: bigint }> {
     const final = (await this.rpc.finalBlock()).height;
     const cursor = (await this.pool.query<{ block_height: string }>("select block_height::text from chain.cursor where stream = 'blocks'")).rows[0];
-    const height = cursor && BigInt(cursor.block_height) < final ? BigInt(cursor.block_height) : final;
-    const accounts = (await this.pool.query<{ account_id: string }>("select account_id from chain.accounts where status = 'active' order by account_id limit $1", [limit])).rows;
+    const settled = !cursor && this.checkedAt && final > SETTLED_BLOCKS ? final - SETTLED_BLOCKS : final;
+    const height = cursor && BigInt(cursor.block_height) < final ? BigInt(cursor.block_height) : settled;
+    const accounts = (
+      await this.pool.query<{ account_id: string; status: string; waiting: boolean }>(
+        `select a.account_id, a.status, coalesce(s.mismatched_since < now() - make_interval(mins => $2), false) as waiting
+           from chain.accounts a
+           left join ops.reconciliation_state s on s.account_id = a.account_id
+          where a.status = 'active' or (a.status = 'frozen' and s.frozen_at is not null)
+          order by case when s.frozen_at is null then s.tried_at else s.tried_at - interval '1 hour' end nulls first, a.account_id
+          limit $1`,
+        [limit, LATE_RECORD_MINUTES],
+      )
+    ).rows;
     const mismatched: string[] = [];
-    const currencies = [...new Set(this.tokens.map((t) => t.currency))];
-    for (const { account_id } of accounts) {
-      for (const currency of currencies) {
-        const group = this.tokens.filter((t) => t.currency === currency);
-        const ledger = await this.pool.query<{ posted: string }>(
-          `select coalesce(sum(e.amount), 0)::text as posted
-             from ledger.entries e
-             join ledger.journals j on j.id = e.journal_id
-             join ledger.accounts a on a.id = e.account_id
-             left join chain.events ev on ev.receipt_id = j.source->>'receipt_id' and ev.log_index = (j.source->>'log_index')::integer
-            where a.domain = 'REAL' and a.kind = 'WALLET' and a.ref = $1 and a.currency = $2
-              and (ev.block_height is null or ev.block_height <= $3)`,
-          [`wallet:${account_id}`, currency, height.toString()],
-        );
-        const posted = BigInt(ledger.rows[0]?.posted ?? '0');
-        let chain = 0n;
-        for (const t of group) chain += BigInt(await this.rpc.view<string>(t.token, 'ft_balance_of', { account_id }, height));
-        const matched = posted === chain;
-        const token = group.map((t) => t.token).join(',');
-        await this.pool.query('insert into ops.reconciliation_runs(account_id, token, ledger_posted, chain_balance, matched) values ($1, $2, $3, $4, $5)', [
-          account_id,
-          token,
-          posted.toString(),
-          chain.toString(),
-          matched,
-        ]);
-        if (!matched) {
-          mismatched.push(account_id);
-          await this.pool.query("update chain.accounts set status = 'frozen' where account_id = $1 and status = 'active'", [account_id]);
-          await this.pool.query("insert into audit.log(actor, action, target, outcome, details) values ('reconciler', 'ledger.mismatch', $1, 'FAILED', $2)", [
-            account_id,
-            JSON.stringify({ token, ledger: posted.toString(), chain: chain.toString() }),
-          ]);
-          this.log.error({ account_id, token }, 'ledger does not match chain; outgoing operations paused for this account');
-        }
+    const recovered: string[] = [];
+    const late: string[] = [];
+    for (const { account_id, status, waiting } of accounts) {
+      await this.pool.query('insert into ops.reconciliation_state(account_id) values ($1) on conflict (account_id) do update set tried_at = now()', [account_id]);
+      if (!cursor && this.checkedAt && Date.now() - ((await this.checkedAt(account_id)) ?? 0) > CHECKED_WITHIN_MS) continue;
+      const wrong = await this.compare(account_id, height);
+      if (wrong.length === 0) {
+        if (await this.recover(account_id)) recovered.push(account_id);
+        continue;
       }
+      if (status === 'frozen') {
+        await this.rescan?.(account_id);
+        continue;
+      }
+      if (!waiting && this.rescan && (await this.rescan(account_id)) > 0) {
+        await this.pool.query('update ops.reconciliation_state set mismatched_since = coalesce(mismatched_since, now()) where account_id = $1', [account_id]);
+        late.push(account_id);
+        continue;
+      }
+      mismatched.push(account_id);
+      await this.freeze(account_id, wrong);
     }
-    return { checked: accounts.length, mismatched, height };
+    return { checked: accounts.length, mismatched, recovered, late, height };
+  }
+
+  private async compare(accountId: string, height: bigint): Promise<Array<{ token: string; ledger: string; chain: string }>> {
+    const wrong: Array<{ token: string; ledger: string; chain: string }> = [];
+    for (const currency of new Set(this.tokens.map((t) => t.currency))) {
+      const group = this.tokens.filter((t) => t.currency === currency);
+      const ledger = await this.pool.query<{ posted: string }>(
+        `select coalesce(sum(e.amount), 0)::text as posted
+           from ledger.entries e
+           join ledger.journals j on j.id = e.journal_id
+           join ledger.accounts a on a.id = e.account_id
+           left join chain.events ev on ev.receipt_id = j.source->>'receipt_id' and ev.log_index = (j.source->>'log_index')::integer
+          where a.domain = 'REAL' and a.kind = 'WALLET' and a.ref = $1 and a.currency = $2
+            and (ev.block_height is null or ev.block_height <= $3)`,
+        [`wallet:${accountId}`, currency, height.toString()],
+      );
+      const posted = BigInt(ledger.rows[0]?.posted ?? '0');
+      let chain = 0n;
+      for (const t of group) chain += BigInt(await this.rpc.view<string>(t.token, 'ft_balance_of', { account_id: accountId }, height));
+      const token = group.map((t) => t.token).join(',');
+      await this.pool.query('insert into ops.reconciliation_runs(account_id, token, ledger_posted, chain_balance, matched) values ($1, $2, $3, $4, $5)', [
+        accountId,
+        token,
+        posted.toString(),
+        chain.toString(),
+        posted === chain,
+      ]);
+      if (posted !== chain) wrong.push({ token, ledger: posted.toString(), chain: chain.toString() });
+    }
+    return wrong;
+  }
+
+  private async recover(accountId: string): Promise<boolean> {
+    return withTx(this.pool, async (c) => {
+      const state = (await c.query<{ frozen: boolean }>('select frozen_at is not null as frozen from ops.reconciliation_state where account_id = $1 for update', [accountId])).rows[0];
+      const healed = state?.frozen ? await c.query("update chain.accounts set status = 'active' where account_id = $1 and status = 'frozen'", [accountId]) : null;
+      await c.query('update ops.reconciliation_state set mismatched_since = null, frozen_at = null where account_id = $1 and (mismatched_since is not null or frozen_at is not null)', [accountId]);
+      if (!healed?.rowCount) return false;
+      await c.query("insert into audit.log(actor, action, target, outcome, details) values ('reconciler', 'ledger.matched', $1, 'ALLOWED', '{}')", [accountId]);
+      this.log.warn({ account_id: accountId }, 'ledger matches chain again; outgoing operations resumed for this account');
+      return true;
+    });
+  }
+
+  private async freeze(accountId: string, wrong: Array<{ token: string; ledger: string; chain: string }>): Promise<void> {
+    await withTx(this.pool, async (c) => {
+      const frozen = await c.query("update chain.accounts set status = 'frozen' where account_id = $1 and status = 'active'", [accountId]);
+      if (!frozen.rowCount) return;
+      await c.query('update ops.reconciliation_state set mismatched_since = coalesce(mismatched_since, now()), frozen_at = now() where account_id = $1', [accountId]);
+      for (const w of wrong) {
+        await c.query("insert into audit.log(actor, action, target, outcome, details) values ('reconciler', 'ledger.mismatch', $1, 'FAILED', $2)", [accountId, JSON.stringify(w)]);
+      }
+      this.log.error({ account_id: accountId }, 'ledger does not match chain; outgoing operations paused for this account');
+    });
   }
 
   async reapHolds(limit = 100): Promise<number> {

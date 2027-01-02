@@ -75,11 +75,11 @@ beforeAll(async () => {
     TREASURY_CONTRACT: 'treasury.obiba.test.near', TREASURY_TOKEN: 'usdc.test.near', TREASURY_SIGNER_URL: 'http://127.0.0.1:9', TREASURY_SIGNER_READ_TOKEN: 'r'.repeat(40),
   });
   for (const [i, [uid, handle]] of ([[OWNER, 'owner_rec'], [AUDITOR, 'auditor_rec'], [STRANGER, 'stranger_rec'], [CLERK, 'clerk_rec']] as const).entries()) {
-    await seedUser(db, uid, { account: `u-rec000000${i}.obiba.near`, handle, merchant: uid === OWNER });
+    await seedUser(db, uid, { account: `u-rec000000${i}.obibajk.near`, handle, merchant: uid === OWNER });
   }
   await db.admin.query("update identity.users set display_name = 'Ama Mensah' where uid = $1", [OWNER]);
   for (const uid of [OWNER, CLERK, AUDITOR]) await addPasskey(uid);
-  await db.admin.query("insert into ops.businesses(business_id, owner_uid, owner_account, name, legal_name, category, city, support_email, prefix) values ($1, $2, 'u-rec0000000.obiba.near', 'Kova', 'Kova Ltd', 'Services', 'Accra', 't@example.com', 'KA')", [BUSINESS, OWNER]);
+  await db.admin.query("insert into ops.businesses(business_id, owner_uid, owner_account, name, legal_name, category, city, support_email, prefix) values ($1, $2, 'u-rec0000000.obibajk.near', 'Kova', 'Kova Ltd', 'Services', 'Accra', 't@example.com', 'KA')", [BUSINESS, OWNER]);
   await db.admin.query("insert into ops.business_members(business_id, uid, role, added_by) values ($1, $2, 'admin', $2), ($1, $3, 'payroll_maker', $2) on conflict do nothing", [BUSINESS, OWNER, CLERK]);
   await db.admin.query("insert into ops.savings_earn_signers(uid, public_key, signer_id) values ($1, 'ed25519:11111111111111111111111111111112', $2)", [OWNER, SIGNER]);
   for (const [n, units] of [[-40, '7000000'], [-20, '3000000'], [-5, '9000000']] as const) {

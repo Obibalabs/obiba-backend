@@ -545,6 +545,14 @@ export const BUILDERS: Builders = {
       { t: 'cta', label: 'Open Obiba', href: open(ctx, '/home') },
     ]),
 
+  SECURITY_ALERT: (d) =>
+    doc(`Security alert: ${d.title}`, d.summary, 'Security', [
+      { t: 'title', eyebrow: d.severity === 'CRITICAL' ? 'Act now' : 'Security alert', text: `${d.title}.` },
+      { t: 'p', text: d.summary },
+      { t: 'rows', rows: [{ label: 'Severity', value: d.severity === 'CRITICAL' ? 'Critical' : d.severity === 'HIGH' ? 'High' : 'Medium', tone: 'critical' }, { label: 'Date', value: formatTime(d.at) }] },
+      { t: 'p', text: 'An incident is open for this in the operations console.' },
+    ]),
+
   PRIVATE_PAYMENT_CLOSED: (d, ctx) =>
     doc(
       d.outcome === 'COMPLETED' ? 'Your payment was received' : d.outcome === 'EXPIRED' ? 'Your payment expired' : 'Your payment could not be sent',

@@ -27,7 +27,6 @@ const Schema = z
     RECOVERY_DESKS: z.string().transform(parseRecoveryDesks).optional(),
     GUARDIAN_BOX_KEY: z.string().regex(/^[A-Za-z0-9+/]{43}=$/).optional(),
     ACCOUNT_SUFFIX: z.string().regex(/^\.[a-z0-9.-]+$/),
-    INVOICE_FEE_BPS: z.coerce.number().int().min(0).max(100),
     INVOICE_SIGNER: z.enum(['kms', 'local']),
     INVOICE_KMS_KEY: z.string().optional(),
     INVOICE_LOCAL_SEED_HEX: z.string().regex(/^[0-9a-f]{64}$/).optional(),
@@ -40,7 +39,6 @@ const Schema = z
     ONECLICK_BASE_URL: z.string().url().default('https://1click.chaindefuser.com'),
     ONECLICK_API_KEY: z.string().min(10).optional(),
     ONECLICK_QUOTE_PUBLIC_KEY: z.string().regex(/^ed25519:[1-9A-HJ-NP-Za-km-z]{43,44}$/).default('ed25519:reYaWhvwu8Jzo3WUM3zhn6VrhuMEF4eADL17qtRVifc'),
-    ONECLICK_APP_FEE_BPS: z.coerce.number().int().min(0).max(300).default(0),
     ONECLICK_FEE_RECIPIENT: z.string().optional(),
     NEAR_CONFIDENTIAL_EARN_ENABLED: bool.default(false),
     NEAR_CONFIDENTIAL_SENDS_ENABLED: bool.default(false),
@@ -62,7 +60,7 @@ const Schema = z
     NEAR_EXPLORER_URL: z.string().url().optional(),
     EXTRA_DISPOSABLE_DOMAINS: csv.default([]),
     SIGN_IN_PROVIDERS: csv.pipe(z.array(z.enum(['password', 'google.com'])).min(1)).default(['password', 'google.com']),
-    RESERVED_EMAIL_DOMAINS: csv.default(['obibajk.com', 'obiba.app', 'obiba.near', 'obiba.com']),
+    RESERVED_EMAIL_DOMAINS: csv.default(['obibajk.com', 'obiba.app', 'obibajk.near', 'obiba.com']),
     FX_PROVIDER: z.enum(['off', 'frankfurter']).default('off'),
     FX_URL: z.string().url().default('https://api.frankfurter.dev/v2/rates?base=USD&quotes=GHS,KES,NGN,ZAR,GBP,EUR,CAD,AUD,SGD,AED,UGX,RWF,TZS,XOF,EGP'),
     INTERNAL_TEST_BILLERS: z
@@ -171,7 +169,7 @@ const Schema = z
     if (c.USDC_LEGACY_CONTRACTS.includes(c.USDC_CONTRACT) || c.USDC_LEGACY_CONTRACTS.includes(CANONICAL_MAINNET_USDC)) fail('USDC_LEGACY_CONTRACTS must not repeat the primary or mainnet USDC');
     if (c.GUARDIAN_LOCAL_SEED_HEX && c.NEAR_NETWORK === 'mainnet') fail('mainnet must not hold a guardian key');
     if (c.GUARDIAN_DEV_TOKEN && (c.NODE_ENV === 'production' || c.NEAR_NETWORK === 'mainnet')) fail('GUARDIAN_DEV_TOKEN is for local development only');
-    if (c.ONECLICK_APP_FEE_BPS > 0 && !c.ONECLICK_FEE_RECIPIENT) fail('ONECLICK_FEE_RECIPIENT is required when charging an app fee');
+    if (c.NEAR_NETWORK === 'mainnet' && !c.ONECLICK_FEE_RECIPIENT) fail('ONECLICK_FEE_RECIPIENT is required on mainnet');
     if (c.INVOICE_SIGNER === 'kms' && !c.INVOICE_KMS_KEY) fail('INVOICE_KMS_KEY is required for kms signer');
     if (c.INVOICE_SIGNER === 'local' && !c.INVOICE_LOCAL_SEED_HEX) fail('INVOICE_LOCAL_SEED_HEX is required for local signer');
     if (c.FINANCIAL_PROOF_SIGNER !== 'off') {

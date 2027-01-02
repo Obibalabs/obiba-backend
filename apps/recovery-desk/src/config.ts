@@ -24,6 +24,7 @@ const Schema = z
     STARKNET_RPC_URL: z.string().url().optional(),
     STARKNET_CHAIN_ID: felt.optional(),
     STARKNET_RECOVERY_COUNCIL: felt.optional(),
+    TREASURY_CONTRACT: z.string().regex(/^[a-z0-9._-]{2,64}$/).optional(),
     CONSOLE_TOKEN: z.string().min(32),
     RESEND_API_KEY: z.string().min(8).optional(),
     MAIL_FROM: z.string().min(3).optional(),

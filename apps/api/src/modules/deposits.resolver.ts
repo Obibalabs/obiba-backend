@@ -42,12 +42,13 @@ import {
 import { APP_CONFIG, explorerTxUrl, type AppConfig } from '../config';
 import { appError } from '../errors';
 import { AuditService } from '../infra/audit';
+import { FeeEngine } from '../infra/fees';
 import { PG_POOL, PRIVATE_BALANCES, REDIS } from '../infra/tokens';
 import { AddsMoney, Public, RateLimit } from '../security/decorators';
 import { KillSwitch } from '../security/kill-switch';
 import { identityOf, type ObibaRequest } from '../security/request';
 import { DEPOSIT_WATCH_SECONDS } from './incoming/sources';
-import { FEE_BPS, QUOTE_SECONDS } from './commerce.resolver';
+import { QUOTE_SECONDS } from './commerce.resolver';
 import { activeAccount } from './payments.resolver';
 import type { PrivateBalances } from './private-balance.resolver';
 import { StarknetBackendService } from './starknet.service';
@@ -356,7 +357,7 @@ export function toDepositView(d: DepositRow, config: AppConfig, origin?: OriginA
     nearTxHashes: destHashes,
     nearExplorerUrls: destHashes.map((h) => destExplorerUrl(config, destChain, h)).filter((u): u is string => u !== null),
     createdAt: d.created_at ? new Date(d.created_at).toISOString() : null,
-    fees: feesOf(d.quote?.quote, config.ONECLICK_APP_FEE_BPS),
+    fees: feesOf(d.quote),
     sourceNetwork: d.source_network,
     sourceChainId: d.source_chain_id ? Number(d.source_chain_id) : null,
     sourceToken: d.source_token,
@@ -426,6 +427,7 @@ export class DepositsResolver {
     @Inject(APP_CONFIG) private readonly config: AppConfig,
     @Inject(ONECLICK) private readonly oneclick: OneClickClient,
     private readonly audit: AuditService,
+    private readonly fees: FeeEngine,
     @Optional() @Inject(PRIVATE_BALANCES) private readonly privateBalances?: PrivateBalances | null,
     @Optional() @Inject(StarknetBackendService) private readonly starknet?: StarknetBackendService | null,
     @Optional() @Inject(REDIS) private readonly redis?: Redis | null,
@@ -487,10 +489,8 @@ export class DepositsResolver {
       providerId: config.DEPOSIT_NETWORKS === 'tidepool' ? 'tidepool' : 'oneclick',
       isTestnet,
       quotePublicKey: config.ONECLICK_QUOTE_PUBLIC_KEY,
-      appFeeBps: config.ONECLICK_APP_FEE_BPS,
-      feeRecipient: config.ONECLICK_FEE_RECIPIENT,
     });
-    this.orchestrator = new DepositOrchestrator(this.registry, routingProvider, { appFeeBps: config.ONECLICK_APP_FEE_BPS });
+    this.orchestrator = new DepositOrchestrator(this.registry, routingProvider, { appFeeBps: 0 });
   }
 
   private async ownStellarWallet(uid: string): Promise<DirectDeposit | null> {
@@ -524,7 +524,8 @@ export class DepositsResolver {
     return null;
   }
 
-  private async accountContext(uid: string, forcePublic = false): Promise<AccountDestinationContext> {
+  private async accountContext(uid: string, asked = false): Promise<AccountDestinationContext> {
+    const forcePublic = asked || this.config.NEAR_NETWORK === 'mainnet';
     const confidentialAccount = forcePublic ? null : await this.resolveConfidentialStellarAccount(uid);
     return withUserTx(this.pool, uid, async (c) => {
       const modeRow = forcePublic ? null : (await c.query<{ privacy_mode: string }>('select privacy_mode from identity.users where uid = $1', [uid])).rows[0];
@@ -609,7 +610,7 @@ export class DepositsResolver {
       const mode = (await c.query<{ privacy_mode: string }>('select privacy_mode from identity.users where uid = $1', [uid])).rows[0]?.privacy_mode;
       return { accountId, mode };
     });
-    if (r.mode !== 'public') throw appError('FORBIDDEN', 'privacy_mode');
+    if (r.mode !== 'public' && this.config.NEAR_NETWORK !== 'mainnet') throw appError('FORBIDDEN', 'privacy_mode');
     return r.accountId;
   }
 
@@ -618,7 +619,7 @@ export class DepositsResolver {
       case 'evm':
         return '0x000000000000000000000000000000000000dEaD';
       case 'stellar':
-        return 'GBWLJSU3XF6NKHBY25VSDVVKIYS2ATCHHUVYLNWSARHLOLDDXSP2BA4Z';
+        return this.config.NEAR_NETWORK === 'mainnet' ? 'GB5CLRWUCBQ6DFK2LR5ZMWJ7QCVEB3XKMPTQUYCDIYB4DRZJBEW6M26D' : 'GBWLJSU3XF6NKHBY25VSDVVKIYS2ATCHHUVYLNWSARHLOLDDXSP2BA4Z';
       case 'starknet':
         return '0x0000000000000000000000000000000000000000000000000000000000000001';
       case 'solana':
@@ -714,7 +715,6 @@ export class DepositsResolver {
       recipientType: 'DESTINATION_CHAIN',
       ...(treasury ? { customRecipientMsg: treasury.message } : {}),
       deadline: new Date(Date.now() + DEADLINE_MS).toISOString(),
-      ...(this.config.ONECLICK_APP_FEE_BPS > 0 ? { appFees: [{ recipient: this.config.ONECLICK_FEE_RECIPIENT!, fee: this.config.ONECLICK_APP_FEE_BPS }] } : {}),
     };
     return { body, origin, destination, units, accountId, refund, source };
   }
@@ -763,7 +763,7 @@ export class DepositsResolver {
       await this.audit.record({ actor: uid, action: 'deposit.quote', outcome: 'DENIED', requestId: req.requestId, details: { reason: check.ok ? 'quote:deadline' : check.reason, dry: true } });
       throw appError('SERVICE_PAUSED');
     }
-    return quoteView(origin.key, { ...res.quote, deadline: quoteDeadline }, units.toString(), this.config.ONECLICK_APP_FEE_BPS, {
+    return quoteView(origin.key, { quote: { ...res.quote, deadline: quoteDeadline }, quoteRequest: res.quoteRequest }, units.toString(), {
       sourceSymbol: origin.symbol ?? origin.key.split('_')[0] ?? null,
       sourceDecimals: origin.decimals,
       destinationSymbol: destination.usdcSymbol,
@@ -862,10 +862,11 @@ export class DepositsResolver {
       await this.audit.record({ actor, action: 'checkout.wallet_quote', target: checkoutId, outcome: 'DENIED', requestId: req.requestId, details: { reason: `quote:${problem}` } });
       return walletPayment('ROUTE_UNAVAILABLE');
     }
+    const fee = await this.fees.decide('BUSINESS_COLLECTION');
     const created = (
       await this.pool.query<{ status: string; deposit_id: string | null }>('select * from ops.create_checkout_deposit($1, $2, $3, $4::jsonb)', [
         checkoutId,
-        FEE_BPS,
+        fee.bps,
         QUOTE_SECONDS,
         JSON.stringify({
           checkout_usdc: terms.usdc,
@@ -892,7 +893,7 @@ export class DepositsResolver {
           destination_usdc_contract: destination.usdcContract || '',
           min_amount_in: minIn,
           expected_amount_out: q.amountOut === undefined || q.amountOut === null ? '' : String(q.amountOut),
-          fees: feesOf(q, 0),
+          fees: feesOf({ quote: q }),
           deadline: new Date(deadline).toISOString(),
         }),
       ])
@@ -990,14 +991,27 @@ export class DepositsResolver {
     }
   }
 
+  private async isOwnWallet(uid: string, personalAccountId: string): Promise<boolean> {
+    if (this.config.NEAR_NETWORK !== 'mainnet') return false;
+    const r = await withUserTx(this.pool, uid, (c) =>
+      c.query(
+        `select 1 from identity.personal_accounts pa join chain.accounts a on a.uid = pa.uid and a.status = 'active' and pa.ledger_ref = 'wallet:' || a.account_id
+          where pa.id = $1 and pa.uid = $2 and pa.account_type = 'PUBLIC' and pa.status = 'ACTIVE'`,
+        [personalAccountId, uid],
+      ),
+    );
+    return r.rowCount === 1;
+  }
+
   private async openDeposit(uid: string, input: StartDepositInput, auditRequestId: string | undefined, manual: { incoming: string; account: string } | null): Promise<DepositInstructions> {
     const req = { requestId: auditRequestId };
     const requestId = input.clientRequestId ?? null;
     if (requestId !== null && !UUID.test(requestId)) throw appError('BAD_INPUT', 'clientRequestId');
     const businessId = input.businessId ?? null;
-    const personalAccountId = input.personalAccountId ?? null;
+    const chosenAccountId = input.personalAccountId ?? null;
     if (businessId !== null && (manual || !BUSINESS_ID.test(businessId))) throw appError('BAD_INPUT', 'businessId');
-    if (personalAccountId !== null && (manual || businessId !== null || !UUID.test(personalAccountId))) throw appError('BAD_INPUT', 'personalAccountId');
+    if (chosenAccountId !== null && (manual || businessId !== null || !UUID.test(chosenAccountId))) throw appError('BAD_INPUT', 'personalAccountId');
+    const personalAccountId = chosenAccountId !== null && (await this.isOwnWallet(uid, chosenAccountId)) ? null : chosenAccountId;
     if (requestId !== null) {
       const prior = await this.existing(uid, requestId);
       if (prior && ((prior.businessId ?? null) !== businessId || (prior.personalAccountId ?? null) !== personalAccountId)) throw appError('CONFLICT');
@@ -1038,7 +1052,7 @@ export class DepositsResolver {
       throw appError('SERVICE_PAUSED');
     }
     const memo = q.depositMemo ? String(q.depositMemo) : null;
-    const fees = feesOf(q, this.config.ONECLICK_APP_FEE_BPS);
+    const fees = feesOf({ quote: q });
     try {
       return await withUserTx(this.pool, uid, async (c) => {
         const r = await c.query<{ id: string }>(
@@ -1188,18 +1202,24 @@ export class DepositsResolver {
             } catch {
               nextStatus = 'VERIFYING_SETTLEMENT';
             }
-          } else {
+          } else if (destChain === 'stellar') {
             nextStatus = 'VERIFYING_SETTLEMENT';
+          } else if (row.status === 'AWAITING_DEPOSIT' || row.status === 'DETECTED') {
+            nextStatus = 'CONVERTING';
           }
           break;
         default:
           break;
       }
+      if (destChain === 'near' && (nextStatus === 'REFUNDED' || nextStatus === 'REVIEW_REQUIRED')) nextStatus = row.status;
 
       const txHashes = {
         origin: originHashes.length ? originHashes : hashes(row.tx_hashes?.origin),
         near: destChain === 'stellar' ? (stellarDestHash ? [stellarDestHash] : hashes(row.tx_hashes?.near)) : (allDestHashes.length ? allDestHashes : hashes(row.tx_hashes?.near)),
       };
+
+      const known = hashes(row.tx_hashes?.origin).join() === txHashes.origin.join() && hashes(row.tx_hashes?.near).join() === txHashes.near.join();
+      if (destChain === 'near' && nextStatus === row.status && known) return row;
 
       const updated = await withUserTx(this.pool, uid, async (c) => {
         await c.query(

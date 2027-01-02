@@ -6,6 +6,7 @@ export type IncomingDepositReason =
   | 'NETWORK'
   | 'PROVIDER'
   | 'REVIEW'
+  | 'INCOMPLETE'
   | 'DEVICE'
   | 'APPROVAL'
   | 'BELOW_MINIMUM'

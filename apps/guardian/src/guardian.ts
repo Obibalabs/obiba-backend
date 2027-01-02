@@ -2,8 +2,8 @@ import type { Pool } from 'pg';
 import { withTx } from '@obiba/db';
 import { councilDigest, heldByCouncil, readCouncilAccount, type CouncilAction, type RpcStarknetClient, type StarkSignature } from '@obiba/starknet-service';
 import type { RecoveryKeys } from './recovery-keys';
-import { DESKS, deskSetHash, GUARDIAN_ROLE, isSealedBox, openBox, passkeyPoint, releaseDigest, sealBox, shareCommitment, statementHash, validRelease, validStatement, verifyApprovalByKey, type SealedBox, type VaultRelease, type VaultStatement, SUPPORT_COSIGN_LOCK_DAYS, SUPPORT_CREDENTIAL_QUIET_DAYS, changeDigest, passkeyFromCose, paymentDigest, recoveryDigest, type AccountChange, verifyPasskeyApproval, type OpV2, type PasskeyApproval, type SignedInvoiceV2, deviceOpPreimage, guardianPreimage, isSecondFactor, supportChecksPassed, recoveryKitChallenge, recoveryKitRegistrationMessage, sha256, usdUnits, verifyEd25519, type Op, type TokenSpec } from '@obiba/domain';
-import type { AccountPolicyV2, NearRpc, Signer } from '@obiba/near';
+import { DESKS, deskSetHash, GUARDIAN_ROLE, isSealedBox, openBox, passkeyPoint, releaseDigest, sealBox, shareCommitment, statementHash, validRelease, validStatement, verifyApprovalByKey, type SealedBox, type VaultRelease, type VaultStatement, SUPPORT_COSIGN_LOCK_DAYS, SUPPORT_CREDENTIAL_QUIET_DAYS, changeDigest, passkeyFromCose, paymentDigest, cancelRecoveryDigest, recoveryDigest, RECOVERY_APPROVAL_LIFE_MS, type AccountChange, verifyPasskeyApproval, type OpV2, type PasskeyApproval, type SignedInvoiceV2, deviceOpPreimage, guardianPreimage, isSecondFactor, supportChecksPassed, recoveryKitChallenge, recoveryKitRegistrationMessage, sha256, usdUnits, verifyEd25519, type Op, type TokenSpec } from '@obiba/domain';
+import { changeNonceOf, type AccountPolicyV2, type NearRpc, type Signer } from '@obiba/near';
 
 export interface GuardianIdentity {
   uid: string;
@@ -375,7 +375,7 @@ export class Guardian {
     let digest: Uint8Array;
     try {
       ({ change } = JSON.parse(Buffer.from(call.args_b64, 'base64').toString()) as { change: AccountChange });
-      digest = changeDigest(this.policy.networkId, call.account_id, chain?.nonce ?? '0', change);
+      digest = changeDigest(this.policy.networkId, call.account_id, chain ? changeNonceOf(chain) : '0', change);
     } catch {
       return this.refuse(ref, call.uid, 0n, 'bad_args');
     }
@@ -419,6 +419,8 @@ export class Guardian {
         const savings = await this.pool.query<{ state: string }>('select starknet.passkey_savings_state($1, $2) as state', [call.uid, target?.device_public_key ?? null]);
         rules.savings_released = savings.rows[0]?.state === 'NONE' || savings.rows[0]?.state === 'EMPTY';
         rules.not_last_passkey = chain !== null && chain.passkeys.length > 1;
+        const treasury = await this.pool.query<{ held: boolean }>('select ops.holds_treasury_key($1, $2) as held', [call.uid, change.passkey]);
+        rules.treasury_released = treasury.rows[0]?.held === false;
       }
     } else {
       const desks = accounts?.desks ?? [];
@@ -448,6 +450,8 @@ export class Guardian {
     needsRecoveryKey: boolean,
     supportCase: string | null = null,
   ): Promise<RecoveryResult> {
+    const expiresAtNs = (await this.pool.query<{ at: string | null }>('select approval_expires_ns::text as at from ops.recoveries where id = $1', [ref.slice('recovery:'.length)])).rows[0]?.at ?? null;
+    const left = expiresAtNs === null ? 0 : Number(BigInt(expiresAtNs) / 1_000_000n) - this.now();
     const target = (
       await this.pool.query<{ public_key: string }>(
         `select p.public_key from identity.passkeys p join identity.devices d on d.public_key = p.device_public_key and d.uid = p.uid
@@ -470,9 +474,10 @@ export class Guardian {
       )
     ).rows[0]!;
     const chain = await this.rpc.view<AccountPolicyV2>(rec.account_id, 'get_policy', {}).catch(() => null);
-    const digest = chain !== null && newKey !== null && /^\d{1,20}$/.test(chain.nonce) ? recoveryDigest(this.policy.networkId, rec.account_id, chain.nonce, newKey, 'begin') : null;
+    const digest = chain !== null && newKey !== null && expiresAtNs !== null && /^\d{1,20}$/.test(chain.nonce) ? recoveryDigest(this.policy.networkId, rec.account_id, chain.nonce, newKey, expiresAtNs) : null;
     const recoveryKey = chain?.recovery_key ?? null;
     rules.passkey_accounts_on = Boolean(this.policy.passkeyAccounts);
+    rules.approval_in_time = left > 0 && left <= RECOVERY_APPROVAL_LIFE_MS;
     rules.new_passkey_registered = newKey !== null;
     rules.within_recovery_cooldown = recent.open === '0' && Number(recent.total) < MAX_RECOVERIES_PER_COOLDOWN;
     rules.chain_readable = chain !== null && chain.version === 2;
@@ -520,7 +525,7 @@ export class Guardian {
     };
     const failed = Object.entries(rules).filter(([, v]) => !v).map(([k]) => k);
     if (failed.length > 0 || !chain) return this.refuse(ref, rec.uid, 0n, failed.join(','), rules);
-    const signature = Buffer.from(await this.signer.sign(recoveryDigest(this.policy.networkId, rec.account_id, chain.nonce, key, 'cancel'))).toString('base64');
+    const signature = Buffer.from(await this.signer.sign(cancelRecoveryDigest(this.policy.networkId, rec.account_id, chain.nonce, key))).toString('base64');
     await this.pool.query("insert into ops.guardian_decisions(op_id, uid, usd, outcome, rules) values ($1, $2, 0, 'SIGNED', $3)", [ref, rec.uid, JSON.stringify(rules)]);
     return { ok: true, signature, guardianNonce: chain.nonce };
   }

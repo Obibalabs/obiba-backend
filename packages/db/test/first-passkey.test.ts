@@ -8,7 +8,7 @@ const b64url = (n: number) => randomBytes(n).toString('base64url').slice(0, n);
 
 async function user(c: Client, uid: string) {
   await c.query("insert into identity.users(uid, display_name, email) values ($1, 'Ama', $1 || '@example.com')", [uid]);
-  await c.query("insert into chain.accounts(account_id, uid, status) values ('u-' || left(md5($1), 10) || '.obiba.near', $1, 'active')", [uid]);
+  await c.query("insert into chain.accounts(account_id, uid, status) values ('u-' || left(md5($1), 10) || '.obibajk.near', $1, 'active')", [uid]);
 }
 
 async function passkey(c: Client, uid: string, o: { status: string; call: string; held?: boolean; used?: boolean; daysOld?: number }) {
@@ -23,7 +23,7 @@ async function passkey(c: Client, uid: string, o: { status: string; call: string
     [uid, credential, b64url(40), device, o.status === 'revoked' ? null : randomBytes(48).toString('base64'), o.status === 'revoked' ? null : randomBytes(12).toString('base64'),
       b64url(43), o.status, o.daysOld ?? 0, o.held ? new Date(Date.now() + 80_000_000) : null, o.used ? new Date() : null, o.status === 'revoked' ? new Date() : null],
   );
-  await c.query("insert into ops.account_calls(call_id, uid, account_id, method, args_b64, status) values ($1, $2, 'u-' || left(md5($2), 10) || '.obiba.near', 'add_device', 'e30=', $3)", [call, uid, o.call]);
+  await c.query("insert into ops.account_calls(call_id, uid, account_id, method, args_b64, status) values ($1, $2, 'u-' || left(md5($2), 10) || '.obibajk.near', 'add_device', 'e30=', $3)", [call, uid, o.call]);
   await c.query("insert into ops.device_grants(call_id, uid, public_key, kind, ref, expires_at) values ($1, $2, $3, 'passkey_enroll', $4, now())", [call, uid, device, credential]);
 }
 
@@ -38,7 +38,7 @@ beforeAll(async () => {
     await passkey(c, 'u-usedonce', { status: 'revoked', call: 'FAILED', used: true, daysOld: 1 });
     await passkey(c, 'u-usedonce', { status: 'active', call: 'SETTLED', held: true });
     await passkey(c, 'u-recovered', { status: 'active', call: 'SETTLED', held: true });
-    await c.query(`insert into ops.recoveries(uid, account_id, new_public_key, status, method) values ('u-recovered', 'u-' || left(md5('u-recovered'), 10) || '.obiba.near', $1, 'COMPLETED', 'KIT')`, ['ed25519:' + 'r'.repeat(43)]);
+    await c.query(`insert into ops.recoveries(uid, account_id, new_public_key, status, method) values ('u-recovered', 'u-' || left(md5('u-recovered'), 10) || '.obibajk.near', $1, 'COMPLETED', 'KIT')`, ['ed25519:' + 'r'.repeat(43)]);
   } });
 });
 

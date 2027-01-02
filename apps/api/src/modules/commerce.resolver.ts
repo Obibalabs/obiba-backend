@@ -25,6 +25,7 @@ import {
 } from '../graphql/types';
 import { APP_CONFIG, type AppConfig } from '../config';
 import { AuditService } from '../infra/audit';
+import { FeeEngine } from '../infra/fees';
 import { formatUsdUnits, notifyUser } from '../infra/notify';
 import { Approvals } from '../security/approvals';
 import { FxRates } from '../infra/fx';
@@ -33,7 +34,6 @@ import { AddsMoney, Public, RateLimit, RequireFreshSession } from '../security/d
 import { identityOf, type ObibaRequest } from '../security/request';
 import { activeAccount } from './payments.resolver';
 
-export const FEE_BPS = 100;
 export const QUOTE_SECONDS = 600;
 const SETTLE_SECONDS = 3;
 const REFUND_SECONDS = 5;
@@ -254,6 +254,7 @@ export class CommerceResolver {
     private readonly audit: AuditService,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
     private readonly approvals: Approvals,
+    private readonly fees: FeeEngine,
   ) {}
 
   private async rate(): Promise<string> {
@@ -527,6 +528,7 @@ export class CommerceResolver {
     if (!terms.source) return { status: 'SOURCE_NOT_FOUND', payment: null };
     const source = terms.source;
     const usdc = terms.usdc;
+    const fee = await this.fees.decide('BUSINESS_COLLECTION');
     await this.approvals.requirePayment(req, checkoutBinding(checkoutId, source, usdc), approvalJson ?? null, 'checkout.approve');
     const done = await withUserTx(this.pool, uid, async (c) => {
       const name = (await c.query<{ display_name: string | null }>('select display_name from identity.users where uid = $1', [uid])).rows[0]?.display_name ?? 'Obiba customer';
@@ -538,7 +540,7 @@ export class CommerceResolver {
           receipt(),
           source,
           name.slice(0, 80),
-          FEE_BPS,
+          fee.bps,
           QUOTE_SECONDS,
           usdc,
         ])
@@ -671,6 +673,7 @@ export class CommerceResolver {
   }
 
   private async pay(c: PoolClient, req: ObibaRequest, uid: string | null, checkoutId: string, method: 'OBIBA' | 'NEAR_WALLET', wallet: string | null, payerName: string, payerAccount: string | null) {
+    const fee = await this.fees.decide('BUSINESS_COLLECTION');
     const paymentId = hex24();
     const status = (
       await c.query<{ s: string }>('select ops.pay_checkout($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) as s', [
@@ -682,7 +685,7 @@ export class CommerceResolver {
         payerName.slice(0, 80),
         payerAccount,
         txRef(),
-        FEE_BPS,
+        fee.bps,
         QUOTE_SECONDS,
         SETTLE_SECONDS,
       ])

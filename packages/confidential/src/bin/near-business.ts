@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { Pool } from 'pg';
-import { FanoutSink, NtfySink, WebhookSink, type AlertSink } from '../alerts';
+import { EmailSink, FanoutSink, NtfySink, WebhookSink, type AlertSink } from '../alerts';
 import { openBusinessService, signerAccounts } from '../business/near';
 import { BUSINESS_SCHEMA } from '../business/schema';
 import { PERSONAL_SCHEMA } from '../personal/schema';
@@ -20,6 +20,8 @@ async function main(): Promise<void> {
   const sinks: AlertSink[] = [{ async fire(alert) { console.log(JSON.stringify(alert)); } }];
   if (process.env.CONFIDENTIAL_ALERT_WEBHOOK) sinks.push(new WebhookSink(process.env.CONFIDENTIAL_ALERT_WEBHOOK, required('CONFIDENTIAL_ALERT_TOKEN')));
   if (process.env.CONFIDENTIAL_NTFY_TOPIC) sinks.push(new NtfySink(required('CONFIDENTIAL_NTFY_URL'), process.env.CONFIDENTIAL_NTFY_TOPIC, process.env.CONFIDENTIAL_NTFY_TOKEN));
+  const emails = (process.env.SECURITY_ALERT_EMAILS ?? '').split(',').map((e) => e.trim()).filter(Boolean);
+  if (emails.length > 0) sinks.push(new EmailSink(required('RESEND_API_KEY'), required('MAIL_FROM'), emails));
   if (network === 'mainnet' && sinks.length === 1) throw new Error('mainnet needs an alert destination');
   const databaseUrl = required('BUSINESS_DATABASE_URL');
   const schema = new Pool({ connectionString: databaseUrl, max: 1 });

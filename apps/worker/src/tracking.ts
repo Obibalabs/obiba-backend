@@ -2,7 +2,7 @@ import type { Pool } from 'pg';
 import type { Logger } from 'pino';
 import { randomInt } from 'node:crypto';
 import { settleSandboxOp, withTx } from '@obiba/db';
-import { TOPICS, emailJob, enqueueEmail, publishUserEvents, states, type EventPublisher, type TypedEmailJob } from '@obiba/domain';
+import { NEAR_DESTINATION, TOPICS, emailJob, enqueueEmail, publishUserEvents, states, type EventPublisher, type TypedEmailJob } from '@obiba/domain';
 import {
   invoiceDepositState,
   verifyEvmNativeTransfer,
@@ -15,6 +15,7 @@ import {
   type TidepoolCatalog,
 } from '@obiba/intents';
 import { swapHashes } from './core';
+import type { NearDeliveries } from './near-delivery';
 import type { TreasuryArrivals } from './treasury-arrival';
 
 const ACTIVE_WITHDRAWALS = ['PREPARED', 'SUBMITTED', 'SENT', 'PROCESSING', 'VERIFYING'];
@@ -73,6 +74,7 @@ export class WithdrawalTracker {
   private readonly catalog: Pick<TidepoolCatalog, 'destination'> | null;
   private readonly stellarHorizonUrl: string | null;
   private readonly treasury: TreasuryArrivals | null;
+  private readonly near: { deliveries: Pick<NearDeliveries, 'find'>; token: string } | null;
 
   constructor(
     private readonly pool: Pool,
@@ -81,8 +83,9 @@ export class WithdrawalTracker {
     private readonly evm: Map<string, Pick<EvmRpc, 'call'>>,
     private readonly log: Logger,
     private readonly publisher: EventPublisher,
-    options: { catalog?: Pick<TidepoolCatalog, 'destination'> | null; stellarHorizonUrl?: string | null; treasury?: TreasuryArrivals | null } = {},
+    options: { catalog?: Pick<TidepoolCatalog, 'destination'> | null; stellarHorizonUrl?: string | null; treasury?: TreasuryArrivals | null; near?: { deliveries: Pick<NearDeliveries, 'find'>; token: string } | null } = {},
   ) {
+    this.near = options.near ?? null;
     this.destinations = new Map(destinations.map((d) => [d.key, d]));
     this.catalog = options.catalog ?? null;
     this.stellarHorizonUrl = options.stellarHorizonUrl ?? null;
@@ -139,6 +142,11 @@ export class WithdrawalTracker {
       if (kept) return { to: 'COMPLETED', evidence: { tx_hash: kept.txHash, amount: kept.units.toString() } };
       return w.stale ? { to: 'REVIEW_REQUIRED', evidence: { reason: 'verification_timeout' } } : null;
     }
+    if (w.status === 'VERIFYING' && w.destination === NEAR_DESTINATION) {
+      const sent = await this.near?.deliveries.find(w.tx_hashes.destination ?? [], this.near.token, w.recipient, BigInt(w.min_amount_out));
+      if (sent) return { to: 'COMPLETED', evidence: { tx_hash: sent.txHash, amount: sent.units.toString() } };
+      return w.stale ? { to: 'REVIEW_REQUIRED', evidence: { reason: 'verification_timeout' } } : null;
+    }
     if (w.status === 'VERIFYING') {
       const dest = await this.resolveDestination(w.destination);
       const hashes = w.tx_hashes.destination ?? [];
@@ -192,7 +200,7 @@ export class WithdrawalTracker {
         ]);
       }
       if (r.rowCount) {
-        const email = withdrawalEmail(w, to, w.destination === TREASURY_DESTINATION ? TREASURY_LABEL : (this.destinations.get(w.destination)?.label ?? w.destination), evidence);
+        const email = withdrawalEmail(w, to, w.destination === TREASURY_DESTINATION ? TREASURY_LABEL : w.destination === NEAR_DESTINATION ? 'USDC on NEAR' : (this.destinations.get(w.destination)?.label ?? w.destination), evidence);
         if (email) await enqueueEmail(c, email);
       }
       return (r.rowCount ?? 0) > 0;

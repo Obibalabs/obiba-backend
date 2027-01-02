@@ -17,3 +17,4 @@ export * from './account-approvals';
 export * from './near-payroll';
 export * from './recovery-vault';
 export * from './test-rails';
+export * from './fees';

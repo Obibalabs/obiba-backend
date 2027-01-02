@@ -20,24 +20,26 @@ const HTML = `<!doctype html>
 
 const CSS = `:root{color-scheme:light}
 *{box-sizing:border-box}
-body{margin:0;background:#f7f8fa;color:#0c1a36;font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
-main{max-width:560px;margin:0 auto;padding:40px 20px 64px}
-h1{font-size:26px;line-height:1.2;margin:4px 0 8px;letter-spacing:-.01em}
-#team{margin:0;color:#4d5b78;font-size:14px}
-#lead{margin:0 0 24px;color:#33415f}
-dl{margin:0 0 24px;border-top:1px solid #d8dde7}
-dl div{display:grid;grid-template-columns:140px 1fr;gap:12px;padding:11px 0;border-bottom:1px solid #d8dde7}
-dt{color:#4d5b78;font-size:14px}
+body{margin:0;background:#fff;color:#0b0b0c;font:15px/22px Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
+main{max-width:520px;margin:0 auto;padding:36px 28px 48px}
+h1{font-size:36px;line-height:40px;margin:2px 0 8px;letter-spacing:-.025em;font-weight:600}
+#team{margin:0;color:#6b6b73;font-size:13px}
+#lead{margin:0 0 24px;color:#2c2c30}
+dl{margin:0 0 20px;border-top:2px solid #0b0b0c}
+dl div{display:grid;grid-template-columns:112px 1fr;gap:12px;padding:10px 0;border-bottom:1px solid #e4e4e9;font-size:14px;line-height:20px}
+dt{color:#6b6b73}
 dd{margin:0;overflow-wrap:anywhere}
-label{display:flex;gap:10px;padding:10px 0;border-bottom:1px solid #d8dde7}
-label.code,label.mail{display:block;border:0;font-weight:600}
-input[type=text],input[type=email]{display:block;width:100%;margin-top:6px;padding:12px;font:inherit;border:1px solid #aab4c6;border-radius:8px;background:#fff}
-.code input{font:600 22px/1.2 ui-monospace,Menlo,monospace;letter-spacing:.12em;text-transform:uppercase}
-button{margin-top:20px;width:100%;padding:14px;font:600 16px/1.2 inherit;font-family:inherit;border:0;border-radius:8px;background:#0b2a6b;color:#fff;cursor:pointer}
-button:disabled{opacity:.45;cursor:default}
-button:focus-visible,input:focus-visible{outline:3px solid #7fa2ee;outline-offset:2px}
-pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#fff;border:1px solid #d8dde7;border-radius:8px;padding:12px;font-size:13px}
-#error{color:#a51d1d;min-height:24px}`;
+label{display:grid;grid-template-columns:20px 1fr;gap:12px;padding:13px 0;border-bottom:1px solid #ececf0;cursor:pointer}
+label input[type=checkbox]{width:18px;height:18px;margin:2px 0 0;accent-color:#006ee6}
+label.code,label.mail{display:block;border:0;padding-top:22px;font-weight:600;cursor:default}
+input[type=text],input[type=email]{display:block;width:100%;margin-top:8px;padding:12px 14px;font:inherit;border:1px solid #d9d9e0;border-radius:5px;background:#fff}
+.code input{font:600 28px/34px ui-monospace,"SF Mono",Menlo,monospace;letter-spacing:.14em;text-transform:uppercase}
+button{margin-top:22px;width:100%;padding:14px;font:600 15px/20px inherit;font-family:inherit;border:0;border-radius:5px;background:#006ee6;color:#fff;cursor:pointer}
+button:hover{background:#0062cc}
+button:disabled{background:#e4e4e9;color:#6b6b73;cursor:default}
+button:focus-visible,input:focus-visible{outline:3px solid #cce3fa;outline-offset:1px;border-color:#0a84ff}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f7f8fa;border:1px solid #e4e4e9;border-radius:5px;padding:12px;font-size:12px;line-height:18px}
+#error{color:#b4232a;min-height:22px}`;
 
 const JS = `(() => {
 const el = (id) => document.getElementById(id);
@@ -52,9 +54,9 @@ const said = {
   not_found: 'This request was not found.',
 };
 const checksText = {
-  called_registered_phone: 'I called the phone number shown here, or confirmed it is lost and checked the person another way.',
-  id_name_matches: 'The Ghana Card I saw on video has the name shown here.',
-  knows_recent_activity: 'The person described recent activity on this account.',
+  called_registered_phone: 'I spoke to them on the saved number, or made sure that number is lost.',
+  id_name_matches: 'I saw their face and their Ghana Card on video. The name is the same as above.',
+  knows_recent_activity: 'They knew a recent payment without my help.',
 };
 const enc = (b) => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
 const dec = (t) => Uint8Array.from(atob(t.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
@@ -92,13 +94,16 @@ const run = (button, work) => async () => {
   }
   button.disabled = false;
 };
-const done = (text) => show('', text, 'You can close this page.');
+const done = (text) => {
+  show('', text, 'You can go back to the console.');
+  setTimeout(() => window.close(), 3000);
+};
 const review = (id, v) => {
   const team = v.desk === 'support' ? 'Support team' : 'Security team';
-  const lead = v.step === 'none' ? 'Nothing for you to approve right now.' : v.step === 'clear' ? 'This request was stopped. Clear it only if you confirmed it is genuine.' : v.desk === 'support' ? 'Check the person against these details, then approve.' : v.supportBy + ' checked this person and matched the code on their new phone.';
+  const lead = v.step === 'none' ? 'Nothing for you to approve right now.' : v.step === 'clear' ? 'This request was stopped. Clear it only if you confirmed it is genuine.' : v.desk === 'support' ? 'Confirm what you saw on the call.' : v.supportBy + ' checked them on video and matched the code on the new phone.';
   show(team + ', ' + v.staff, v.name, lead);
   const list = add(body, 'dl');
-  const rows = [['Email', v.email], ['Phone', v.phone || 'None saved'], ['Account', v.account], ['New device', v.newDevice], ['Requested', new Date(v.openedAt).toLocaleString()]];
+  const rows = [['Email', v.email], ['Phone', v.phone || 'None saved'], ['Obiba account', v.account], ['Requested', new Date(v.openedAt).toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' })]];
   for (const [k, t] of rows) {
     const d = add(list, 'div');
     add(d, 'dt', k);
@@ -114,13 +119,13 @@ const review = (id, v) => {
   });
   let code = null;
   if (v.desk === 'support') {
-    const l = add(body, 'label', 'Code on the customer\\'s new phone', 'code');
+    const l = add(body, 'label', 'Code from their new phone', 'code');
     code = add(l, 'input');
     code.type = 'text';
     code.autocomplete = 'off';
     code.maxLength = 12;
   }
-  const b = add(body, 'button', v.step === 'clear' ? 'Clear this request' : 'Approve this move');
+  const b = add(body, 'button', v.step === 'clear' ? 'Clear this request' : 'Approve with fingerprint or face');
   const ready = () => { b.disabled = !boxes.every((x) => x.checked) || (code !== null && code.value.replace(/[^0-9a-z]/gi, '').length !== 8); };
   body.addEventListener('input', ready);
   ready();
@@ -132,19 +137,19 @@ const review = (id, v) => {
   });
 };
 const start = (id) => {
-  show('', 'Account recovery', 'Use your staff passkey to see this request.');
-  const b = add(body, 'button', 'Open request');
+  show('', 'Is it you?', 'Use your fingerprint or face to open this request.');
+  const b = add(body, 'button', 'Open');
   b.onclick = run(b, async () => {
     const c = await post('/staff/challenge', { id });
     review(id, await post('/staff/open', { id, issuedAt: c.issuedAt, response: await tap(c.challenge, c.host) }));
   });
 };
 const enrol = () => {
-  show('', 'Create your staff passkey', 'It works only on this team\\'s page.');
+  show('', 'Set up this computer', 'You will approve requests with your fingerprint or face.');
   const l = add(body, 'label', 'Work email', 'mail');
   const email = add(l, 'input');
   email.type = 'email';
-  const b = add(body, 'button', 'Create passkey');
+  const b = add(body, 'button', 'Set up');
   b.onclick = run(b, async () => {
     const who = email.value.trim().toLowerCase();
     if (!who.includes('@')) return email.focus();
@@ -156,8 +161,14 @@ const enrol = () => {
     const point = spki.slice(-65);
     const key = btoa(String.fromCharCode(2 + (point[64] & 1), ...point.slice(1, 33)));
     const { desk } = await (await fetch('/v1/identity')).json();
-    show('', 'Passkey created', 'Send this line to whoever keeps the staff list, and confirm it with them in person or on a call.');
-    add(body, 'pre', JSON.stringify({ email: who, desk, key }));
+    show('', 'You are almost done', 'Copy your staff code and send it to your Obiba admin.');
+    const line = JSON.stringify({ email: who, desk, key });
+    add(body, 'pre', line);
+    const copy = add(body, 'button', 'Copy my staff code');
+    copy.onclick = run(copy, async () => {
+      await navigator.clipboard.writeText(line);
+      copy.textContent = 'Copied';
+    });
   });
 };
 const id = location.hash.slice(1);

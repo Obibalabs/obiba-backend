@@ -168,6 +168,31 @@ export interface CustomerDetail {
   updatedAt: string;
 }
 
+export interface SecurityActionRow {
+  id: string;
+  kind: 'FREEZE_ACCOUNT' | 'STOP_CHANGES' | 'FREEZE_BUSINESS';
+  target: string;
+  reason: string;
+  requestedBy: string;
+  state: 'REQUESTED' | 'SIGNED' | 'DONE' | 'FAILED';
+  note: string | null;
+  until: string | null;
+  txHash: string | null;
+  at: string;
+}
+
+export interface SecurityView {
+  contracts: {
+    governance: { signers: string[]; guardian: string; standby: string[]; suspended: string | null; standby_at_ns: string | null; proposals: { id: string; proposer: string; action: { type?: string }; approvals: string[]; cancels: string[]; ready_at_ns: string | null; expires_at_ns: string }[] };
+    pay: { paused: boolean };
+    treasury: { paused: boolean; deposit_cap: string; guardian: string } | null;
+    balances: { account: string; free: string; low: boolean }[];
+  } | null;
+  observedAt: string | null;
+  actions: SecurityActionRow[];
+  businesses: { id: string; name: string }[];
+}
+
 export interface ReconRow {
   accountId: string;
   tokens: string[];
@@ -344,4 +369,12 @@ export interface Employer {
   decidedBy: string | null;
   decidedAt: string | null;
   note: string | null;
+}
+
+export interface FeesView {
+  observedAt: string;
+  policies: { kind: string; bps: number; since: string; approvedBy: string; maxBps: number }[];
+  changes: { id: string; kind: string; fromBps: number; toBps: number; reason: string; state: 'PROPOSED' | 'APPROVED' | 'REJECTED'; proposedBy: string; decidedBy: string | null; createdAt: string; decidedAt: string | null }[];
+  revenue: { kind: string; rail: string; asset: string; state: 'PENDING' | 'EARNED' | 'VOID'; count: number; units: string; baseUnits: string }[];
+  checks: { rail: string; asset: string; holder: string; balanceUnits: string; collectedUnits: string; recordedUnits: string; state: 'MATCHED' | 'SHORT' | 'OVER'; checkedAt: string }[];
 }

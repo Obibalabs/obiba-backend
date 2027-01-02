@@ -5,7 +5,7 @@ export const ACCOUNT_NAME_MAX = 20;
 
 export const RESERVED_ACCOUNT_NAMES = new Set([
   'account', 'accounts', 'admin', 'administrator', 'airteltigo', 'api', 'app', 'at', 'bank', 'bankofghana', 'billing', 'bog',
-  'compliance', 'dev', 'devs', 'ecg', 'factory', 'fees', 'finance', 'gcb', 'ghana', 'gov', 'government', 'guardian', 'gwl', 'help', 'helpdesk',
+  'compliance', 'dev', 'devs', 'ecg', 'factory', 'fees', 'finance', 'gcb', 'ghana', 'gov', 'governance', 'government', 'guardian', 'gwl', 'help', 'helpdesk',
   'info', 'intents', 'legal', 'mail', 'merchant', 'merchants', 'momo', 'mtn', 'near', 'nia', 'null', 'oneclick', 'ops', 'operator', 'pay',
   'payment', 'payments', 'pilot', 'police', 'relay', 'relayer', 'root', 'sandbox', 'security', 'staff', 'system', 'team', 'telecel', 'test',
   'testnet', 'treasury', 'undefined', 'usdc', 'usdt', 'wallet', 'www',
@@ -57,6 +57,14 @@ export function accountNameSuggestions(raw: string, parent: string, isTaken: (id
     out.push(c);
   }
   return out;
+}
+
+export function accountNameCandidates(tag: string, parent: string, label: () => string = internalAccountLabel): string[] {
+  const base = normalizeAccountName(tag).replace(/[^a-z0-9]+/g, '-').slice(0, ACCOUNT_NAME_MAX).replace(/^-+|-+$/g, '');
+  const root = base.slice(0, ACCOUNT_NAME_MAX - 3).replace(/-+$/, '');
+  const numbered = root ? Array.from({ length: 10 }, (_, i) => `${root}${i + 2}`) : [];
+  const spare = Array.from({ length: 5 }, () => `user-${label().slice(2)}`);
+  return [base, ...numbered, ...spare].filter((c) => accountNameProblem(c, parent) === null);
 }
 
 const LABEL_CHARS = 'abcdefghijklmnopqrstuvwxyz0123456789';

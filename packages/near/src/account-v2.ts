@@ -32,6 +32,7 @@ export interface AccountPolicyV2 {
   desks: string;
   recovery_key: string | null;
   nonce: string;
+  change_nonce?: string;
   passkeys: string[];
   daily_limit: string;
   max_op_amount: string | null;
@@ -44,6 +45,10 @@ export interface AccountPolicyV2 {
   upgrade_at_ns: string | null;
 }
 
+export function changeNonceOf(policy: Pick<AccountPolicyV2, 'nonce' | 'change_nonce'>): string {
+  return policy.change_nonce ?? policy.nonce;
+}
+
 export interface AccountProofs {
   guardian?: string | null;
   desks?: DeskProof | null;
@@ -53,7 +58,7 @@ export interface AccountProofs {
 export type AccountCallV2 =
   | { method: 'execute'; args: { op: OpV2; invoice?: SignedInvoiceV2; approval: PasskeyApproval; proofs?: AccountProofs } }
   | { method: 'change'; args: { change: AccountChange; approval: PasskeyApproval; proofs?: AccountProofs } }
-  | { method: 'begin_recovery'; args: { new_key: string; proofs: AccountProofs } }
+  | { method: 'begin_recovery'; args: { recovery: { new_key: string; expires_at_ns: string }; proofs: AccountProofs } }
   | { method: 'cancel_recovery'; args: { approval?: PasskeyApproval; proofs?: AccountProofs } }
   | { method: 'freeze'; args: { until_ns: string; proofs: AccountProofs } }
   | { method: 'veto'; args: { proofs: AccountProofs } }

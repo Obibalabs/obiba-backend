@@ -1059,6 +1059,7 @@ type Mutation {
   prepareSavingsEarnMove(input: PrepareSavingsEarnMoveInput!): SavingsEarnWithdrawalPreparedView
   prepareSavingsEarnSwitch(input: PrepareSavingsEarnSwitchInput!): SavingsEarnWithdrawalPreparedView!
   prepareSavingsEarnWithdrawal(input: PrepareSavingsEarnWithdrawalInput!): SavingsEarnWithdrawalPreparedView!
+  prepareSavingsFunding(operationId: ID!): PreparedOp!
   prepareSavingsOperation(input: SavingsOperationInput!): SavingsOperationView!
   prepareSavingsPasskeyMove(devicePublicKey: String!): SavingsPasskeyMoveView!
   prepareSavingsReturn(input: PrepareSavingsReturnInput!): SavingsReturnChallengeView!
@@ -1145,7 +1146,7 @@ type Mutation {
   setupPrivateBalance(account: String!, spendingKey: String!, viewingKey: String!): PrivateSetup!
   signOutEverywhere: Boolean!
   simulateOffRamp(input: SimulateOffRampInput!): SimulatedOffRampView!
-  startAccountRecovery(input: FinishPasskeyRegistrationInput!, kitSignature: String!, nonce: String!): RecoveryView!
+  startAccountRecovery(expiresAtNs: String!, input: FinishPasskeyRegistrationInput!, kitSignature: String!, nonce: String!): RecoveryView!
   startBusinessAddressDeposit(amount: String!, businessId: ID!, clientRequestId: ID!): DepositInstructions!
   startBusinessStarknetDeposit(amount: String!, businessId: ID!, clientRequestId: String, senderAddress: String!): DepositInstructions!
   startCheckoutWalletPayment(checkoutId: String!, origin: String!, refundAddress: String!): CheckoutWalletPayment!
@@ -2202,6 +2203,7 @@ type QuoteFees {
   amountInUsd: String
   amountOutUsd: String
   appFeeBps: Int!
+  obibaFee: String!
   providerSpreadUsd: String
   source: String!
 }
@@ -2379,6 +2381,7 @@ type RecoveryKitStatus {
 
 type RecoveryPasskeyOptions {
   accountId: String!
+  expiresAtNs: String!
   nonce: String!
   optionsJson: String!
   prfSalt: String!
@@ -2784,6 +2787,7 @@ type SavingsEarnWithdrawalPreparedView {
   intentPayload: String!
   intentStandard: String!
   minOutUnits: String!
+  obibaFeeBps: Int!
   operationId: ID!
   quoteDeadline: String!
   quotedOutUnits: String!

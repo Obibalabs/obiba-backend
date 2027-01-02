@@ -33,7 +33,7 @@ async function main() {
     },
   );
   const server = signerServer(service, { token: cfg.SIGNER_TOKEN, readToken: cfg.SIGNER_READ_TOKEN });
-  server.listen(cfg.PORT, '127.0.0.1', () => process.stdout.write(`${JSON.stringify(service.identity())}\n`));
+  server.listen(cfg.PORT, cfg.HOST, () => process.stdout.write(`${JSON.stringify(service.identity())}\n`));
   for (const s of ['SIGTERM', 'SIGINT'] as const) {
     process.once(s, () => server.close(() => void pool.end().then(() => process.exit(0))));
   }

@@ -135,7 +135,7 @@ export class WithdrawalOrders {
         })
       : null;
     this.router = new OneClickRoutingProvider(oneclick, {
-      isTestnet, quotePublicKey: config.ONECLICK_QUOTE_PUBLIC_KEY, appFeeBps: config.ONECLICK_APP_FEE_BPS, feeRecipient: config.ONECLICK_FEE_RECIPIENT,
+      isTestnet, quotePublicKey: config.ONECLICK_QUOTE_PUBLIC_KEY,
     });
   }
 

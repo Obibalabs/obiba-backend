@@ -49,24 +49,23 @@ const REVIEW_EFFECT: Record<string, Record<string, string>> = {
 };
 
 function nextAction(d: TxDetail, canResolve: boolean): { title: string; body: string } {
-  if (d.phase === 'unknown') return { title: 'Investigate. Do not resend.', body: 'Check the relay transaction on the explorer and wait for the indexer. A generic retry is not available because it could pay twice. If the outcome stays unknown, declare an incident.' };
-  if (d.review) return canResolve ? { title: 'Resolve the review with evidence', body: 'Choose the outcome the evidence supports. A note is recorded in the audit trail with your identity.' } : { title: 'Awaiting an operator', body: 'Resolving reviews needs the operator role.' };
-  if (d.phase === 'review') return { title: 'Escalate', body: 'This review type is resolved outside the console. Declare an incident if it is blocking the customer.' };
-  if (d.phase === 'pending') return { title: 'No action needed yet', body: 'Processing continues automatically. It moves to review if it stops.' };
-  if (d.phase === 'failed') return { title: 'No action', body: 'No funds moved. The customer can start a new operation.' };
-  return { title: 'No action', body: 'This operation reached a final state with evidence.' };
+  if (d.phase === 'unknown') return { title: 'Investigate. Do not resend.', body: 'Resending could pay twice. Check the explorer.' };
+  if (d.review) return canResolve ? { title: 'Resolve the review with evidence', body: 'Choose what really happened.' } : { title: 'Awaiting an operator', body: 'Your role cannot decide this.' };
+  if (d.phase === 'review') return { title: 'Escalate', body: 'Declare an incident if the customer is blocked.' };
+  if (d.phase === 'pending') return { title: 'No action needed yet', body: 'Still processing.' };
+  if (d.phase === 'failed') return { title: 'No action', body: 'No money moved.' };
+  return { title: 'No action', body: 'Finished.' };
 }
 
 function Lane({ label, state, tone, explain, children }: { label: string; state: string; tone: Tone; explain: string; children?: ReactNode }) {
   return (
-    <div className="px-5 py-4">
-      <div className="text-xs font-medium tracking-[0.04em] text-muted uppercase">{label}</div>
+    <div className="py-4" title={explain}>
+      <div className="text-sm text-muted">{label}</div>
       <div className="mt-1.5">
         <Status tone={tone} className="text-md">
           {state}
         </Status>
       </div>
-      <p className="mt-1 text-sm text-muted">{explain}</p>
       {children && <div className="mt-3 space-y-1 text-sm text-ink-3">{children}</div>}
     </div>
   );
@@ -75,8 +74,8 @@ function Lane({ label, state, tone, explain, children }: { label: string; state:
 function Sub({ title, count, children, action }: { title: string; count?: number; children: ReactNode; action?: ReactNode }) {
   return (
     <Panel className="mb-6 overflow-hidden">
-      <div className="flex items-center justify-between border-b border-hairline px-5 py-3">
-        <h2 className="text-sm font-semibold text-ink">
+      <div className="flex items-center justify-between pt-5 pb-1">
+        <h2 className="text-md font-semibold text-ink">
           {title}
           {count !== undefined && <span className="tnum ml-1.5 font-normal text-muted">{count}</span>}
         </h2>
@@ -88,7 +87,7 @@ function Sub({ title, count, children, action }: { title: string; count?: number
 }
 
 function Th({ children, right }: { children: ReactNode; right?: boolean }) {
-  return <th className={cx('h-8 px-5 text-xs font-medium whitespace-nowrap text-muted', right && 'text-right')}>{children}</th>;
+  return <th className={cx('h-8 text-xs font-medium whitespace-nowrap text-muted', right && 'text-right')}>{children}</th>;
 }
 
 export default function TransactionDetailPage() {
@@ -100,7 +99,7 @@ export default function TransactionDetailPage() {
   const { can, session } = useSession();
   const [resolving, setResolving] = useState(false);
   const d = res.data;
-  const crumbs = [{ label: 'Transactions', href: '/transactions' }, { label: valid ? TX_TYPE_LABEL[type] : 'Unknown type' }, { label: shortId(id) }];
+  const crumbs = [{ label: 'Payments', href: '/transactions' }, { label: valid ? TX_TYPE_LABEL[type] : 'Unknown type' }, { label: shortId(id) }];
 
   if (!valid) return <LoadError error={{ status: 404, message: 'This transaction type does not exist.' }} />;
   if (res.error && !d)
@@ -143,9 +142,7 @@ export default function TransactionDetailPage() {
             <span className="text-faint">·</span>
             <span>{TX_TYPE_LABEL[d.type]}</span>
             <span className="text-faint">·</span>
-            <span>Status {statusLabel(d.status)}</span>
-            <span className="text-faint">·</span>
-            <span title={utc(d.createdAt)}>Created {dateTime(d.createdAt)}</span>
+            <span title={utc(d.createdAt)}>{dateTime(d.createdAt)}</span>
           </span>
         }
         actions={
@@ -161,7 +158,7 @@ export default function TransactionDetailPage() {
       />
 
       {d.attention.length > 0 && (
-        <Banner tone={d.phase === 'unknown' ? 'critical' : 'caution'} className="mb-6" title="Why this needs attention">
+        <Banner tone={d.phase === 'unknown' ? 'critical' : 'caution'} className="mb-6" title="Needs attention">
           <ul className="space-y-0.5">
             {d.attention.map((a) => (
               <li key={a}>{a}</li>
@@ -170,7 +167,7 @@ export default function TransactionDetailPage() {
         </Banner>
       )}
 
-      <Panel className="mb-8 grid divide-y divide-hairline md:grid-cols-3 md:divide-x md:divide-y-0">
+      <Panel className="mb-8 grid divide-y divide-hairline md:grid-cols-3 md:gap-6 md:divide-y-0">
         <Lane label="Provider" state={d.states.provider.status ? statusLabel(d.states.provider.status) : 'Not applicable'} tone={d.states.provider.status ? (/FAIL|REJECT|REFUSED/.test(d.states.provider.status) ? 'critical' : /REVIEW|NOT_COSIGNED/.test(d.states.provider.status) ? 'caution' : 'neutral') : 'muted'} explain={`${d.states.provider.name}. Provider status alone never proves settlement.`}>
           {d.states.provider.updatedAt && (
             <div>
@@ -195,13 +192,13 @@ export default function TransactionDetailPage() {
         </Lane>
       </Panel>
 
-      <div className="grid items-start gap-8 xl:grid-cols-[minmax(0,1fr)_360px]">
+      <div className="grid items-start gap-6 xl:grid-cols-[minmax(0,1fr)_340px]">
         <div className="min-w-0">
           <Sub title="Timeline" count={d.timeline.length}>
             <div className="overflow-x-auto">
               <table className="w-full min-w-[640px] text-left">
                 <thead>
-                  <tr className="border-b border-hairline bg-raised">
+                  <tr className="border-b border-line">
                     <Th>Time</Th>
                     <Th>Lane</Th>
                     <Th>Event</Th>
@@ -210,11 +207,11 @@ export default function TransactionDetailPage() {
                 <tbody>
                   {d.timeline.map((t, i) => (
                     <tr key={i} className="border-b border-hairline align-top last:border-b-0">
-                      <td className="w-[190px] px-5 py-2.5 text-sm">
+                      <td className="w-[190px] py-2.5 text-sm">
                         <Time iso={t.at} className="text-ink-3" />
                       </td>
-                      <td className="w-[110px] px-5 py-2.5 text-sm text-muted">{LANE[t.lane]}</td>
-                      <td className="px-5 py-2.5 text-sm">
+                      <td className="w-[110px] py-2.5 text-sm text-muted">{LANE[t.lane]}</td>
+                      <td className="py-2.5 text-sm">
                         <div className="font-medium text-ink">{t.title}</div>
                         {t.detail && <div className="mt-0.5 font-mono text-[12px] break-all text-muted">{t.detail}</div>}
                       </td>
@@ -223,9 +220,25 @@ export default function TransactionDetailPage() {
                 </tbody>
               </table>
             </div>
-            <div className="border-t border-hairline px-5 py-2 text-xs text-muted">Times shown in your timezone; hover for UTC. Events come from stored records only; gaps mean nothing was recorded, not that nothing happened.</div>
           </Sub>
 
+          <Panel className="mb-6">
+            <div className="pt-5 text-md font-semibold text-ink">Details</div>
+            <div className="py-2">
+              <KeyValues
+                rows={[
+                  { label: 'Operation ID', value: <Copyable value={d.id} display={shortId(d.id, 12, 8)} /> },
+                  ...(d.opId && d.opId !== d.id ? [{ label: 'Signed operation', value: <Link href={`/transactions/transfer/${d.opId}`} className="font-mono text-[12.5px] text-brand-ink hover:underline">{shortId(d.opId)}</Link> }] : []),
+                  ...(d.reference ? [{ label: 'Provider reference', value: <Copyable value={d.reference} display={shortId(d.reference, 12, 8)} /> }] : []),
+                  { label: 'Rail', value: d.rail },
+                  { label: 'Counterparty', value: <span className="break-all">{counterpartyLabel(d.type, d.counterparty)}</span> },
+                  { label: 'Last change', value: <Time iso={d.updatedAt} /> },
+                ]}
+              />
+            </div>
+          </Panel>
+
+          {d.journals.length > 0 && (
           <Sub title="Journals" count={d.journals.length}>
             {d.journals.length === 0 ? (
               <Empty title="No journal posted" className="py-8">
@@ -234,13 +247,13 @@ export default function TransactionDetailPage() {
             ) : (
               d.journals.map((j) => (
                 <div key={j.id} className="border-b border-hairline last:border-b-0">
-                  <div className="flex flex-wrap items-baseline justify-between gap-2 px-5 pt-3 pb-1">
+                  <div className="flex flex-wrap items-baseline justify-between gap-2 pt-3 pb-1">
                     <div className="text-sm">
                       <span className="font-medium text-ink">Journal {j.id}</span> <span className="text-muted">· {j.kind} · {j.domain === 'DEMO' ? 'Pilot ledger' : 'USDC ledger'}</span>
                     </div>
                     <Time iso={j.createdAt} className="text-xs text-muted" />
                   </div>
-                  <div className="px-5 pb-1">
+                  <div className="pb-1">
                     <Copyable value={j.opRef} className="text-xs" />
                   </div>
                   <table className="w-full text-left">
@@ -254,12 +267,12 @@ export default function TransactionDetailPage() {
                     <tbody className="tnum">
                       {j.entries.map((e, i) => (
                         <tr key={i} className="border-t border-hairline">
-                          <td className="px-5 py-2 text-sm">
+                          <td className="py-2 text-sm">
                             <span className="font-mono text-[12.5px] break-all text-ink-2">{e.account}</span>
                             <span className="ml-2 text-xs text-muted">{e.kind}</span>
                           </td>
-                          <td className="px-5 py-2 text-right text-sm whitespace-nowrap">{e.amount.startsWith('-') ? formatAmount(e.amount.slice(1), e.currency) : ''}</td>
-                          <td className="px-5 py-2 text-right text-sm whitespace-nowrap">{e.amount.startsWith('-') ? '' : formatAmount(e.amount, e.currency)}</td>
+                          <td className="py-2 text-right text-sm whitespace-nowrap">{e.amount.startsWith('-') ? formatAmount(e.amount.slice(1), e.currency) : ''}</td>
+                          <td className="py-2 text-right text-sm whitespace-nowrap">{e.amount.startsWith('-') ? '' : formatAmount(e.amount, e.currency)}</td>
                         </tr>
                       ))}
                     </tbody>
@@ -268,7 +281,9 @@ export default function TransactionDetailPage() {
               ))
             )}
           </Sub>
+          )}
 
+          {d.holds.length > 0 && (
           <Sub title="Holds" count={d.holds.length}>
             {d.holds.length === 0 ? (
               <Empty title="No holds" className="py-8" />
@@ -276,7 +291,7 @@ export default function TransactionDetailPage() {
               <div className="overflow-x-auto">
               <table className="w-full min-w-[680px] text-left">
                 <thead>
-                  <tr className="border-b border-hairline bg-raised">
+                  <tr className="border-b border-line">
                     <Th>Reference</Th>
                     <Th right>Amount</Th>
                     <Th>Status</Th>
@@ -287,20 +302,20 @@ export default function TransactionDetailPage() {
                 <tbody>
                   {d.holds.map((h) => (
                     <tr key={h.ref} className="border-b border-hairline last:border-b-0">
-                      <td className="px-5 py-2.5 text-sm">
+                      <td className="py-2.5 text-sm">
                         <Copyable value={h.ref} display={shortId(h.ref, 14, 6)} />
                       </td>
-                      <td className="px-5 py-2.5 text-right text-sm">
+                      <td className="py-2.5 text-right text-sm">
                         <Amount value={h.amount} currency={h.currency} />
                       </td>
-                      <td className="px-5 py-2.5 text-sm">
+                      <td className="py-2.5 text-sm">
                         <Status tone={h.status === 'ACTIVE' ? 'info' : 'neutral'}>{statusLabel(h.status)}</Status>
                         {h.closedAt && <div className="text-xs whitespace-nowrap text-muted">Closed <Time iso={h.closedAt} short /></div>}
                       </td>
-                      <td className="px-5 py-2.5 text-sm">
+                      <td className="py-2.5 text-sm">
                         <Time iso={h.createdAt} className="text-ink-3" />
                       </td>
-                      <td className="px-5 py-2.5 text-sm">
+                      <td className="py-2.5 text-sm">
                         <Time iso={h.expiresAt} className={h.status === 'ACTIVE' && Date.parse(h.expiresAt) < Date.parse(d.observedAt) ? 'font-medium text-critical' : 'text-ink-3'} />
                       </td>
                     </tr>
@@ -310,7 +325,9 @@ export default function TransactionDetailPage() {
               </div>
             )}
           </Sub>
+          )}
 
+          {d.chainEvents.length > 0 && (
           <Sub title="Chain events" count={d.chainEvents.length}>
             {d.chainEvents.length === 0 ? (
               <Empty title="No chain events" className="py-8">
@@ -320,7 +337,7 @@ export default function TransactionDetailPage() {
               <div className="overflow-x-auto">
                 <table className="w-full min-w-[720px] text-left">
                   <thead>
-                    <tr className="border-b border-hairline bg-raised">
+                    <tr className="border-b border-line">
                       <Th>Block</Th>
                       <Th>From</Th>
                       <Th>To</Th>
@@ -331,17 +348,17 @@ export default function TransactionDetailPage() {
                   <tbody>
                     {d.chainEvents.map((e) => (
                       <tr key={`${e.receiptId}:${e.logIndex}`} className="border-b border-hairline last:border-b-0">
-                        <td className="tnum px-5 py-2.5 text-sm text-ink-3">{Number(e.blockHeight).toLocaleString('en-US')}</td>
-                        <td className="max-w-[200px] px-5 py-2.5 text-sm">
+                        <td className="tnum py-2.5 text-sm text-ink-3">{Number(e.blockHeight).toLocaleString('en-US')}</td>
+                        <td className="max-w-[200px] py-2.5 text-sm">
                           <Copyable value={e.from} display={shortId(e.from, 14, 6)} />
                         </td>
-                        <td className="max-w-[200px] px-5 py-2.5 text-sm">
+                        <td className="max-w-[200px] py-2.5 text-sm">
                           <Copyable value={e.to} display={shortId(e.to, 14, 6)} />
                         </td>
-                        <td className="px-5 py-2.5 text-right text-sm">
+                        <td className="py-2.5 text-right text-sm">
                           <Amount value={e.amount} currency="USDC" />
                         </td>
-                        <td className="px-5 py-2.5 text-sm">{e.txHash ? <ExternalLink href={explorerTx(network, e.txHash)}>{shortId(e.receiptId, 6, 4)}</ExternalLink> : <Copyable value={e.receiptId} display={shortId(e.receiptId, 6, 4)} />}</td>
+                        <td className="py-2.5 text-sm">{e.txHash ? <ExternalLink href={explorerTx(network, e.txHash)}>{shortId(e.receiptId, 6, 4)}</ExternalLink> : <Copyable value={e.receiptId} display={shortId(e.receiptId, 6, 4)} />}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -349,12 +366,13 @@ export default function TransactionDetailPage() {
               </div>
             )}
           </Sub>
+          )}
 
           {(d.jobs.length > 0 || d.guardian.length > 0) && (
             <Sub title="Jobs and co-signing" count={d.jobs.length + d.guardian.length}>
               <ul className="divide-y divide-hairline">
                 {d.jobs.map((j) => (
-                  <li key={j.id} className="flex items-center justify-between gap-4 px-5 py-2.5 text-sm">
+                  <li key={j.id} className="flex items-center justify-between gap-4 py-2.5 text-sm">
                     <span>
                       <span className="font-mono text-[12.5px] text-ink-2">{j.topic}</span> <span className="text-muted">· outbox {j.id}</span>
                     </span>
@@ -362,7 +380,7 @@ export default function TransactionDetailPage() {
                   </li>
                 ))}
                 {d.guardian.map((g, i) => (
-                  <li key={i} className="flex items-center justify-between gap-4 px-5 py-2.5 text-sm">
+                  <li key={i} className="flex items-center justify-between gap-4 py-2.5 text-sm">
                     <span>
                       Guardian <Status tone={g.outcome === 'SIGNED' ? 'positive' : 'critical'}>{g.outcome === 'SIGNED' ? 'co-signed' : 'refused'}</Status>
                       {Object.entries(g.rules).filter(([, v]) => v === false).length > 0 && <span className="text-muted"> · failed {Object.entries(g.rules).filter(([, v]) => v === false).map(([k]) => k).join(', ')}</span>}
@@ -374,18 +392,18 @@ export default function TransactionDetailPage() {
             </Sub>
           )}
 
-          <Sub title="Raw record" action={<span className="text-xs text-muted">Signing material is never returned</span>}>
+          <Sub title="Full record">
             <details className="group">
-              <summary className="cursor-pointer px-5 py-3 text-sm text-brand-ink hover:underline">Show stored fields</summary>
-              <pre className="max-h-96 overflow-auto border-t border-hairline bg-raised px-5 py-4 font-mono text-[12px] leading-5 text-ink-2 scrollbar-thin">{JSON.stringify(d.details, null, 2)}</pre>
+              <summary className="cursor-pointer py-3 text-sm text-brand-ink hover:underline">Show</summary>
+              <pre className="max-h-96 overflow-auto border-t border-hairline bg-raised py-4 font-mono text-[12px] leading-5 text-ink-2 scrollbar-thin">{JSON.stringify(d.details, null, 2)}</pre>
             </details>
           </Sub>
         </div>
 
         <aside className="space-y-6 xl:sticky xl:top-20">
           <Panel>
-            <div className="border-b border-hairline px-5 py-3 text-sm font-semibold text-ink">Next permitted action</div>
-            <div className="px-5 py-4">
+            <div className="pt-5 text-md font-semibold text-ink">Next step</div>
+            <div className="py-4">
               <div className="text-sm font-semibold text-ink-2">{action.title}</div>
               <p className="mt-1 text-sm text-muted">{action.body}</p>
               {d.review && can('review.resolve') && (
@@ -402,8 +420,8 @@ export default function TransactionDetailPage() {
           </Panel>
 
           <Panel>
-            <div className="border-b border-hairline px-5 py-3 text-sm font-semibold text-ink">Customer</div>
-            <div className="px-5 py-2">
+            <div className="pt-5 text-md font-semibold text-ink">Customer</div>
+            <div className="py-2">
               {d.customer ? (
                 <KeyValues
                   rows={[
@@ -420,26 +438,25 @@ export default function TransactionDetailPage() {
           </Panel>
 
           <Panel>
-            <div className="border-b border-hairline px-5 py-3 text-sm font-semibold text-ink">Amounts</div>
-            <div className="px-5 py-2">
+            <div className="pt-5 text-md font-semibold text-ink">Amounts</div>
+            <div className="py-2">
               <KeyValues
                 rows={[
                   { label: 'Gross', value: <Amount value={d.amount} currency={d.currency} /> },
                   ...(fee ? [{ label: 'Fee', value: <Amount value={fee} currency={d.currency} /> }] : []),
                   ...(net ? [{ label: 'Net to recipient', value: <Amount value={net} currency={d.currency} /> }] : []),
                   ...(quote?.amount_local || quote?.amount_ghs ? [{ label: 'Local amount', value: `${quote.amount_local ?? quote.amount_ghs} ${quote.currency ?? 'GHS'}`, hint: quote.rate ? `Indicative rate ${quote.rate}; not an authoritative amount` : undefined }] : []),
-                  { label: 'Accounting unit', value: assetLabel(d.currency), hint: d.currency === 'DEMO_USDC' ? 'Pilot ledger, kept separate from USDC' : 'USDC base units, 6 decimals' },
+                  { label: 'Accounting unit', value: assetLabel(d.currency), hint: d.currency === 'DEMO_USDC' ? 'Pilot ledger, kept separate from USDC' : undefined },
                 ]}
               />
             </div>
           </Panel>
 
           <Panel>
-            <div className="border-b border-hairline px-5 py-3 text-sm font-semibold text-ink">Settlement and evidence</div>
-            <div className="space-y-3 px-5 py-4 text-sm">
-              <p className="text-ink-3">{d.settlementPolicy}</p>
+            <div className="pt-5 text-md font-semibold text-ink">Proof</div>
+            <div className="space-y-3 py-4 text-sm">
               {d.evidence ? (
-                <div className="rounded-md bg-raised px-3 py-2.5">
+                <div className="">
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-medium text-ink-2">{d.evidence.source}</span>
                     <Status tone={d.evidence.verified ? 'positive' : 'caution'}>{d.evidence.verified ? 'Verified' : 'Not verified'}</Status>
@@ -452,28 +469,13 @@ export default function TransactionDetailPage() {
             </div>
           </Panel>
 
-          <Panel>
-            <div className="border-b border-hairline px-5 py-3 text-sm font-semibold text-ink">References</div>
-            <div className="px-5 py-2">
-              <KeyValues
-                rows={[
-                  { label: 'Operation ID', value: <Copyable value={d.id} display={shortId(d.id, 12, 8)} /> },
-                  ...(d.opId && d.opId !== d.id ? [{ label: 'Signed operation', value: <Link href={`/transactions/transfer/${d.opId}`} className="font-mono text-[12.5px] text-brand-ink hover:underline">{shortId(d.opId)}</Link> }] : []),
-                  ...(d.reference ? [{ label: 'Provider reference', value: <Copyable value={d.reference} display={shortId(d.reference, 12, 8)} /> }] : []),
-                  { label: 'Rail', value: d.rail },
-                  { label: 'Counterparty', value: <span className="break-all">{counterpartyLabel(d.type, d.counterparty)}</span> },
-                  { label: 'Last change', value: <Time iso={d.updatedAt} /> },
-                ]}
-              />
-            </div>
-          </Panel>
 
           {d.audit.length > 0 && (
             <Panel>
-              <div className="border-b border-hairline px-5 py-3 text-sm font-semibold text-ink">Audit</div>
+              <div className="pt-5 text-md font-semibold text-ink">Audit</div>
               <ul className="divide-y divide-hairline">
                 {d.audit.map((a) => (
-                  <li key={a.id} className="px-5 py-2.5 text-sm">
+                  <li key={a.id} className="py-2.5 text-sm">
                     <div className="font-mono text-[12.5px] text-ink-2">{a.action}</div>
                     <div className="text-xs text-muted">
                       {a.actor.replace(/^staff:/, '')} · <Time iso={a.at} />
@@ -536,7 +538,7 @@ function ResolveDialog({ open, onClose, detail, onDone }: { open: boolean; onClo
       <fieldset className="space-y-2">
         <legend className="mb-2 text-sm font-medium text-ink-2">Outcome supported by the evidence</legend>
         {review.allowed.map((s) => (
-          <label key={s} className={cx('flex cursor-pointer gap-3 rounded-md border px-3 py-2.5', to === s ? 'border-brand bg-brand-faint' : 'border-line hover:bg-hover')}>
+          <label key={s} className={cx('flex cursor-pointer gap-3 border-b py-3', to === s ? 'border-ink' : 'border-line')}>
             <input type="radio" name="outcome" value={s} checked={to === s} onChange={() => setTo(s)} className="mt-1 accent-[var(--color-action)]" />
             <span>
               <span className="block text-sm font-medium text-ink">{statusLabel(s)}</span>
@@ -546,7 +548,7 @@ function ResolveDialog({ open, onClose, detail, onDone }: { open: boolean; onClo
         ))}
       </fieldset>
       <div className="mt-4">
-        <Field label="Evidence note" required htmlFor="review-note" error={touched ? noteError : null} description="Recorded in the audit trail with your identity. Never include passwords, codes or ID numbers.">
+        <Field label="Evidence note" required htmlFor="review-note" error={touched ? noteError : null} description="No passwords, codes or ID numbers">
           <TextArea id="review-note" value={note} onChange={(e) => setNote(e.target.value)} invalid={touched && !!noteError} maxLength={300} placeholder="e.g. 1Click status REFUNDED, refund tx 0x… confirmed on Base" />
         </Field>
       </div>

@@ -1,3 +1,9 @@
+import { createHash } from 'node:crypto';
+import { base58 } from '@scure/base';
+
+const ED25519_SIGNATURE_BYTES = 65;
+const LOOKUP_LIMIT_MS = 15_000;
+
 export class RpcError extends Error {
   constructor(
     message: string,
@@ -56,6 +62,7 @@ export class NearRpc {
     private readonly urls: string[],
     private readonly timeoutMs = 10_000,
     private readonly maxRps = 0,
+    private readonly lookupDelayMs = 1_500,
   ) {
     if (urls.length === 0) throw new Error('at least one RPC url is required');
   }
@@ -123,7 +130,8 @@ export class NearRpc {
       if (body.error) {
         const name = body.error.cause?.name ?? body.error.name ?? 'UNKNOWN';
         const reason = name === 'INVALID_TRANSACTION' ? invalidReason(body.error.data) : null;
-        throw new RpcError(reason ? `${name}: ${reason}` : name, body.error.name === 'HANDLER_ERROR' ? 'handler' : 'rpc', body.error.data);
+        const code = name === 'UNKNOWN' && Number.isInteger(body.error.code) ? body.error.code : null;
+        throw new RpcError(reason ? `${name}: ${reason}` : code !== null ? `${name}: code ${code}` : name, body.error.name === 'HANDLER_ERROR' ? 'handler' : 'rpc', body.error.data);
       }
       const result = body.result as unknown;
       if (method === 'query' && result !== null && typeof result === 'object' && typeof (result as { error?: unknown }).error === 'string') {
@@ -196,12 +204,46 @@ export class NearRpc {
   }
 
   async sendTx(signedTxBase64: string, waitUntil: 'INCLUDED_FINAL' | 'EXECUTED_OPTIMISTIC' | 'FINAL' = 'FINAL'): Promise<FinalTxStatus> {
-    return this.call<FinalTxStatus>('send_tx', { signed_tx_base64: signedTxBase64, wait_until: waitUntil });
+    try {
+      return await this.call<FinalTxStatus>('send_tx', { signed_tx_base64: signedTxBase64, wait_until: waitUntil });
+    } catch (err) {
+      const found = await this.landed(signedTxBase64, err);
+      if (found) return found;
+      throw err;
+    }
+  }
+
+  private async landed(signedTxBase64: string, err: unknown): Promise<FinalTxStatus | null> {
+    const attempts = lookupsFor(err);
+    const sent = attempts > 0 ? sentTx(signedTxBase64) : null;
+    if (!sent) return null;
+    const deadline = Date.now() + LOOKUP_LIMIT_MS;
+    for (let i = 0; i < attempts && Date.now() < deadline; i++) {
+      if (i > 0) await new Promise((r) => setTimeout(r, this.lookupDelayMs));
+      const status = await this.txStatus(sent.hash, sent.sender).catch(() => null);
+      if (status && typeof status.status === 'object' && status.status !== null) return status;
+    }
+    return null;
   }
 
   async txStatus(txHash: string, senderId: string): Promise<FinalTxStatus> {
     return this.call<FinalTxStatus>('EXPERIMENTAL_tx_status', { tx_hash: txHash, sender_account_id: senderId, wait_until: 'FINAL' });
   }
+}
+
+function lookupsFor(err: unknown): number {
+  if (!(err instanceof RpcError)) return 0;
+  if (err.kind === 'transport' || /^(UNKNOWN(: code|$)|TIMEOUT_ERROR|INTERNAL_ERROR)/.test(err.message)) return 4;
+  return /InvalidNonce/.test(err.message) ? 1 : 0;
+}
+
+function sentTx(signedTxBase64: string): { hash: string; sender: string } | null {
+  const bytes = Buffer.from(signedTxBase64, 'base64');
+  if (bytes.length < 70 + ED25519_SIGNATURE_BYTES || bytes[bytes.length - ED25519_SIGNATURE_BYTES] !== 0) return null;
+  const length = bytes.readUInt32LE(0);
+  const sender = length >= 2 && length <= 64 ? bytes.toString('utf8', 4, 4 + length) : '';
+  if (!/^[a-z0-9._-]{2,64}$/.test(sender)) return null;
+  return { hash: base58.encode(createHash('sha256').update(bytes.subarray(0, -ED25519_SIGNATURE_BYTES)).digest()), sender };
 }
 
 function invalidReason(data: unknown): string | null {

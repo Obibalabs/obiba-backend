@@ -31,8 +31,7 @@ export default function LedgerPage() {
   return (
     <>
       <PageHeader
-        title="Ledger & reconciliation"
-        description="Read-only inspection of the double-entry ledger and the controls that prove it. Corrections are never made by editing balances or posted entries."
+        title="Ledger"
         actions={<Freshness observedAt={l?.observedAt} refreshing={res.refreshing} onRefresh={res.refresh} label="Computed" />}
       />
       <Tabs
@@ -73,33 +72,33 @@ function Reconciliation({ l }: { l: LedgerView | null }) {
     <>
       {chain?.result === 'STALE' && (
         <Banner tone="caution" className="mb-6" title="Chain reconciliation is stale">
-          The last run was {chain.observedAt ? ago(chain.observedAt) : 'never'}. Runs are expected every minute; balances below are unverified until the reconciler reports again. Treasury approvals that depend on coverage stay blocked.
+          The last run was {chain.observedAt ? ago(chain.observedAt) : 'never'}. Treasury approvals are blocked.
         </Banner>
       )}
-      <Section title="Controls" description="Each control is computed from authoritative entries at request time. Different assets are never netted against each other.">
+      <Section title="Controls">
         <Panel className="overflow-x-auto">
           <table className="w-full min-w-[820px] text-left">
             <thead>
-              <tr className="border-b border-line bg-raised text-xs text-muted">
-                <th className="h-9 px-5 font-medium">Control</th>
+              <tr className="border-b border-line text-sm text-muted">
+                <th className="h-9 font-medium">Control</th>
                 <th className="h-9 px-4 font-medium">Scope</th>
                 <th className="h-9 px-4 font-medium">Result</th>
                 <th className="h-9 px-4 text-right font-medium">Checked</th>
                 <th className="h-9 px-4 text-right font-medium">Exceptions</th>
-                <th className="h-9 px-5 font-medium">Evidence</th>
+                <th className="h-9 font-medium">Evidence</th>
               </tr>
             </thead>
             <tbody>
               {l.checks.map((c) => (
                 <tr key={c.key} className="border-b border-hairline last:border-b-0">
-                  <td className="px-5 py-3 text-sm font-medium text-ink">{c.title}</td>
+                  <td className="py-3 text-sm font-medium text-ink">{c.title}</td>
                   <td className="px-4 py-3 text-sm text-ink-3">{c.scope}</td>
                   <td className="px-4 py-3">
                     <Status tone={RECON[c.result]!.tone}>{RECON[c.result]!.label}</Status>
                   </td>
                   <td className="tnum px-4 py-3 text-right text-sm text-ink-3">{formatCount(c.checked)}</td>
                   <td className={cx('tnum px-4 py-3 text-right text-sm', c.exceptions ? 'font-semibold text-critical' : 'text-ink-3')}>{formatCount(c.exceptions)}</td>
-                  <td className="px-5 py-3 text-sm text-muted">{c.detail}</td>
+                  <td className="py-3 text-sm text-muted">{c.detail}</td>
                 </tr>
               ))}
             </tbody>
@@ -112,20 +111,20 @@ function Reconciliation({ l }: { l: LedgerView | null }) {
           <Panel className="overflow-x-auto">
             <table className="w-full min-w-[720px] text-left">
               <thead>
-                <tr className="border-b border-line bg-raised text-xs text-muted">
-                  <th className="h-9 px-5 font-medium">Ledger account</th>
+                <tr className="border-b border-line text-sm text-muted">
+                  <th className="h-9 font-medium">Ledger account</th>
                   <th className="h-9 px-4 text-right font-medium">Expected</th>
                   <th className="h-9 px-4 text-right font-medium">Recorded</th>
-                  <th className="h-9 px-5 text-right font-medium">Difference</th>
+                  <th className="h-9 text-right font-medium">Difference</th>
                 </tr>
               </thead>
               <tbody className="tnum">
                 {c.rows!.map((r) => (
                   <tr key={r.account + r.currency} className="border-b border-hairline last:border-b-0">
-                    <td className="px-5 py-2.5 font-mono text-[12.5px] text-ink-2">{r.account}</td>
+                    <td className="py-2.5 font-mono text-[12.5px] text-ink-2">{r.account}</td>
                     <td className="px-4 py-2.5 text-right text-sm">{formatAmount(r.expected, r.currency)}</td>
                     <td className="px-4 py-2.5 text-right text-sm">{formatAmount(r.actual, r.currency)}</td>
-                    <td className="px-5 py-2.5 text-right text-sm font-semibold text-critical">
+                    <td className="py-2.5 text-right text-sm font-semibold text-critical">
                       {formatAmount(r.difference, r.currency)} {assetLabel(r.currency)}
                     </td>
                   </tr>
@@ -136,9 +135,8 @@ function Reconciliation({ l }: { l: LedgerView | null }) {
         </Section>
       ))}
 
-      <Section title="Chain reconciliation by account" description="Ledger balance compared with the on-chain token balance at the last reconciled block. Mismatches are listed first.">
-        <DataTable caption="Chain reconciliation" columns={columns} rows={rows} rowKey={(r) => r.accountId} minWidth={1080} storageKey="recon" empty={<Empty title="No reconciliation runs recorded">The reconciler has not reported for any account. Treat every balance as unverified.</Empty>} />
-        <p className="mt-2 text-xs text-muted">Owners are assigned by declaring an incident for the account. Corrections go through an evidenced adjustment request, never by editing balances.</p>
+      <Section title="Chain reconciliation by account">
+        <DataTable caption="Chain reconciliation" columns={columns} rows={rows} rowKey={(r) => r.accountId} minWidth={1080} storageKey="recon" empty={<Empty title="Not checked yet" />} />
       </Section>
     </>
   );
@@ -154,33 +152,33 @@ function Balances({ l }: { l: LedgerView | null }) {
         const rows = l.totals.filter((t) => t.domain === domain && t.currency === currency);
         const net = rows.reduce((s, r) => s + BigInt(r.posted), 0n);
         return (
-          <Section key={g} title={domain === 'REAL' ? `${assetLabel(currency)} ledger` : `${assetLabel(currency)} · pilot ledger`} description={domain === 'REAL' ? 'Authoritative journal of USDC movements observed on NEAR.' : 'Separate ledger for local services in pilot. Never added to USDC.'}>
+          <Section key={g} title={domain === 'REAL' ? `${assetLabel(currency)} ledger` : `${assetLabel(currency)} · pilot ledger`}>
             <Panel className="overflow-x-auto">
               <table className="w-full min-w-[640px] text-left">
                 <thead>
-                  <tr className="border-b border-line bg-raised text-xs text-muted">
-                    <th className="h-9 px-5 font-medium">Account group</th>
+                  <tr className="border-b border-line text-sm text-muted">
+                    <th className="h-9 font-medium">Account group</th>
                     <th className="h-9 px-4 text-right font-medium">Accounts</th>
                     <th className="h-9 px-4 text-right font-medium">Posted</th>
-                    <th className="h-9 px-5 text-right font-medium">Reserved</th>
+                    <th className="h-9 text-right font-medium">Reserved</th>
                   </tr>
                 </thead>
                 <tbody className="tnum">
                   {rows.map((r) => (
                     <tr key={r.kind} className="border-b border-hairline">
-                      <td className="px-5 py-2.5 text-sm text-ink-2">
+                      <td className="py-2.5 text-sm text-ink-2">
                         {KIND_LABEL[r.kind] ?? r.kind} <span className="ml-1 font-mono text-[11.5px] text-subtle">{r.kind}</span>
                       </td>
                       <td className="px-4 py-2.5 text-right text-sm text-ink-3">{formatCount(r.accounts)}</td>
                       <td className="px-4 py-2.5 text-right text-sm">{formatAmount(r.posted, currency)}</td>
-                      <td className="px-5 py-2.5 text-right text-sm text-ink-3">{r.held === '0' ? '—' : formatAmount(r.held, currency)}</td>
+                      <td className="py-2.5 text-right text-sm text-ink-3">{r.held === '0' ? '—' : formatAmount(r.held, currency)}</td>
                     </tr>
                   ))}
                   <tr className="bg-raised">
-                    <td className="px-5 py-2.5 text-sm font-medium text-ink">Net across all groups</td>
+                    <td className="py-2.5 text-sm font-medium text-ink">Net across all groups</td>
                     <td />
                     <td className={cx('px-4 py-2.5 text-right text-sm font-semibold', net === 0n ? 'text-ink' : 'text-critical')}>{formatAmount(net.toString(), currency)}</td>
-                    <td className="px-5 py-2.5 text-right text-sm">
+                    <td className="py-2.5 text-right text-sm">
                       <Status tone={net === 0n ? 'positive' : 'critical'}>{net === 0n ? 'Balanced' : 'Out of balance'}</Status>
                     </td>
                   </tr>
@@ -242,7 +240,7 @@ function Journals() {
               { label: 'Source', value: open.source ? <pre className="font-mono text-[12px] whitespace-pre-wrap text-ink-3">{JSON.stringify(open.source, null, 2)}</pre> : null },
             ]}
           />
-          <h3 className="mt-6 mb-2 text-xs font-medium tracking-[0.04em] text-muted uppercase">Entries</h3>
+          <h3 className="mt-6 mb-2 text-md font-semibold text-ink">Entries</h3>
           <table className="w-full text-left">
             <thead>
               <tr className="border-b border-line text-xs text-muted">
@@ -284,7 +282,6 @@ function Holds({ l }: { l: LedgerView | null }) {
   return (
     <>
       <DataTable caption="Active holds" columns={columns} rows={l.holds} rowKey={(h) => h.ref} empty={<Empty title="No active holds">No funds are currently reserved for pending operations.</Empty>} />
-      <p className="mt-2 text-xs text-muted">An expired hold does not prove the operation failed. Releasing a hold is not a console action; it follows the operation’s state machine once its outcome is proven.</p>
     </>
   );
 }

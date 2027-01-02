@@ -101,7 +101,7 @@ async function seed(units = 1_000_000) {
   seq += 1;
   const uid = `uid-move-${String(seq).padStart(4, '0')}`;
   await db.admin.query("insert into identity.users(uid, display_name, email) values ($1, 'Ama', $1 || '@example.com')", [uid]);
-  await db.admin.query("insert into chain.accounts(account_id, uid, status) values ('u-' || left(md5($1), 10) || '.obiba.near', $1, 'active')", [uid]);
+  await db.admin.query("insert into chain.accounts(account_id, uid, status) values ('u-' || left(md5($1), 10) || '.obibajk.near', $1, 'active')", [uid]);
   const old = await addPasskey(uid);
   const accountId = randomUUID();
   const address = '0x' + (0x7000 + seq).toString(16);

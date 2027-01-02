@@ -27,6 +27,7 @@ import { APP_CONFIG, type AppConfig } from '../config';
 import { ensureSandboxMirror } from './sandbox-mirror';
 import { InvoiceSigner } from '../infra/invoice-signer';
 import { AuditService } from '../infra/audit';
+import { FeeEngine } from '../infra/fees';
 import { PreparedOp } from '../graphql/types';
 import { activeAccount, nowNs, storePreparedOp } from './payments.resolver';
 import { appError } from '../errors';
@@ -277,6 +278,7 @@ export class SandboxResolver {
     private readonly audit: AuditService,
     private readonly fx: FxRates,
     private readonly chain: NearChain,
+    private readonly fees: FeeEngine,
   ) {}
 
   private async liveRate(currency = 'GHS'): Promise<LiveRate | null> {
@@ -446,7 +448,7 @@ export class SandboxResolver {
         merchant: biller,
         token: await invoiceToken(this.chain, this.config),
         amount: q.totalUnits.toString(),
-        fee_bps: this.config.INVOICE_FEE_BPS,
+        fee_bps: (await this.fees.decide('BUSINESS_COLLECTION')).bps,
         expires_at_ns: (now + INTERNAL_INVOICE_TTL_NS).toString(),
         reference: `TEST-${q.kind}`,
       };

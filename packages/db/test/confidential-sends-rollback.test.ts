@@ -15,6 +15,7 @@ test('confidential sends can be undone and applied again', async () => {
             (select pg_get_constraintdef(oid) from pg_constraint where conname = 'savings_earn_operations_verb_check') ~ 'SEND' as sends`)).rows[0];
   const before = await state();
   expect(before).toEqual({ columns: 3, functions: 6, sends: true });
+  await db.admin.query(sql('0148_alert_texts.rollback.sql'));
   await db.admin.query(sql('0142_hold_request_payments.rollback.sql'));
   await db.admin.query(sql('0141_receive_without_a_confidential_account.rollback.sql'));
   await db.admin.query(sql('0140_confidential_sends.rollback.sql'));
@@ -22,5 +23,6 @@ test('confidential sends can be undone and applied again', async () => {
   await db.admin.query(sql('0140_confidential_sends.sql'));
   await db.admin.query(sql('0141_receive_without_a_confidential_account.sql'));
   await db.admin.query(sql('0142_hold_request_payments.sql'));
+  await db.admin.query(sql('0148_alert_texts.sql'));
   expect(await state()).toEqual(before);
 });

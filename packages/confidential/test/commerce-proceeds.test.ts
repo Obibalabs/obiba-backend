@@ -64,11 +64,11 @@ beforeAll(async () => {
   dbs = await startTwoDatabases();
   for (const [uid, handle, phone] of [[OWNER, 'cpowner', '+233260000011'], [PAYER, 'cppayer', '+233260000012']]) {
     await dbs.liveAdmin.query('insert into identity.users(uid, display_name, handle, email, phone_e164, account_name) values ($1, $2, $2, $3, $4, $2)', [uid, handle, `${handle}@example.com`, phone]);
-    await dbs.liveAdmin.query("insert into chain.accounts(account_id, uid, status) values ($1, $2, 'active')", [`${handle}.obiba.near`, uid]);
+    await dbs.liveAdmin.query("insert into chain.accounts(account_id, uid, status) values ($1, $2, 'active')", [`${handle}.obibajk.near`, uid]);
   }
   await dbs.liveAdmin.query(
     `insert into ops.businesses(business_id, owner_uid, owner_account, name, legal_name, category, city, support_email, prefix)
-     values ($1, $2, 'cpowner.obiba.near', 'Kumasi Shop', 'Kumasi Shop Ltd', 'Retail', 'Kumasi', 'help@kumasi.test', 'KS')`,
+     values ($1, $2, 'cpowner.obibajk.near', 'Kumasi Shop', 'Kumasi Shop Ltd', 'Retail', 'Kumasi', 'help@kumasi.test', 'KS')`,
     [BUSINESS, OWNER],
   );
   await dbs.liveAdmin.query("insert into ops.business_members(business_id, uid, role, added_by) values ($1, $2, 'admin', $2)", [BUSINESS, OWNER]);

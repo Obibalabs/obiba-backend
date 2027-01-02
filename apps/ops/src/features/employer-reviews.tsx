@@ -38,9 +38,8 @@ export function EmployerReviews({ res }: { res: ReturnType<typeof useResource<Em
         loading={res.loading}
         error={res.error}
         onRetry={res.refresh}
-        empty={<Empty title="No business has run payroll yet">Businesses appear here after their first completed payroll payment.</Empty>}
+        empty={<Empty title="No employers yet" />}
       />
-      <p className="mt-2 text-xs text-muted">Salary from a business counts towards income proofs only while the business is confirmed here.</p>
       {selected && <EmployerDrawer key={selected.businessId} e={selected} onClose={() => setOpen(null)} onChanged={res.refresh} />}
     </>
   );

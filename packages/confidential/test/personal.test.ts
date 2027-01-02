@@ -361,7 +361,7 @@ describe('private payments for money requests', () => {
   };
 
   beforeAll(async () => {
-    for (const [uid, account] of [[AMA, 'u-qama000001.obiba.near'], [KOFI, 'u-qkofi00001.obiba.near'], [ESI, 'u-qesi000001.obiba.near']]) {
+    for (const [uid, account] of [[AMA, 'u-qama000001.obibajk.near'], [KOFI, 'u-qkofi00001.obibajk.near'], [ESI, 'u-qesi000001.obibajk.near']]) {
       await dbs.liveAdmin.query("insert into chain.accounts(account_id, uid, status) values ($1, $2, 'active') on conflict do nothing", [account, uid]);
     }
     if ((await personal.view(caller(AMA)))?.state !== 'active') await activate(AMA, AMA_KEY);

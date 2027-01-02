@@ -63,6 +63,7 @@ export const EMAIL_SCHEMAS: { [K in EmailKind]: z.ZodType<EmailPayloads[K]> } = 
   PRIVATE_PAYMENT_WAITING: z.object({ token: z.string().regex(/^[A-Za-z0-9_-]{43}$/), expiresAt: iso, reminder: z.boolean() }).strict(),
   PRIVATE_PAYMENT_READY: z.object({ expiresAt: iso }).strict(),
   PRIVATE_PAYMENT_RECEIVED: z.object({ at: iso }).strict(),
+  SECURITY_ALERT: z.object({ severity: z.enum(['CRITICAL', 'HIGH', 'MEDIUM']), title: label, summary: z.string().min(1).max(600).regex(/^[^\r\n]+$/), at: iso }).strict(),
   PRIVATE_PAYMENT_CLOSED: z.object({ outcome: z.enum(['COMPLETED', 'FAILED', 'EXPIRED']), at: iso }).strict(),
 };
 
@@ -71,5 +72,5 @@ export function isEmailKind(kind: string): kind is EmailKind {
 }
 
 export const LINK_KINDS = new Set<EmailKind>(['PASSWORD_RESET', 'VERIFY_EMAIL']);
-export const CRITICAL_KINDS = new Set<string>(['PASSWORD_RESET', 'PASSWORD_CHANGED', 'VERIFY_EMAIL', 'NEW_DEVICE', 'EMPLOYEE_UNLINKED', 'BUSINESS_ROLE_CHANGED', 'ACCOUNT_SECURITY_CHANGED', 'COUNTRY_UPDATED', 'PERSONAL_ACCOUNT_STATUS_CHANGED', 'BUSINESS_PRIVACY_CHANGED']);
+export const CRITICAL_KINDS = new Set<string>(['PASSWORD_RESET', 'PASSWORD_CHANGED', 'VERIFY_EMAIL', 'NEW_DEVICE', 'EMPLOYEE_UNLINKED', 'BUSINESS_ROLE_CHANGED', 'ACCOUNT_SECURITY_CHANGED', 'COUNTRY_UPDATED', 'PERSONAL_ACCOUNT_STATUS_CHANGED', 'BUSINESS_PRIVACY_CHANGED', 'SECURITY_ALERT']);
 export const LINK_MAX_AGE_MS = 30 * 60 * 1000;

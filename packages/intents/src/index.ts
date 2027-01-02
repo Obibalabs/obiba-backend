@@ -18,8 +18,7 @@ import {
   type QuoteRecipientType,
   type RefreshResponse,
   type SubmitIntentResponse,
-  type SubmitSwapTransferIntentRequest,
-} from './confidential';
+  type SubmitSwapTransferIntentRequest, PRIVATE_USDC_ASSET_ID, findBnbConfidentialOrigin } from './confidential';
 
 export * from './confidential';
 
@@ -71,7 +70,29 @@ export const MAINNET_ORIGINS: OriginAsset[] = [
   { key: 'USDC_ARB', label: 'USDC on Arbitrum', chain: 'evm', network: 'arbitrum', chainId: 42161, token: '0xaf88d065e77c8cc2239327c5edb3a432268e5831', symbol: 'USDC', assetId: 'nep141:arb-0xaf88d065e77c8cc2239327c5edb3a432268e5831.omft.near', signedAssetIds: ['nep141:arb-0xaf88d065e77c8cc2239327c5edb3a432268e5831.omft.near'], decimals: 6, minUsd: 2 },
   { key: 'SOL', label: 'SOL on Solana', chain: 'solana', network: 'solana', assetId: 'nep141:sol.omft.near', signedAssetIds: ['nep141:sol.omft.near'], decimals: 9, minUsd: 5 },
   { key: 'USDC_SOL', label: 'USDC on Solana', chain: 'solana', network: 'solana', assetId: 'nep141:sol-5ce3bf3a31af18be40ba30f721101b4341690186.omft.near', signedAssetIds: ['nep141:sol-5ce3bf3a31af18be40ba30f721101b4341690186.omft.near'], decimals: 6, minUsd: 2 },
+  { key: 'USDC_STELLAR', label: 'USDC on Stellar', chain: 'stellar', network: 'stellar', issuer: 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN', symbol: 'USDC', assetId: 'nep245:v2_1.omni.hot.tg:1100_111bzQBB65GxAPAVoxqmMcgYo5oS3txhqs1Uh1cgahKQUeTUq1TJu', signedAssetIds: ['nep245:v2_1.omni.hot.tg:1100_111bzQBB65GxAPAVoxqmMcgYo5oS3txhqs1Uh1cgahKQUeTUq1TJu'], decimals: 7, minUsd: 2, depositMode: 'MEMO' },
+  { key: 'XLM_STELLAR', label: 'XLM on Stellar', chain: 'stellar', network: 'stellar', symbol: 'XLM', assetId: 'nep245:v2_1.omni.hot.tg:1100_111bzQBB5v7AhLyPMDwS8uJgQV24KaAPXtwyVWu2KXbbfQU6NXRCz', signedAssetIds: ['nep245:v2_1.omni.hot.tg:1100_111bzQBB5v7AhLyPMDwS8uJgQV24KaAPXtwyVWu2KXbbfQU6NXRCz'], decimals: 7, minUsd: 2, depositMode: 'MEMO', native: true },
+  { key: 'STRK_STARKNET', label: 'STRK on Starknet', chain: 'starknet', network: 'starknet', symbol: 'STRK', assetId: 'nep141:starknet.omft.near', signedAssetIds: ['nep141:starknet.omft.near'], decimals: 18, minUsd: 5 },
 ];
+
+export const PUBLIC_BALANCE_KEY = 'PUBLIC_BALANCE';
+
+export interface SavingsRoute {
+  key: string;
+  chain: OriginAsset['chain'];
+  assetId: string;
+  signedAssetIds: string[];
+  decimals: number;
+  depositMode?: 'SIMPLE' | 'MEMO';
+}
+
+const PUBLIC_BALANCE_ROUTE: SavingsRoute = { key: PUBLIC_BALANCE_KEY, chain: 'near', assetId: PRIVATE_USDC_ASSET_ID, signedAssetIds: [PRIVATE_USDC_ASSET_ID], decimals: 6 };
+const SAVINGS_ORIGIN_KEYS = new Set(['USDC_BASE', 'USDC_ARB', 'USDC_ETH', 'USDC_SOL', 'USDC_STELLAR', 'USDT_TRON']);
+
+export function findSavingsRoute(key: string): SavingsRoute | null {
+  if (key === PUBLIC_BALANCE_KEY) return PUBLIC_BALANCE_ROUTE;
+  return findBnbConfidentialOrigin(key) ?? (SAVINGS_ORIGIN_KEYS.has(key) ? MAINNET_ORIGINS.find((o) => o.key === key) ?? null : null);
+}
 
 export const TIDEPOOL_ORIGINS: OriginAsset[] = [
   { key: 'USDC_ETH_SEPOLIA', label: 'Test USDC on Ethereum Sepolia', chain: 'evm', network: 'ethereum-sepolia', chainId: 11155111, token: '0x2e6ad9e6d59bb4585ea0e6762c3b637dde29dad2', symbol: 'USDC', assetId: 'nep141:eth-0x2e6ad9e6d59bb4585ea0e6762c3b637dde29dad2.tp-omft.testnet', signedAssetIds: ['nep141:eth-0x2e6ad9e6d59bb4585ea0e6762c3b637dde29dad2.tp-omft.testnet'], decimals: 6, minUsd: 1 },
@@ -289,6 +310,17 @@ export const ONECLICK_QUOTE_KEY = 'ed25519:reYaWhvwu8Jzo3WUM3zhn6VrhuMEF4eADL17q
 
 export type QuoteCheck = { ok: true } | { ok: false; reason: string };
 
+const PROVIDER_FEE_RECIPIENT = '5880ad2b362620fadf759cbceb1cd5737ce8c6ed7fb8e9942881e6731f9247dd';
+const MAX_PROVIDER_FEE_BPS = 20;
+
+function sameFees(sent: unknown, signed: unknown): boolean {
+  const list = (v: unknown) => (Array.isArray(v) ? v : []).map((f: { recipient?: unknown; fee?: unknown }) => [String(f?.recipient), Number(f?.fee)] as const);
+  const provider = list(signed).filter(([to]) => to === PROVIDER_FEE_RECIPIENT);
+  if (provider.length > 1 || provider.some(([, fee]) => !(fee >= 0 && fee <= MAX_PROVIDER_FEE_BPS))) return false;
+  const ours = list(signed).filter(([to]) => to !== PROVIDER_FEE_RECIPIENT);
+  return JSON.stringify(list(sent).sort()) === JSON.stringify(ours.sort());
+}
+
 export function checkSignedQuote(
   res: QuoteResponse,
   sent: Partial<QuoteRequest>,
@@ -307,6 +339,7 @@ export function checkSignedQuote(
   for (const field of ['dry', 'swapType', 'destinationAsset', 'amount', 'refundTo', 'refundType', 'recipient', 'recipientType', 'depositType', 'depositMode', 'confidentiality', 'customRecipientMsg'] as const) {
     if (sent[field] !== undefined && signed[field] !== sent[field]) return { ok: false, reason: `field:${field}` };
   }
+  if (!sameFees(sent.appFees, signed.appFees)) return { ok: false, reason: 'field:appFees' };
   const confidential =
     sent.depositType === 'CONFIDENTIAL_INTENTS' ||
     sent.refundType === 'CONFIDENTIAL_INTENTS' ||

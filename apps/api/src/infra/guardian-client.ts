@@ -1,4 +1,5 @@
 import { Inject, Injectable } from '@nestjs/common';
+import { cloudCaller } from '@obiba/near';
 import { GoogleAuth } from 'google-auth-library';
 import type { PasskeyApproval, SealedBox, VaultRelease, VaultStatement } from '@obiba/domain';
 import { APP_CONFIG, type AppConfig } from '../config';
@@ -14,6 +15,9 @@ export abstract class GuardianClient {
     throw new Error('guardian not configured');
   }
   async vaultOpen(_release: VaultRelease, _approval: PasskeyApproval): Promise<VaultOpenResponse> {
+    throw new Error('guardian not configured');
+  }
+  async approveOrder(_orderId: string, _idToken: string): Promise<CosignResponse> {
     throw new Error('guardian not configured');
   }
   abstract cosign(opId: string, deviceSignature: string, idToken: string): Promise<CosignResponse>;
@@ -42,7 +46,7 @@ export class HttpGuardianClient extends GuardianClient {
         },
       };
     }
-    return this.auth.getIdTokenClient(this.config.GUARDIAN_AUDIENCE!);
+    return cloudCaller(this.auth, this.config.GUARDIAN_AUDIENCE!);
   }
 
   override async vaultCheck(statement: VaultStatement, box: SealedBox): Promise<boolean> {
@@ -55,6 +59,12 @@ export class HttpGuardianClient extends GuardianClient {
     if (!this.config.GUARDIAN_URL || !this.config.GUARDIAN_AUDIENCE) throw new Error('guardian not configured');
     const client = await this.client();
     return (await client.request<VaultOpenResponse>({ url: `${this.config.GUARDIAN_URL}/v1/vault-open`, method: 'POST', data: { release, approval }, timeout: 10_000 })).data;
+  }
+
+  override async approveOrder(orderId: string, idToken: string): Promise<CosignResponse> {
+    if (!this.config.GUARDIAN_URL || !this.config.GUARDIAN_AUDIENCE) throw new Error('guardian not configured');
+    const client = await this.client();
+    return (await client.request<CosignResponse>({ url: `${this.config.GUARDIAN_URL}/v1/approve-order`, method: 'POST', data: { order_id: orderId, id_token: idToken }, timeout: 10_000 })).data;
   }
 
   async cosign(opId: string, deviceSignature: string, idToken: string): Promise<CosignResponse> {

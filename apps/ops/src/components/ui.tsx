@@ -13,11 +13,11 @@ export function cx(...parts: (string | false | null | undefined)[]): string {
 }
 
 type Variant = 'primary' | 'secondary' | 'ghost' | 'danger' | 'danger-solid';
-type Size = 'sm' | 'md';
+type Size = 'sm' | 'md' | 'lg';
 
 const VARIANT: Record<Variant, string> = {
   primary: 'bg-action text-white hover:bg-action-hover shadow-control disabled:bg-action/40',
-  secondary: 'bg-surface text-ink-2 border border-line hover:bg-hover hover:border-field shadow-control disabled:text-faint',
+  secondary: 'bg-surface text-ink border border-field hover:border-ink disabled:text-faint disabled:hover:border-field',
   ghost: 'text-ink-3 hover:bg-wash hover:text-ink disabled:text-faint',
   danger: 'bg-surface text-critical border border-critical-line hover:bg-critical-soft disabled:opacity-50',
   'danger-solid': 'bg-critical text-white hover:bg-[#9c1d23] disabled:opacity-50',
@@ -35,7 +35,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonHTMLAttributes<HTMLBut
       aria-busy={busy || undefined}
       className={cx(
         'inline-flex shrink-0 items-center justify-center gap-1.5 rounded-md font-medium whitespace-nowrap transition-colors duration-100 select-none',
-        size === 'sm' ? 'h-7 px-2.5 text-sm' : 'h-8 px-3 text-sm',
+        size === 'sm' ? 'h-8 px-3 text-sm' : size === 'lg' ? 'h-12 px-6 text-md' : 'h-10 px-4 text-sm',
         VARIANT[variant],
         className,
       )}
@@ -154,23 +154,23 @@ export function Crumbs({ items }: { items: { label: string; href?: string }[] })
   );
 }
 
-export function Freshness({ observedAt, refreshing, onRefresh, label = 'Observed' }: { observedAt: string | null | undefined; refreshing?: boolean; onRefresh?: () => void; label?: string }) {
+export function Freshness({ observedAt, refreshing, onRefresh, label = 'Updated' }: { observedAt: string | null | undefined; refreshing?: boolean; onRefresh?: () => void; label?: string }) {
   const [, force] = useState(0);
   useEffect(() => {
     const t = window.setInterval(() => force((n) => n + 1), 15_000);
     return () => window.clearInterval(t);
   }, []);
   return (
-    <div className="flex items-center gap-2 text-sm text-muted">
+    <div className="flex items-center gap-4 text-sm text-muted">
       {observedAt && (
         <span title={`${dateTime(observedAt)}\n${utc(observedAt)}`} className="tnum hidden sm:inline">
           {label} {ago(observedAt)}
         </span>
       )}
       {onRefresh && (
-        <Button size="sm" variant="secondary" onClick={onRefresh} busy={refreshing} icon={<IconRefresh size={14} />} aria-label="Refresh">
+        <button type="button" onClick={onRefresh} disabled={refreshing} className="font-medium text-brand-ink hover:underline disabled:text-subtle">
           Refresh
-        </Button>
+        </button>
       )}
     </div>
   );
@@ -178,14 +178,14 @@ export function Freshness({ observedAt, refreshing, onRefresh, label = 'Observed
 
 export function PageHeader({ title, description, crumbs, actions, meta }: { title: ReactNode; description?: ReactNode; crumbs?: { label: string; href?: string }[]; actions?: ReactNode; meta?: ReactNode }) {
   return (
-    <header className="mb-6">
+    <header className="mb-7">
       {crumbs && <Crumbs items={crumbs} />}
       <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-3">
         <div className="min-w-0 flex-1 basis-[420px]">
-          <h1 className="text-2xl font-semibold tracking-[-0.02em] text-ink">{title}</h1>
-          {description && <p className="mt-1 max-w-3xl text-base text-muted">{description}</p>}
+          <h1 className="text-2xl font-semibold tracking-[-0.025em] text-ink">{title}</h1>
+          {description && <div className="mt-2 max-w-3xl text-base text-muted">{description}</div>}
         </div>
-        {actions && <div className="flex shrink-0 flex-wrap items-center gap-2 pt-1">{actions}</div>}
+        {actions && <div className="flex flex-wrap items-center gap-2 pt-1">{actions}</div>}
       </div>
       {meta && <div className="mt-3">{meta}</div>}
     </header>
@@ -194,7 +194,7 @@ export function PageHeader({ title, description, crumbs, actions, meta }: { titl
 
 export function Section({ title, description, actions, children, className, id, flush }: { title?: ReactNode; description?: ReactNode; actions?: ReactNode; children: ReactNode; className?: string; id?: string; flush?: boolean }) {
   return (
-    <section id={id} className={cx('mb-10', className)} aria-labelledby={title && id ? `${id}-h` : undefined}>
+    <section id={id} className={cx('mb-9', className)} aria-labelledby={title && id ? `${id}-h` : undefined}>
       {(title || actions) && (
         <div className={cx('flex flex-wrap items-end justify-between gap-3', flush ? 'mb-2' : 'mb-3')}>
           <div className="min-w-0">
@@ -214,7 +214,7 @@ export function Section({ title, description, actions, children, className, id, 
 }
 
 export function Panel({ children, className }: { children: ReactNode; className?: string }) {
-  return <div className={cx('rounded-lg border border-line bg-surface', className)}>{children}</div>;
+  return <div className={cx('sheet', className)}>{children}</div>;
 }
 
 export function KeyValues({ rows, className, cols = 1 }: { rows: { label: ReactNode; value: ReactNode; hint?: ReactNode }[]; className?: string; cols?: 1 | 2 }) {
@@ -234,18 +234,18 @@ export function KeyValues({ rows, className, cols = 1 }: { rows: { label: ReactN
 }
 
 const BANNER: Record<'critical' | 'caution' | 'info' | 'neutral', string> = {
-  critical: 'bg-critical-soft border-critical-line text-[#7d1a1f]',
-  caution: 'bg-caution-soft border-caution-line text-[#6b4508]',
-  info: 'bg-brand-faint border-brand-border text-brand-ink',
-  neutral: 'bg-wash border-line text-ink-3',
+  critical: 'rounded-lg bg-critical-soft px-5 py-4 text-critical',
+  caution: 'rounded-lg bg-caution-soft px-5 py-4 text-caution',
+  info: 'text-ink-2',
+  neutral: 'text-ink-2',
 };
 
 export function Banner({ tone, title, children, actions, className }: { tone: keyof typeof BANNER; title?: ReactNode; children?: ReactNode; actions?: ReactNode; className?: string }) {
   return (
-    <div role={tone === 'critical' ? 'alert' : 'status'} className={cx('flex flex-wrap items-start justify-between gap-3 rounded-lg border px-4 py-3 text-sm', BANNER[tone], className)}>
-      <div className="min-w-0 flex-1">
+    <div role={tone === 'critical' ? 'alert' : 'status'} className={cx('flex flex-wrap items-start justify-between gap-3 text-base', BANNER[tone], className)}>
+      <div className="max-w-3xl min-w-0 flex-1">
         {title && <div className="font-semibold">{title}</div>}
-        {children && <div className={cx(!!title && 'mt-0.5', 'opacity-90')}>{children}</div>}
+        {children && <div className={cx(!!title && 'mt-0.5')}>{children}</div>}
       </div>
       {actions && <div className="flex items-center gap-2">{actions}</div>}
     </div>
@@ -254,9 +254,9 @@ export function Banner({ tone, title, children, actions, className }: { tone: ke
 
 export function Empty({ title, children, action, className }: { title: string; children?: ReactNode; action?: ReactNode; className?: string }) {
   return (
-    <div className={cx('flex flex-col items-center justify-center px-6 py-12 text-center', className)}>
-      <div className="text-md font-medium text-ink-2">{title}</div>
-      {children && <div className="mt-1 max-w-md text-sm text-muted">{children}</div>}
+    <div className={cx('py-7', className)}>
+      <div className="text-base font-medium text-ink">{title}</div>
+      {children && <div className="mt-0.5 max-w-md text-sm text-muted">{children}</div>}
       {action && <div className="mt-4">{action}</div>}
     </div>
   );
@@ -265,10 +265,10 @@ export function Empty({ title, children, action, className }: { title: string; c
 export function LoadError({ error, onRetry, className }: { error: { status: number; message: string }; onRetry?: () => void; className?: string }) {
   const denied = error.status === 403;
   return (
-    <div className={cx('rounded-lg border px-5 py-4', denied ? 'border-line bg-surface' : 'border-critical-line bg-critical-soft', className)} role="alert">
+    <div className={cx('rounded-lg px-5 py-4', denied ? 'bg-raised' : 'bg-critical-soft', className)} role="alert">
       <div className={cx('text-sm font-semibold', denied ? 'text-ink-2' : 'text-[#7d1a1f]')}>{denied ? 'Access restricted' : error.status === 0 ? 'Service unreachable' : 'Could not load this data'}</div>
       <div className={cx('mt-0.5 text-sm', denied ? 'text-muted' : 'text-[#7d1a1f]/90')}>
-        {error.message} {!denied && 'Nothing shown here should be read as zero or healthy.'}
+        {error.message}
       </div>
       {onRetry && !denied && (
         <Button size="sm" className="mt-3" onClick={onRetry} icon={<IconRefresh size={14} />}>
@@ -304,7 +304,7 @@ export function Tabs({ tabs, param = 'tab', className }: { tabs: { key: string; 
   const sp = useSearchParams();
   const active = sp.get(param) ?? tabs[0]?.key;
   return (
-    <div role="tablist" className={cx('mb-6 flex gap-0.5 overflow-x-auto border-b border-line pb-2 scrollbar-thin', className)}>
+    <div role="tablist" className={cx('mb-6 flex gap-6 overflow-x-auto border-b border-line scrollbar-thin', className)}>
       {tabs.map((t) => {
         const on = t.key === active;
         return (
@@ -320,12 +320,12 @@ export function Tabs({ tabs, param = 'tab', className }: { tabs: { key: string; 
               router.replace(q ? `${pathname}?${q}` : pathname, { scroll: false });
             }}
             className={cx(
-              'inline-flex h-8 items-center gap-1.5 rounded-md px-3 text-sm whitespace-nowrap transition-colors',
-              on ? 'bg-wash font-semibold text-ink' : 'text-muted hover:bg-hover hover:text-ink',
+              'inline-flex items-baseline gap-2 -mb-px border-b-2 pb-2.5 text-base whitespace-nowrap',
+              on ? 'border-ink font-semibold text-ink' : 'border-transparent text-muted hover:text-ink',
             )}
           >
             {t.label}
-            {t.count !== undefined && t.count !== null && <span className={cx('tnum text-xs', on ? 'text-ink-3' : 'text-subtle')}>{t.count}</span>}
+            {t.count !== undefined && t.count !== null && <span className={cx('tnum text-sm font-normal', on ? 'text-ink-3' : 'text-subtle')}>{t.count}</span>}
           </button>
         );
       })}
@@ -344,7 +344,7 @@ export function Field({ label, description, error, required, children, htmlFor }
     <div className="space-y-1.5">
       <label htmlFor={htmlFor} className="flex items-baseline gap-1.5 text-sm font-medium text-ink-2">
         {label}
-        {required ? <span className="text-xs font-normal text-muted">Required</span> : <span className="text-xs font-normal text-subtle">Optional</span>}
+        {!required && <span className="text-xs font-normal text-subtle">Optional</span>}
       </label>
       {children}
       {error ? (
@@ -362,7 +362,7 @@ const CONTROL = 'rounded-md border border-field bg-surface px-2.5 text-sm text-i
 
 export function TextInput(props: React.InputHTMLAttributes<HTMLInputElement> & { invalid?: boolean }) {
   const { invalid, className, ...rest } = props;
-  return <input {...rest} aria-invalid={invalid || undefined} className={cx(CONTROL, 'h-8 w-full', invalid && 'border-critical focus:border-critical focus:ring-critical/15', className)} />;
+  return <input {...rest} aria-invalid={invalid || undefined} className={cx(CONTROL, 'h-10 w-full', invalid && 'border-critical focus:border-critical focus:ring-critical/15', className)} />;
 }
 
 export function TextArea(props: React.TextareaHTMLAttributes<HTMLTextAreaElement> & { invalid?: boolean }) {
@@ -373,7 +373,7 @@ export function TextArea(props: React.TextareaHTMLAttributes<HTMLTextAreaElement
 export function Select({ value, onChange, options, label, className, id }: { value: string; onChange: (v: string) => void; options: { value: string; label: string }[]; label: string; className?: string; id?: string }) {
   const auto = useId();
   return (
-    <select id={id ?? auto} aria-label={label} value={value} onChange={(e) => onChange(e.target.value)} className={cx(CONTROL, 'h-8 appearance-none bg-[length:12px] bg-[right_8px_center] bg-no-repeat pr-7', className)} style={{ backgroundImage: "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%236b6b73' stroke-width='1.5'%3E%3Cpath d='m4 6 4 4 4-4'/%3E%3C/svg%3E\")" }}>
+    <select id={id ?? auto} aria-label={label} value={value} onChange={(e) => onChange(e.target.value)} className={cx(CONTROL, 'h-10 appearance-none bg-[length:12px] bg-[right_8px_center] bg-no-repeat pr-7', className)} style={{ backgroundImage: "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%236b6b73' stroke-width='1.5'%3E%3Cpath d='m4 6 4 4 4-4'/%3E%3C/svg%3E\")" }}>
       {options.map((o) => (
         <option key={o.value} value={o.value}>
           {o.label}
@@ -392,22 +392,22 @@ export function Metric({ label, value, caption, href, tone, className }: { label
     </>
   );
   return href ? (
-    <Link href={href} className={cx('group block px-5 py-4 transition-colors hover:bg-hover', className)}>
+    <Link href={href} className={cx('group block py-4 pr-5 hover:underline', className)}>
       {body}
     </Link>
   ) : (
-    <div className={cx('px-5 py-4', className)}>{body}</div>
+    <div className={cx('py-4 pr-5', className)}>{body}</div>
   );
 }
 
-export function NotConfigured({ title, children }: { title: string; children: ReactNode }) {
+export function NotConfigured({ title, children }: { title: string; children?: ReactNode }) {
   return (
-    <div className="rounded-lg border border-dashed border-field bg-surface px-5 py-4">
+    <div className="sheet py-4">
       <div className="flex items-baseline justify-between gap-4">
         <div className="text-sm font-semibold text-ink-2">{title}</div>
-        <Status tone="muted">Not configured</Status>
+        <Status tone="muted" strong={false}>Not set up</Status>
       </div>
-      <div className="mt-1 text-sm text-muted">{children}</div>
+      {children && <div className="mt-1 text-sm text-muted">{children}</div>}
     </div>
   );
 }

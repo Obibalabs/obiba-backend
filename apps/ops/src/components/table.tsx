@@ -116,9 +116,9 @@ export function DataTable<T>({
   const hideable = columns.filter((c) => c.hideable);
 
   return (
-    <div className={cx('overflow-hidden rounded-lg border border-line bg-surface', stale && 'opacity-60 transition-opacity')}>
+    <div className={cx(stale && 'opacity-60 transition-opacity')}>
       {(toolbar || hideable.length > 0) && (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-3 py-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-4">
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">{toolbar}</div>
           {hideable.length > 0 && (
             <Popover
@@ -162,24 +162,24 @@ export function DataTable<T>({
           )}
         </div>
       )}
-      <div className="overflow-x-auto scrollbar-thin">
+      <div className={cx('sheet overflow-x-auto scrollbar-thin', rows?.length === 0 && 'hidden')}>
         <table className="w-full border-collapse text-left" style={{ minWidth }}>
           {caption && <caption className="sr-only">{caption}</caption>}
           <thead>
-            <tr className="border-b border-line bg-raised">
+            <tr className="border-b border-line">
               {visible.map((c) => {
                 const active = sort?.key === c.key;
                 return (
-                  <th key={c.key} scope="col" style={{ width: c.width }} aria-sort={active ? (sort!.dir === 1 ? 'ascending' : 'descending') : undefined} className={cx('h-9 px-4 text-xs font-medium whitespace-nowrap text-muted', c.align === 'right' && 'text-right')}>
+                  <th key={c.key} scope="col" style={{ width: c.width }} aria-sort={active ? (sort!.dir === 1 ? 'ascending' : 'descending') : undefined} className={cx('h-10 px-4 text-sm font-normal whitespace-nowrap text-muted', c.align === 'right' && 'text-right')}>
                     {c.sort ? (
                       <button
                         type="button"
                         onClick={() => setSort((s) => (s?.key === c.key ? (s.dir === -1 ? { key: c.key, dir: 1 } : null) : { key: c.key, dir: -1 }))}
-                        className={cx('inline-flex items-center gap-1 hover:text-ink', active && 'text-ink', c.align === 'right' && 'flex-row-reverse')}
+                        className={cx('inline-flex items-center gap-1 align-middle hover:text-ink', active && 'text-ink', c.align === 'right' && 'flex-row-reverse')}
                         title="Sorts the rows loaded on this page"
                       >
                         {c.header}
-                        {active ? sort!.dir === 1 ? <IconChevronUp size={11} /> : <IconChevronDown size={11} /> : <span className="w-[11px]" />}
+                        {active ? sort!.dir === 1 ? <IconChevronUp size={11} /> : <IconChevronDown size={11} /> : null}
                       </button>
                     ) : (
                       c.header
@@ -213,7 +213,7 @@ export function DataTable<T>({
                   )}
                 >
                   {visible.map((c) => (
-                    <td key={c.key} className={cx('px-4 align-middle text-sm text-ink-2', dense ? 'py-2' : 'py-2.5', c.align === 'right' && 'text-right', c.className)}>
+                    <td key={c.key} className={cx('px-4 align-middle text-sm text-ink-2', dense ? 'py-2.5' : 'py-3.5', c.align === 'right' && 'text-right', c.className)}>
                       {c.cell(row)}
                     </td>
                   ))}
@@ -234,8 +234,8 @@ export function DataTable<T>({
           Refresh failed: {error.message} Showing the last loaded results.
         </div>
       )}
-      {rows && rows.length === 0 && (empty ?? <Empty title="No records match">Adjust the filters or search to widen the results.</Empty>)}
-      {footer && <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line bg-raised px-4 py-2.5 text-sm text-muted">{footer}</div>}
+      {rows && rows.length === 0 && <div className="sheet">{empty ?? <Empty title="Nothing found" />}</div>}
+      {footer && <div className="flex flex-wrap items-center justify-between gap-2 pt-3 text-sm text-muted">{footer}</div>}
     </div>
   );
 }
@@ -252,7 +252,7 @@ export function Pager({ page, count, hasNext, hasPrev, onNext, onPrev, noun = 'r
   return (
     <>
       <span className="tnum">
-        Page {page} · {count} {noun}
+        {page > 1 || hasNext ? `Page ${page}, ` : ''}{count} {count === 1 ? noun.replace(/^(\w+?)(ies|s)(?= |$)/, (_, w, e) => w + (e === 'ies' ? 'y' : '')) : noun}
       </span>
       <div className="flex items-center gap-1.5">
         <Button size="sm" onClick={onPrev} disabled={!hasPrev}>

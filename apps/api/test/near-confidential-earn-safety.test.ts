@@ -289,8 +289,6 @@ function makeHarness(overrides: {
     ONECLICK_BASE_URL: 'https://1click.chaindefuser.com',
     ONECLICK_API_KEY: 'test-key',
     ONECLICK_QUOTE_PUBLIC_KEY: quoteSigner.quotePublicKey,
-    ONECLICK_APP_FEE_BPS: 0,
-    ONECLICK_FEE_RECIPIENT: undefined,
     BASE_RPC_PRIMARY_URL: 'https://mainnet.base.org',
     BASE_RPC_SECONDARY_URL: 'https://base-rpc.publicnode.com',
     BSC_RPC_URL: 'https://bsc-dataseed.binance.org',

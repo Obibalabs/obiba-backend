@@ -4,7 +4,7 @@ import { Args, Context, Field, ID, InputType, Int, Mutation, ObjectType, Query, 
 import type Redis from 'ioredis';
 import type { Pool } from 'pg';
 import { withUserTx } from '@obiba/db';
-import { isNearAccountId, newHexId, publishUserEvents, UNCAPPED_USD, USDC_DECIMALS, type Op } from '@obiba/domain';
+import { NEAR_DESTINATION, appFeesOf, isNearAccountId, newHexId, publishUserEvents, UNCAPPED_USD, USDC_DECIMALS, type Op } from '@obiba/domain';
 import { isStellarAccount } from '@obiba/confidential';
 import {
   MAINNET_DESTINATIONS,
@@ -22,6 +22,7 @@ import { APP_CONFIG, type AppConfig } from '../config';
 import { appError } from '../errors';
 import { PaymentApproval, PreparedOp } from '../graphql/types';
 import { AuditService } from '../infra/audit';
+import { FeeEngine } from '../infra/fees';
 import { NearChain } from '../infra/near-chain';
 import { PG_POOL, REDIS } from '../infra/tokens';
 import { Approvals } from '../security/approvals';
@@ -31,6 +32,7 @@ import { identityOf, type ObibaRequest } from '../security/request';
 import { ONECLICK } from './deposits.resolver';
 import { activeAccount, nowNs, storePreparedOp } from './payments.resolver';
 import { TREASURY_DESTINATION, treasuryMessage } from './treasury-funding';
+import { resolveRecipient } from './recipients';
 import { amount } from './validation';
 import { readSpendingPlan } from './network-draws.resolver';
 import { PersonalWithdrawalResult, toWithdrawal, type WithdrawalJson } from './personal-money.resolver';
@@ -101,11 +103,11 @@ interface WithdrawalRow {
   min_amount_out: string;
   status: string;
   tx_hashes: { destination?: string[]; near?: string };
-  quote: { quote?: Record<string, unknown> & { timeEstimate?: unknown } };
+  quote: { quote?: Record<string, unknown> & { timeEstimate?: unknown }; quoteRequest?: unknown };
   created_at: Date;
 }
 
-function toView(w: WithdrawalRow, appFeeBps: number, dest?: DestinationAsset): WithdrawalView {
+function toView(w: WithdrawalRow, dest?: DestinationAsset): WithdrawalView {
   return {
     withdrawalId: w.id,
     destination: w.destination,
@@ -118,7 +120,7 @@ function toView(w: WithdrawalRow, appFeeBps: number, dest?: DestinationAsset): W
     nearTxHash: typeof w.tx_hashes?.near === 'string' ? w.tx_hashes.near : null,
     timeEstimateSeconds: typeof w.quote?.quote?.timeEstimate === 'number' ? w.quote.quote.timeEstimate : null,
     createdAt: new Date(w.created_at).toISOString(),
-    fees: feesOf(w.quote?.quote, appFeeBps),
+    fees: feesOf(w.quote, w.amount_in),
     destinationSymbol: w.destination === TREASURY_DESTINATION ? 'USDC' : (dest?.symbol ?? w.destination.split('_')[0] ?? null),
     destinationDecimals: w.destination === TREASURY_DESTINATION ? USDC_DECIMALS : (dest?.decimals ?? null),
     destinationNetwork: w.destination === TREASURY_DESTINATION ? 'Business Treasury' : (dest?.networkName ?? dest?.network ?? null),
@@ -151,6 +153,7 @@ export class WithdrawalsResolver {
     private readonly audit: AuditService,
     private readonly approvals: Approvals,
     @Inject(REDIS) private readonly redis: Redis,
+    private readonly fees: FeeEngine,
   ) {
     this.staticDestinations = withdrawalDestinations(config);
     this.destinations = new Map(this.staticDestinations.map((d) => [d.key, d]));
@@ -169,7 +172,20 @@ export class WithdrawalsResolver {
     return this.catalog ? this.catalog.destinations() : this.staticDestinations;
   }
 
+  private nearDestination(key: string): DestinationAsset | undefined {
+    if (key !== NEAR_DESTINATION) return undefined;
+    return { key, label: 'USDC on NEAR', chain: 'near', network: 'near', networkName: 'NEAR', symbol: 'USDC', assetId: `nep141:${this.config.USDC_CONTRACT}`, tokenAddress: this.config.USDC_CONTRACT, decimals: USDC_DECIMALS, confirmations: 1 };
+  }
+
+  private async externalOnly(uid: string, accountId: string, recipient: string): Promise<void> {
+    if (!isNearAccountId(recipient) || recipient === accountId) throw appError('BAD_INPUT', 'recipientAddress');
+    const found = await withUserTx(this.pool, uid, (c) => resolveRecipient(c, this.chain, this.config, { by: 'account', value: recipient }));
+    if (found?.kind !== 'EXTERNAL') throw appError('BAD_INPUT', 'recipientAddress');
+    if (!found.canReceive) throw appError('RECIPIENT_NOT_REGISTERED', 'recipientAddress');
+  }
+
   private async resolveDestination(key: string): Promise<DestinationAsset | undefined> {
+    if (key === NEAR_DESTINATION) return this.nearDestination(key);
     if (this.catalog) {
       const dynamic = await this.catalog.destination(key);
       if (dynamic) return dynamic;
@@ -198,14 +214,16 @@ export class WithdrawalsResolver {
   private async quoteBody(uid: string, input: PrepareWithdrawalInput, dry: boolean) {
     const dest = await this.resolveDestination(input.destination);
     if (!dest) throw appError('BAD_INPUT', 'destination');
-    if (!validRefundAddress(dest.chain, input.recipientAddress)) throw appError('BAD_INPUT', 'recipientAddress');
+    if (dest.key !== NEAR_DESTINATION && !validRefundAddress(dest.chain, input.recipientAddress)) throw appError('BAD_INPUT', 'recipientAddress');
     const units = amount(input.amount, USDC_DECIMALS, UNCAPPED_USD);
     const accountId = await withUserTx(this.pool, uid, (c) => activeAccount(c, uid));
     const originAsset = `nep141:${this.config.USDC_CONTRACT}`;
+    if (dest.key === NEAR_DESTINATION) await this.externalOnly(uid, accountId, input.recipientAddress);
+    const fee = await this.fees.decide('WITHDRAWAL');
     const body: QuoteRequest = {
       dry,
       swapType: 'EXACT_INPUT',
-      slippageTolerance: 100,
+      slippageTolerance: dest.key === NEAR_DESTINATION ? 0 : 100,
       originAsset,
       depositType: 'ORIGIN_CHAIN',
       destinationAsset: dest.assetId,
@@ -215,7 +233,7 @@ export class WithdrawalsResolver {
       recipient: input.recipientAddress,
       recipientType: 'DESTINATION_CHAIN',
       deadline: new Date(Date.now() + DEADLINE_MS).toISOString(),
-      ...(this.config.ONECLICK_APP_FEE_BPS > 0 ? { appFees: [{ recipient: this.config.ONECLICK_FEE_RECIPIENT!, fee: this.config.ONECLICK_APP_FEE_BPS }] } : {}),
+      ...appFeesOf(fee),
     };
     return { dest, units, accountId, originAsset, body };
   }
@@ -244,7 +262,7 @@ export class WithdrawalsResolver {
       await this.audit.record({ actor: uid, action: 'withdrawal.quote', outcome: 'DENIED', requestId: req.requestId, details: { reason: check.ok ? 'quote:deadline' : check.reason, dry: true } });
       throw appError('SERVICE_PAUSED');
     }
-    return quoteView(dest.key, { ...res.quote, deadline: quoteDeadline }, units.toString(), this.config.ONECLICK_APP_FEE_BPS, {
+    return quoteView(dest.key, { quote: { ...res.quote, deadline: quoteDeadline }, quoteRequest: res.quoteRequest }, units.toString(), {
       sourceSymbol: 'USDC',
       sourceDecimals: USDC_DECIMALS,
       destinationSymbol: dest.symbol ?? dest.key.split('_')[0] ?? null,
@@ -309,7 +327,7 @@ export class WithdrawalsResolver {
         throw err;
       }
       await this.audit.record({ actor: uid, action: 'withdrawal.prepare', target: row.id, outcome: 'ALLOWED', requestId: req.requestId, details: { op_id: op.op_id } }, c);
-      return { withdrawal: toView(row, this.config.ONECLICK_APP_FEE_BPS, dest), op: prepared };
+      return { withdrawal: toView(row, dest), op: prepared };
     });
   }
 
@@ -375,7 +393,7 @@ export class WithdrawalsResolver {
         )
       ).rows[0]!;
       await this.audit.record({ actor: uid, action: 'treasury.fund_prepare', target: businessId, outcome: 'ALLOWED', requestId: req.requestId, details: { op_id: op.op_id } }, c);
-      return { withdrawal: toView(row, 0), op: prepared };
+      return { withdrawal: toView(row), op: prepared };
     });
   }
 
@@ -406,7 +424,6 @@ export class WithdrawalsResolver {
       recipient: input.recipientAddress,
       recipientType: 'DESTINATION_CHAIN',
       deadline: new Date(Date.now() + DEADLINE_MS).toISOString(),
-      ...(this.config.ONECLICK_APP_FEE_BPS > 0 ? { appFees: [{ recipient: this.config.ONECLICK_FEE_RECIPIENT!, fee: this.config.ONECLICK_APP_FEE_BPS }] } : {}),
     };
     return { dest, units, originAsset, body };
   }
@@ -428,7 +445,7 @@ export class WithdrawalsResolver {
       await this.audit.record({ actor: uid, action: 'personal_withdrawal.quote', outcome: 'DENIED', requestId: req.requestId, details: { reason: check.ok ? 'quote:deadline' : check.reason } });
       throw appError('SERVICE_PAUSED');
     }
-    return quoteView(dest.key, { ...res.quote, amountIn: units.toString(), deadline: quoteDeadline }, units.toString(), this.config.ONECLICK_APP_FEE_BPS, {
+    return quoteView(dest.key, { quote: { ...res.quote, amountIn: units.toString(), deadline: quoteDeadline }, quoteRequest: res.quoteRequest }, units.toString(), {
       sourceSymbol: 'USDC',
       sourceDecimals: USDC_DECIMALS,
       destinationSymbol: dest.symbol ?? dest.key.split('_')[0] ?? null,
@@ -516,7 +533,7 @@ export class WithdrawalsResolver {
     const r = await withUserTx(this.pool, uid, (c) => c.query<WithdrawalRow>(`select ${COLUMNS} from ops.withdrawals where id = $1`, [id]));
     if (!r.rows[0]) return null;
     const dest = await this.resolveDestination(r.rows[0].destination);
-    return toView(r.rows[0], this.config.ONECLICK_APP_FEE_BPS, dest);
+    return toView(r.rows[0], dest);
   }
 
   @Query(() => [WithdrawalView])
@@ -526,6 +543,6 @@ export class WithdrawalsResolver {
     const r = await withUserTx(this.pool, uid, (c) => c.query<WithdrawalRow>(`select ${COLUMNS} from ops.withdrawals order by created_at desc limit $1`, [first]));
     const all = await this.currentDestinations();
     const byKey = new Map(all.map((d) => [d.key, d]));
-    return r.rows.map((w) => toView(w, this.config.ONECLICK_APP_FEE_BPS, byKey.get(w.destination)));
+    return r.rows.map((w) => toView(w, byKey.get(w.destination) ?? this.nearDestination(w.destination)));
   }
 }

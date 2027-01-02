@@ -7,7 +7,7 @@ import { accountNameProblem, ed25519KeyBytes, newHexId, passkeyFromCose, changeD
 import { appError } from '../errors';
 import { AuditService } from '../infra/audit';
 import { GuardianClient } from '../infra/guardian-client';
-import type { AccountCallV2 } from '@obiba/near';
+import { changeNonceOf, type AccountCallV2 } from '@obiba/near';
 import { NearChain } from '../infra/near-chain';
 import { APP_CONFIG, type AppConfig } from '../config';
 import { PG_POOL } from '../infra/tokens';
@@ -149,6 +149,10 @@ async function requireSavingsReleased(c: PoolClient, publicKey: string): Promise
   if (state !== 'NONE' && state !== 'EMPTY') throw appError('CONFLICT', 'busy');
   const earn = await c.query<{ held: boolean }>('select ops.my_passkey_opens_private_money($1) as held', [publicKey]);
   if (earn.rows[0]?.held) throw appError('CONFLICT', 'savings');
+  const passkey = (await c.query<{ uid: string; public_key: string }>("select uid, public_key from identity.passkeys where device_public_key = $1 and status = 'active'", [publicKey])).rows[0];
+  if (!passkey) return;
+  const treasury = await c.query<{ held: boolean }>('select ops.holds_treasury_key($1, $2) as held', [passkey.uid, passkeyFromCose(Buffer.from(passkey.public_key, 'base64url'))]);
+  if (treasury.rows[0]?.held) throw appError('CONFLICT', 'treasury');
 }
 
 async function requireVersion(c: PoolClient, accountId: string, version: 1 | 2): Promise<void> {
@@ -419,7 +423,7 @@ export class PasskeysResolver {
     } catch {
       throw appError('SERVICE_PAUSED');
     }
-    if (policy.nonce !== nonce) throw appError('EXPIRED');
+    if (changeNonceOf(policy) !== nonce) throw appError('EXPIRED');
     const lowers = change.type === 'limits' && BigInt(change.daily_limit) <= BigInt(policy.daily_limit) && policy.max_op_amount === null;
     let guardian: string | null = null;
     if (!lowers) {
@@ -466,7 +470,7 @@ export class PasskeysResolver {
       return id;
     });
     try {
-      return (await this.chain.passkeyPolicy(accountId)).nonce;
+      return changeNonceOf(await this.chain.passkeyPolicy(accountId));
     } catch {
       throw appError('SERVICE_PAUSED');
     }

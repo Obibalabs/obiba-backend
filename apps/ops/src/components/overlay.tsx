@@ -68,7 +68,7 @@ export function Dialog({ open, onClose, title, description, children, footer, wi
         <div ref={ref} role="dialog" aria-modal="true" aria-labelledby={`${id}-t`} className="w-full rounded-lg bg-surface shadow-pop animate-pop" style={{ maxWidth: width }}>
           <div className="flex items-start justify-between gap-4 border-b border-hairline px-5 pt-4 pb-3.5">
             <div className="min-w-0">
-              <h2 id={`${id}-t`} className={cx('text-md font-semibold', tone === 'critical' ? 'text-critical' : 'text-ink')}>
+              <h2 id={`${id}-t`} className={cx('text-lg font-semibold', tone === 'critical' ? 'text-critical' : 'text-ink')}>
                 {title}
               </h2>
               {description && <p className="mt-0.5 text-sm text-muted">{description}</p>}
@@ -78,7 +78,7 @@ export function Dialog({ open, onClose, title, description, children, footer, wi
             </button>
           </div>
           {children && <div className="px-5 py-4">{children}</div>}
-          {footer && <div className="flex flex-wrap items-center justify-end gap-2 border-t border-hairline bg-raised px-5 py-3 rounded-b-lg">{footer}</div>}
+          {footer && <div className="flex flex-wrap items-center justify-end gap-2 border-t border-hairline px-5 py-4">{footer}</div>}
         </div>
       </div>
     </Portal>
@@ -97,7 +97,7 @@ export function Drawer({ open, onClose, title, subtitle, children, footer, width
         <aside ref={ref} role="dialog" aria-modal="true" aria-labelledby={`${id}-t`} className="absolute inset-y-0 right-0 flex w-full flex-col bg-surface shadow-sheet animate-sheet" style={{ maxWidth: width }}>
           <div className="flex items-start justify-between gap-4 border-b border-line px-6 pt-5 pb-4">
             <div className="min-w-0">
-              <h2 id={`${id}-t`} className="truncate text-lg font-semibold tracking-[-0.01em] text-ink">
+              <h2 id={`${id}-t`} className="text-xl font-semibold tracking-[-0.02em] text-ink">
                 {title}
               </h2>
               {subtitle && <div className="mt-0.5 text-sm text-muted">{subtitle}</div>}
@@ -107,7 +107,7 @@ export function Drawer({ open, onClose, title, subtitle, children, footer, width
             </button>
           </div>
           <div className="flex-1 overflow-y-auto px-6 py-5 scrollbar-thin">{children}</div>
-          {footer && <div className="flex flex-wrap items-center justify-end gap-2 border-t border-line bg-raised px-6 py-3">{footer}</div>}
+          {footer && <div className="flex flex-wrap items-center justify-end gap-2 border-t border-line px-6 py-4">{footer}</div>}
         </aside>
       </div>
     </Portal>

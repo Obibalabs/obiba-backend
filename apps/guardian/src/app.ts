@@ -1,6 +1,7 @@
 import { Body, Controller, ForbiddenException, Get, Headers, HttpCode, Inject, Module, Post, type DynamicModule } from '@nestjs/common';
 import type { PasskeyApproval, VaultRelease, VaultStatement } from '@obiba/domain';
 import { Guardian } from './guardian';
+import { Safeguards } from './safeguards';
 import { CALLER_VERIFIER, SUPPORT_CALLERS } from './tokens';
 import type { CallerVerifier } from './verifiers';
 
@@ -18,6 +19,16 @@ async function verifyApiCaller(callers: CallerVerifier, supportCallers: Set<stri
     throw new ForbiddenException();
   }
   if (supportCallers.has(caller)) throw new ForbiddenException();
+}
+
+async function verifySupportCaller(callers: CallerVerifier, supportCallers: Set<string>, auth: string | undefined): Promise<void> {
+  let caller: string;
+  try {
+    caller = await callers.verify(auth);
+  } catch {
+    throw new ForbiddenException();
+  }
+  if (!supportCallers.has(caller)) throw new ForbiddenException();
 }
 
 function passkeyApprovalOf(raw: Partial<Record<keyof PasskeyApproval, unknown>> | undefined): PasskeyApproval | null {
@@ -117,14 +128,8 @@ class RecoveryController {
     return this.guardian.cancelSupportRecovery(body.recovery_id);
   }
 
-  private async supportCaller(auth: string | undefined): Promise<void> {
-    let caller: string;
-    try {
-      caller = await this.callers.verify(auth);
-    } catch {
-      throw new ForbiddenException();
-    }
-    if (!this.supportCallers.has(caller)) throw new ForbiddenException();
+  private supportCaller(auth: string | undefined): Promise<void> {
+    return verifySupportCaller(this.callers, this.supportCallers, auth);
   }
 
   @Post('v1/recovery-identity')
@@ -168,14 +173,48 @@ class RecoveryController {
   }
 }
 
+@Controller()
+class SafeguardsController {
+  constructor(
+    private readonly safeguards: Safeguards,
+    @Inject(CALLER_VERIFIER) private readonly callers: CallerVerifier,
+    @Inject(SUPPORT_CALLERS) private readonly supportCallers: Set<string>,
+  ) {}
+
+  @Post('v1/approve-order')
+  @HttpCode(200)
+  async approveOrder(@Headers('authorization') auth: string | undefined, @Body() body: { order_id?: unknown; id_token?: unknown }) {
+    await verifyApiCaller(this.callers, this.supportCallers, auth);
+    if (typeof body?.order_id !== 'string' || typeof body.id_token !== 'string' || body.id_token.length > 4096) return { ok: false, reason: 'bad_request' };
+    return this.safeguards.approveOrder(body.order_id, body.id_token);
+  }
+
+  @Post('v1/treasury-recovery')
+  @HttpCode(200)
+  async treasuryRecovery(@Headers('authorization') auth: string | undefined, @Body() body: { recovery_id?: unknown; expires_at_ns?: unknown }) {
+    await verifyApiCaller(this.callers, this.supportCallers, auth);
+    if (typeof body?.recovery_id !== 'string' || typeof body.expires_at_ns !== 'string') return { ok: false, reason: 'bad_request' };
+    return this.safeguards.treasuryRecovery(body.recovery_id, body.expires_at_ns);
+  }
+
+  @Post('v1/security-action')
+  @HttpCode(200)
+  async securityAction(@Headers('authorization') auth: string | undefined, @Body() body: { action_id?: unknown }) {
+    await verifySupportCaller(this.callers, this.supportCallers, auth);
+    if (typeof body?.action_id !== 'string') return { ok: false, reason: 'bad_request' };
+    return this.safeguards.securityAction(body.action_id);
+  }
+}
+
 @Module({})
 export class GuardianModule {
-  static create(guardian: Guardian, callers: CallerVerifier, supportCallers: Set<string> = new Set()): DynamicModule {
+  static create(guardian: Guardian, callers: CallerVerifier, supportCallers: Set<string> = new Set(), safeguards: Safeguards | null = null): DynamicModule {
     return {
       module: GuardianModule,
-      controllers: [GuardianController, RecoveryController],
+      controllers: safeguards ? [GuardianController, RecoveryController, SafeguardsController] : [GuardianController, RecoveryController],
       providers: [
         { provide: Guardian, useValue: guardian },
+        ...(safeguards ? [{ provide: Safeguards, useValue: safeguards }] : []),
         { provide: CALLER_VERIFIER, useValue: callers },
         { provide: SUPPORT_CALLERS, useValue: supportCallers },
       ],

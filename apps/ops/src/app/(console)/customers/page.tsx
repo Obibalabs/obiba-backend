@@ -57,7 +57,7 @@ export default function CustomersPage() {
 
   return (
     <>
-      <PageHeader title="Customers" description="Contact details are masked by default. Revealing them requires a stated reason and is recorded in the audit trail." actions={<Freshness observedAt={res.data?.observedAt} refreshing={res.refreshing} onRefresh={res.refresh} />} />
+      <PageHeader title="Customers" actions={<Freshness observedAt={res.data?.observedAt} refreshing={res.refreshing} onRefresh={res.refresh} />} />
       <DataTable
         caption="Customers"
         storageKey="customers"
@@ -71,7 +71,7 @@ export default function CustomersPage() {
         stale={res.refreshing}
         toolbar={
           <>
-            <SearchField value={f.q} onCommit={(q) => set({ q })} placeholder="Name, @handle, account, customer ID, exact email or phone" className="max-w-[420px]" />
+            <SearchField value={f.q} onCommit={(q) => set({ q })} placeholder="Name, @tag, account, email or phone" className="max-w-[420px]" />
             <Select
               label="State"
               value={f.status}

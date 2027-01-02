@@ -93,6 +93,7 @@ export interface EmailPayloads {
   PRIVATE_PAYMENT_WAITING: { token: string; expiresAt: string; reminder: boolean };
   PRIVATE_PAYMENT_READY: { expiresAt: string };
   PRIVATE_PAYMENT_RECEIVED: { at: string };
+  SECURITY_ALERT: { severity: 'CRITICAL' | 'HIGH' | 'MEDIUM'; title: string; summary: string; at: string };
   PRIVATE_PAYMENT_CLOSED: { outcome: 'COMPLETED' | 'FAILED' | 'EXPIRED'; at: string };
 }
 
@@ -134,7 +135,7 @@ export function creditDedupeKey(receiptId: string, logIndex: number): string {
   return `credit:${receiptId}:${logIndex}`;
 }
 
-const CHAIN_NAMES: Record<string, string> = { TRON: 'Tron', BSC: 'BNB Chain', ETH: 'Ethereum', BASE: 'Base', ARB: 'Arbitrum', SOL: 'Solana' };
+const CHAIN_NAMES: Record<string, string> = { TRON: 'Tron', BSC: 'BNB Chain', ETH: 'Ethereum', BASE: 'Base', ARB: 'Arbitrum', SOL: 'Solana', STELLAR: 'Stellar', STARKNET: 'Starknet' };
 
 export function originLabel(key: string): string {
   if (key === 'SOL') return 'SOL on Solana';

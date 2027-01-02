@@ -80,6 +80,7 @@ export const FIXTURES: Fixture[] = [
   f('private-payment-reminder', 'PRIVATE_PAYMENT_WAITING', { token: 'aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5bC7dE9f', expiresAt: at, reminder: true }),
   f('private-payment-ready', 'PRIVATE_PAYMENT_READY', { expiresAt: at }),
   f('private-payment-received', 'PRIVATE_PAYMENT_RECEIVED', { at }),
+  f('security-alert', 'SECURITY_ALERT', { severity: 'CRITICAL', title: 'A contract change was approved', summary: 'Proposal 7 has enough approvals and can take effect tomorrow. Any signer can still cancel it.', at }),
   f('private-payment-completed', 'PRIVATE_PAYMENT_CLOSED', { outcome: 'COMPLETED', at }),
   f('private-payment-expired', 'PRIVATE_PAYMENT_CLOSED', { outcome: 'EXPIRED', at }),
 ];

@@ -9,6 +9,8 @@ import type { Budget } from './core';
 const HEIGHTS_KEY = 'watch:height';
 const CURSOR_KEY = 'watch:cursor';
 const PAUSE_KEY = 'watch:pause';
+const RESCAN_PAGES = 20;
+export const WATCH_CHECKED_KEY = 'watch:checked';
 
 export interface WatchOptions {
   batch: number;
@@ -30,17 +32,17 @@ export class AccountWatcher {
     await this.redis.zremrangebyscore(WATCH_HOT_KEY, '-inf', Date.now());
     const hotUids = await this.redis.zrange(WATCH_HOT_KEY, 0, this.opts.batch - 1);
     const hot = hotUids.length
-      ? (await this.pool.query<{ account_id: string }>("select account_id from chain.accounts where status = 'active' and uid = any($1) order by account_id", [hotUids])).rows.map((r) => r.account_id)
+      ? (await this.pool.query<{ account_id: string }>("select account_id from chain.accounts where status in ('active', 'frozen') and uid = any($1) order by account_id", [hotUids])).rows.map((r) => r.account_id)
       : [];
     const room = this.opts.batch - hot.length;
     if (room <= 0) return hot;
     const after = (await this.redis.get(CURSOR_KEY)) ?? '';
     let cold = (
-      await this.pool.query<{ account_id: string }>("select account_id from chain.accounts where status = 'active' and account_id > $1 and not (account_id = any($2)) order by account_id limit $3", [after, hot, room])
+      await this.pool.query<{ account_id: string }>("select account_id from chain.accounts where status in ('active', 'frozen') and account_id > $1 and not (account_id = any($2)) order by account_id limit $3", [after, hot, room])
     ).rows.map((r) => r.account_id);
     if (cold.length < room) {
       const wrap = (
-        await this.pool.query<{ account_id: string }>("select account_id from chain.accounts where status = 'active' and account_id <= $1 and not (account_id = any($2)) order by account_id limit $3", [after, hot, room - cold.length])
+        await this.pool.query<{ account_id: string }>("select account_id from chain.accounts where status in ('active', 'frozen') and account_id <= $1 and not (account_id = any($2)) order by account_id limit $3", [after, hot, room - cold.length])
       ).rows.map((r) => r.account_id);
       cold = [...cold, ...wrap];
     }
@@ -64,6 +66,28 @@ export class AccountWatcher {
     }
   }
 
+  async rescan(account: string): Promise<number> {
+    if (await this.redis.exists(PAUSE_KEY)) return 0;
+    const hints = await this.call(() => this.index.accountTxs(account, 0, RESCAN_PAGES, true));
+    if (!hints?.length) return 0;
+    const known = new Set((await this.pool.query<{ tx_hash: string }>('select tx_hash from chain.ingested_txs where tx_hash = any($1)', [hints.map((h) => h.hash)])).rows.map((r) => r.tx_hash));
+    const missing = hints.filter((h) => !known.has(h.hash));
+    if (!missing.length) return 0;
+    const signers = await this.call(() => this.index.signers(missing.map((h) => h.hash)));
+    if (!signers) return 0;
+    const round = Math.floor(Date.now() / 60_000);
+    let queued = 0;
+    for (const h of missing) {
+      const sender = signers.get(h.hash);
+      if (!sender) continue;
+      const job: IngestJob = { tx_hash: h.hash, sender };
+      await this.ingest.add(TOPICS.ingest, job, { jobId: `rescan-${h.hash}-${round}`, attempts: 8, backoff: { type: 'exponential', delay: 2_000 }, removeOnComplete: 1_000, removeOnFail: 1_000 });
+      queued++;
+    }
+    if (queued) this.log.warn({ account_id: account, queued }, 'queued transactions that were never recorded');
+    return queued;
+  }
+
   async tick(): Promise<number> {
     if (await this.redis.exists(PAUSE_KEY)) return 0;
     const accounts = await this.pick();
@@ -73,7 +97,10 @@ export class AccountWatcher {
       const since = seen ? Number(seen) : 0;
       const hints = await this.call(() => this.index.accountTxs(account, since, seen ? 5 : 1));
       if (hints === null) break;
-      if (hints.length === 0) continue;
+      if (hints.length === 0) {
+        await this.redis.hset(WATCH_CHECKED_KEY, account, String(Date.now()));
+        continue;
+      }
       const signers = await this.call(() => this.index.signers(hints.map((h) => h.hash)));
       if (signers === null) break;
       for (const h of hints) {
@@ -85,6 +112,7 @@ export class AccountWatcher {
       }
       if (hints.some((h) => !signers.has(h.hash))) continue;
       await this.redis.hset(HEIGHTS_KEY, account, String(Math.max(since, ...hints.map((h) => h.height))));
+      await this.redis.hset(WATCH_CHECKED_KEY, account, String(Date.now()));
     }
     if (queued) this.log.info({ queued }, 'queued account transactions for ingest');
     return queued;

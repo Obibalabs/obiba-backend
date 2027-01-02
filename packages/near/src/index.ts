@@ -10,3 +10,5 @@ export * from './blocks';
 export * from './txindex';
 export * from './storage';
 export * from './account-v2';
+export * from './treasury';
+export * from './cloud-caller';

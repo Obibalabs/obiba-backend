@@ -27,8 +27,7 @@ export default function TransactionsPage() {
   return (
     <>
       <PageHeader
-        title="Transactions"
-        description="Every operation across NEAR, NEAR Intents and the local services pilot rail. Provider, chain and ledger states are tracked separately on each record."
+        title="Payments"
         actions={<Freshness observedAt={res.data?.observedAt} refreshing={res.refreshing} onRefresh={res.refresh} />}
       />
       <DataTable
@@ -44,7 +43,7 @@ export default function TransactionsPage() {
         stale={res.refreshing}
         toolbar={
           <>
-            <SearchField value={f.q} onCommit={(q) => set({ q })} placeholder="Operation ID, customer, @handle, account, address, provider reference or hash" className="max-w-[440px]" />
+            <SearchField value={f.q} onCommit={(q) => set({ q })} placeholder="Name, @tag, account, ID or hash" className="max-w-[440px]" />
             <Select label="Type" value={f.type} onChange={(type) => set({ type })} options={[{ value: '', label: 'All types' }, ...TX_TYPES.map((t) => ({ value: t, label: TX_TYPE_LABEL[t] }))]} />
             <Select label="Outcome" value={f.phase} onChange={(phase) => set({ phase })} options={[{ value: '', label: 'All outcomes' }, ...PHASES.map((p) => ({ value: p, label: PHASE[p].label }))]} />
             <Select label="Asset" value={f.currency} onChange={(currency) => set({ currency })} options={[{ value: '', label: 'All assets' }, { value: 'USDC', label: 'USDC' }, { value: 'DEMO_USDC', label: 'Pilot USDC' }]} />
@@ -71,7 +70,6 @@ export default function TransactionsPage() {
           )
         }
       />
-      <p className="mt-2 text-xs text-muted">Newest first. Column sorting reorders the rows on this page only. Contact search by email or phone requires the operator role and is enforced by the server.</p>
     </>
   );
 }

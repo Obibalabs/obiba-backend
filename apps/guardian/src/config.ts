@@ -37,6 +37,9 @@ const Schema = z
     PASSKEY_RP_ID: z.string().regex(/^[a-z0-9.-]{4,253}$/).optional(),
     RECOVERY_DESKS: z.string().transform(parseRecoveryDesks).optional(),
     PAY_CONTRACT: z.string().regex(/^[a-z0-9._-]{2,64}$/).optional(),
+    TREASURY_CONTRACT: z.string().regex(/^[a-z0-9._-]{2,64}$/).optional(),
+    TREASURY_ORDER_MAX_USD: z.coerce.number().int().min(1).max(1_000_000).optional(),
+    TREASURY_DAILY_MAX_USD: z.coerce.number().int().min(1).max(5_000_000).optional(),
     NEW_PASSKEY_CAP_USD: z.coerce.number().int().min(0).max(100_000).default(169),
     RECOVERY_SEED_FILE: z.string().min(1).optional(),
     STARKNET_RPC_URL: z.string().url().optional(),
@@ -51,6 +54,8 @@ const Schema = z
     const fail = (message: string) => ctx.addIssue({ code: 'custom', message });
     if (c.NODE_ENV === 'production' && c.SIGNER !== 'kms') fail('production guardian must sign with Cloud KMS (HSM)');
     if (Boolean(c.PASSKEY_RP_ID) !== Boolean(c.PAY_CONTRACT)) fail('PASSKEY_RP_ID and PAY_CONTRACT must be set together');
+    if (c.TREASURY_CONTRACT && (!c.PASSKEY_RP_ID || !c.TREASURY_ORDER_MAX_USD || !c.TREASURY_DAILY_MAX_USD)) fail('TREASURY_CONTRACT needs PASSKEY_RP_ID, TREASURY_ORDER_MAX_USD and TREASURY_DAILY_MAX_USD');
+    if ((c.TREASURY_ORDER_MAX_USD ?? 0) > (c.TREASURY_DAILY_MAX_USD ?? Infinity)) fail('TREASURY_ORDER_MAX_USD cannot be above TREASURY_DAILY_MAX_USD');
     if (c.PASSKEY_RP_ID && c.NODE_ENV === 'production' && !c.RECOVERY_SEED_FILE) fail('RECOVERY_SEED_FILE is required with passkey accounts');
     const savings = [c.STARKNET_RPC_URL, c.STARKNET_CHAIN_ID, c.STARKNET_RECOVERY_COUNCIL];
     if (savings.some(Boolean) && (!savings.every(Boolean) || !c.RECOVERY_SEED_FILE)) fail('Savings recovery needs the Starknet settings and RECOVERY_SEED_FILE together');

@@ -26,7 +26,7 @@ async function person(tag: string): Promise<{ uid: string; handle: string; accou
   const i = String(++n).padStart(3, '0');
   const uid = `uid-mr-${tag}-${i}`;
   const handle = `mr${tag}${i}`;
-  const account = `u-mr${tag.slice(0, 4)}${i}`.padEnd(12, '0').slice(0, 12) + '.obiba.near';
+  const account = `u-mr${tag.slice(0, 4)}${i}`.padEnd(12, '0').slice(0, 12) + '.obibajk.near';
   await seedUser(db, uid, { account, handle });
   await fundWallet(db, account, 100_000_000n, `evt:mr-fund-${uid}`);
   return { uid, handle, account };

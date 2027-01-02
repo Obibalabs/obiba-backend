@@ -157,6 +157,18 @@ export const EMAIL_TEMPLATES: Record<string, { subject: string; body: (appOrigin
     subject: 'Obiba: your account is restored',
     body: (o) => `Your Obiba account now works on your new device, and sign-in codes go to your new phone number.\n\nSign in with your email, your password and the code we text to your new number.\n\n${o}/sign-in`,
   },
+  ACCOUNT_FROZEN: {
+    subject: 'Obiba: your account is on hold',
+    body: (o) => `We put your Obiba account on hold to protect it. Nothing can be sent until the hold ends. Your money has not moved.\n\nWrite to Obiba support to have it reviewed.\n\n${o}`,
+  },
+  ACCOUNT_CHANGES_STOPPED: {
+    subject: 'Obiba: a change to your account was stopped',
+    body: (o) => `We stopped a change that was waiting on your Obiba account. Nothing changed and your money has not moved.\n\nIf you asked for that change, write to Obiba support.\n\n${o}`,
+  },
+  ACCOUNT_CHANGE_STARTED: {
+    subject: 'Obiba: a change to your account security is waiting',
+    body: (o) => `Someone asked to change how your Obiba account is protected. It takes effect after a waiting period.\n\nIf this was not you, contact Obiba support immediately so we can stop it.\n\n${o}`,
+  },
   RECOVERY_REQUESTED: {
     subject: 'Obiba: account recovery requested',
     body: (o) => `Someone signed in to your Obiba account and asked to move it to a new device.\n\n${CANCEL_HELP}\n\n${o}`,

@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import type { Pool } from 'pg';
 import type { BusinessRole } from '@obiba/domain';
 
-const accountFor = (uid: string) => `u-${createHash('sha256').update(uid).digest('hex').slice(0, 10)}.obiba.near`;
+const accountFor = (uid: string) => `u-${createHash('sha256').update(uid).digest('hex').slice(0, 10)}.obibajk.near`;
 
 export async function canonicalBusiness(live: Pool, owner: string, name: string, members: Array<[string, BusinessRole]> = []): Promise<string> {
   const id = randomBytes(12).toString('hex');

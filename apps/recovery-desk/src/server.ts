@@ -143,6 +143,8 @@ export function deskServer(service: RecoveryDeskService, opts: ServerOptions): S
       case '/v1/savings':
         if (!/^0x[0-9a-f]{1,64}$/.test(text(b.savings, 66))) throw new Refused('bad_request');
         return service.savings({ account: text(b.account, 64), newKey: text(b.newKey, 44), savings: b.savings as string });
+      case '/v1/treasury':
+        return service.treasury({ account: text(b.account, 64), newKey: text(b.newKey, 44), oldKey: text(b.oldKey, 44), business: text(b.business, 32), expiresAtNs: text(b.expiresAtNs, 20) });
       case '/v1/releases':
         if (!b.release || !b.approval) throw new Refused('bad_request');
         return service.release(b.release as never, b.approval as never);

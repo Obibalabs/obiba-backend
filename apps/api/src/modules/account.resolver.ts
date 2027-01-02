@@ -4,6 +4,7 @@ import type Redis from 'ioredis';
 import type { Pool, PoolClient } from 'pg';
 import { withUserTx } from '@obiba/db';
 import {
+  accountNameCandidates,
   accountNameProblem,
   accountNameSuggestions,
   checkSignupEmail,
@@ -177,10 +178,11 @@ export class AccountResolver {
         if (existing.rows[0]) return toMe(existing.rows[0], this.config);
         if (accountName !== null && (await nameTaken(c, accountName))) throw appError('CONFLICT', 'accountName');
         if (h !== null && (await handleTaken(c, h))) throw appError('CONFLICT', 'handle');
+        const chosen = accountName ?? (this.config.PASSKEY_ACCOUNTS === 'on' ? await freeAccountName(c, h ?? name, this.parent()) : null);
         const created = await c.query(
           `insert into identity.users(uid, display_name, phone_e164, email, handle, account_name, privacy_mode, country_code)
            values ($1, $2, $3, $4, $5, $6, $7, $8) on conflict (uid) do nothing`,
-          [identity.uid, name, phone, identity.email, h, accountName, privacy, countryCfg.countryCode],
+          [identity.uid, name, phone, identity.email, h, chosen, privacy, countryCfg.countryCode],
         );
         if (created.rowCount && h === null) await assignHandle(c, name);
         if (created.rowCount) {
@@ -391,6 +393,13 @@ async function assignHandle(c: PoolClient, displayName: string): Promise<string 
     }
   }
   return null;
+}
+
+async function freeAccountName(c: PoolClient, tag: string, parent: string): Promise<string> {
+  for (const candidate of accountNameCandidates(tag, parent)) {
+    if (!(await nameTaken(c, candidate))) return candidate;
+  }
+  throw appError('CONFLICT', 'accountName');
 }
 
 async function nameTaken(c: PoolClient, name: string): Promise<boolean> {

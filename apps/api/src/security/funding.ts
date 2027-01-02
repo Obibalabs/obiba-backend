@@ -18,7 +18,7 @@ export class FundingGuard implements CanActivate {
   async canActivate(ctx: ExecutionContext): Promise<boolean> {
     const rule = this.reflector.getAllAndOverride<{ kind: BackupKind | null } | undefined>(ADDS_MONEY, [ctx.getHandler(), ctx.getClass()]);
     const uid = requestOf(ctx).identity?.uid;
-    if (!rule || !this.config.RECOVERY_DESKS || !uid) return true;
+    if (!rule?.kind || !this.config.RECOVERY_DESKS || !uid) return true;
     const r = await this.pool.query<{ ok: boolean }>('select ops.recovery_ready($1, $2) as ok', [uid, rule.kind]);
     if (r.rows[0]?.ok !== true) throw appError('RECOVERY_SETUP_REQUIRED');
     return true;

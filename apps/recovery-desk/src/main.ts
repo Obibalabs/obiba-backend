@@ -26,6 +26,7 @@ async function main() {
     hosts: { support: cfg.SUPPORT_HOST, security: cfg.SECURITY_HOST },
     stopUrl: cfg.STOP_URL,
     savings: cfg.STARKNET_RECOVERY_COUNCIL ? { chainId: cfg.STARKNET_CHAIN_ID!, council: cfg.STARKNET_RECOVERY_COUNCIL } : null,
+    treasury: cfg.TREASURY_CONTRACT ?? null,
   });
   const server = deskServer(service, { origins: cfg.APP_ORIGINS, consoleToken: cfg.CONSOLE_TOKEN, trustProxy: cfg.TRUST_PROXY === 'on' });
   server.listen(cfg.PORT, '0.0.0.0', () => process.stdout.write(`${JSON.stringify(service.identity())}\n`));

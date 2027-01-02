@@ -283,7 +283,7 @@ describe('config validation', () => {
     DATABASE_URL: 'postgres://localhost/db',
     NEAR_NETWORK: 'mainnet',
     NEAR_RPC_URLS: 'https://rpc.mainnet.near.org',
-    TREASURY_CONTRACT: 'treasury.obiba.near',
+    TREASURY_CONTRACT: 'treasury.obibajk.near',
     ALLOWED_TOKENS: '17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1',
     ONECLICK_BASE_URL: ONECLICK_OFFICIAL_URL,
     ONECLICK_QUOTE_KEY,

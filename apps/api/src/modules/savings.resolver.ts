@@ -15,6 +15,7 @@ import { withUserTx } from '@obiba/db';
 import { APP_CONFIG, type AppConfig } from '../config';
 import { appError } from '../errors';
 import { AuditService } from '../infra/audit';
+import { FeeEngine } from '../infra/fees';
 import { PG_POOL, PRIVATE_BALANCES } from '../infra/tokens';
 import { AddsMoney, RateLimit } from '../security/decorators';
 import { identityOf, type ObibaRequest } from '../security/request';
@@ -43,8 +44,9 @@ export class SavingsProviders {
     @Inject(PG_POOL) pool: Pool,
     @Inject(APP_CONFIG) config: AppConfig,
     routing: ConfidentialPayoutRouting,
+    fees: FeeEngine,
   ) {
-    this.nearEarn = new NearConfidentialEarnProvider(config, pool);
+    this.nearEarn = new NearConfidentialEarnProvider(config, pool, { fees });
     const list: ConfidentialSavingsProvider[] = [
       new StellarSavingsProvider(balances, config),
       new Strk20SavingsProvider(starknet, pool, config),
@@ -298,6 +300,7 @@ export class SavingsEarnWithdrawalPreparedView {
   @Field() intentStandard!: string;
   @Field() intentPayload!: string;
   @Field() signedQuote!: string;
+  @Field(() => Int) obibaFeeBps!: number;
 }
 
 @ObjectType()

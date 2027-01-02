@@ -24,7 +24,7 @@ import { GmailMailer, LogMailer, MailProviderError, ResendMailer, type Mailer } 
 import { EmailNotifier } from './email/notifier';
 import { FirebaseAccountLinks } from './email/links';
 import { GoogleAuth } from 'google-auth-library';
-import { AccountWatcher } from './watcher';
+import { AccountWatcher, WATCH_CHECKED_KEY } from './watcher';
 import { PayPruner } from './prune';
 import { Keypair, rpc as stellarRpc } from '@stellar/stellar-sdk';
 import { RpcWithdrawalChain, StellarWithdrawals } from './stellar-withdrawals';
@@ -48,9 +48,14 @@ import { RpcConsolidationSource } from './consolidation-chain';
 import { WithdrawalConsolidations } from './consolidations';
 import { ReturnMoves } from './return-moves';
 import { PrivatePayouts } from './private-payouts';
-import { HttpTreasurySigner, NearTreasuryChain } from './treasury-clients';
+import { googleCaller, HttpTreasurySigner, NearTreasuryChain } from './treasury-clients';
 import { ConfidentialSends } from './confidential-sends';
+import { FeeReconciler } from './fee-reconciler';
+import { NearDeliveries } from './near-delivery';
 import { TreasuryArrivals } from './treasury-arrival';
+import { TreasuryRecoveries, deskTreasurySigner, guardianTreasurySigner } from './treasury-recovery';
+import { AlertTexts, sasuSyncText } from './alert-texts';
+import { SecurityWatch } from './security';
 import { TreasuryRuns } from './treasury-runs';
 import { ForwardedPayouts } from './forwarded-payouts';
 
@@ -112,6 +117,7 @@ export class WorkerRuntime {
   readonly depositReconciler: DepositReconciler;
   readonly sourceWatcher: EvmSourceWatcher;
   readonly withdrawals: WithdrawalTracker;
+  readonly feeChecks: FeeReconciler;
   readonly invoicePayments: InvoicePaymentTracker;
   readonly recoveries: RecoveryRunner;
   readonly recoveryBackups: RecoveryBackups | null;
@@ -122,7 +128,9 @@ export class WorkerRuntime {
   readonly watcher: AccountWatcher | null;
   private watchTimer: NodeJS.Timeout | null = null;
   private trackTimer: NodeJS.Timeout | null = null;
+  private withdrawalTrackTimer: NodeJS.Timeout | null = null;
   private backupTimer: NodeJS.Timeout | null = null;
+  private feeTimer: NodeJS.Timeout | null = null;
   private reconcileTimer: NodeJS.Timeout | null = null;
   private callSweepTimer: NodeJS.Timeout | null = null;
   private sourceWatchTimer: NodeJS.Timeout | null = null;
@@ -155,6 +163,12 @@ export class WorkerRuntime {
   private readonly treasuryRuns: TreasuryRuns | null;
   private treasuryRunTimer: NodeJS.Timeout | null = null;
   private treasuryRunBusy = false;
+  private readonly treasuryRecoveries: TreasuryRecoveries | null;
+  private readonly security: SecurityWatch | null;
+  private readonly alertTexts: AlertTexts;
+  private securityTimer: NodeJS.Timeout | null = null;
+  private securityActTimer: NodeJS.Timeout | null = null;
+  private securityActBusy = false;
   private readonly confidentialSends: ConfidentialSends;
   private confidentialSendTimer: NodeJS.Timeout | null = null;
   private confidentialSendBusy = false;
@@ -296,7 +310,7 @@ export class WorkerRuntime {
       sponsor,
     );
     this.dispatcher = new OutboxDispatcher(this.pool, this.queues, this.log);
-    this.reconciler = new Reconciler(this.pool, rpc, cfg.TOKENS, this.log);
+    this.reconciler = new Reconciler(this.pool, rpc, cfg.TOKENS, this.log, cfg.ACCOUNT_WATCH === 'on' && cfg.NEAR_NETWORK === 'mainnet' ? async (id) => Number(await this.redis.hget(WATCH_CHECKED_KEY, id)) || null : null, async (id) => (this.watcher ? this.watcher.rescan(id) : 0));
     this.depositReconciler = new DepositReconciler(this.pool, this.log);
     const byChain = new Map(walletOrigins(originsFor(cfg.DEPOSIT_NETWORKS)).map((o) => [o.chainId!, o]));
     const watched: WatchedNetwork[] = [...byChain.values()].map((o) => ({
@@ -324,7 +338,8 @@ export class WorkerRuntime {
             fallbackDestinations: destinations,
           })
         : null;
-    this.withdrawals = new WithdrawalTracker(this.pool, oneclick, destinations, evm, this.log, this.redis, { catalog, stellarHorizonUrl, treasury });
+    this.withdrawals = new WithdrawalTracker(this.pool, oneclick, destinations, evm, this.log, this.redis, { catalog, stellarHorizonUrl, treasury, near: { deliveries: new NearDeliveries(rpc, cfg.INTENTS_TX_SENDER), token: usdcContract } });
+    this.feeChecks = new FeeReconciler(this.pool, { view: (contract, method, args) => rpc.view<unknown>(contract, method, args) }, { intents: cfg.INTENTS_TX_SENDER, payContract: cfg.PAY_CONTRACT }, this.log);
     this.invoicePayments = new InvoicePaymentTracker(this.pool, oneclick, cfg.INTENTS_TX_SENDER, this.log, this.redis);
     this.recoveryBackups = cfg.RECOVERY_DESKS ? new RecoveryBackups(this.pool, cfg.RECOVERY_DESKS) : null;
     this.recoveries = new RecoveryRunner(
@@ -548,10 +563,31 @@ export class WorkerRuntime {
     this.consolidations = this.buildConsolidations(oneclick);
     this.privatePayouts = this.buildPrivatePayouts();
     this.confidentialSends = new ConfidentialSends(this.pool, oneclick, this.log, this.redis);
+    this.security = cfg.GOVERNANCE_CONTRACT
+      ? new SecurityWatch(this.pool, rpc, relayer, nonces, {
+          relayerAccount: cfg.RELAYER_ACCOUNT,
+          payContract: cfg.PAY_CONTRACT,
+          governanceContract: cfg.GOVERNANCE_CONTRACT,
+          treasuryContract: cfg.TREASURY_CONTRACT ?? null,
+          minFreeYocto: BigInt(Math.round(cfg.SECURITY_MIN_NEAR * 1e6)) * 10n ** 18n,
+          factoryAccount: cfg.FACTORY_ACCOUNT,
+          minContractYocto: BigInt(Math.round(cfg.SECURITY_CONTRACT_MIN_NEAR * 1e6)) * 10n ** 18n,
+          alertEmails: cfg.SECURITY_ALERT_EMAILS,
+        }, this.log, this.redis)
+      : null;
+    this.alertTexts = new AlertTexts(this.pool, cfg.SECURITY_ALERT_PHONES, cfg.SASUSYNC_API_KEY && cfg.SASUSYNC_SENDER_ID ? sasuSyncText(cfg.SASUSYNC_BASE_URL, cfg.SASUSYNC_API_KEY, cfg.SASUSYNC_SENDER_ID) : null, this.log);
+    this.treasuryRecoveries = cfg.TREASURY_CONTRACT && cfg.TREASURY_TOKEN && cfg.RECOVERY_DESKS && cfg.GUARDIAN_URL && (cfg.GUARDIAN_AUDIENCE || cfg.GUARDIAN_DEV_TOKEN)
+      ? new TreasuryRecoveries(this.pool, new NearTreasuryChain(rpc, relayer, nonces, cfg.RELAYER_ACCOUNT, cfg.TREASURY_CONTRACT, cfg.TREASURY_TOKEN), {
+          network: cfg.NEAR_NETWORK,
+          treasury: cfg.TREASURY_CONTRACT,
+          guardian: guardianTreasurySigner({ url: cfg.GUARDIAN_URL, audience: cfg.GUARDIAN_AUDIENCE, devToken: cfg.GUARDIAN_DEV_TOKEN, publicKey: cfg.GUARDIAN_PUBLIC_KEY }),
+          desks: cfg.RECOVERY_DESKS.map(deskTreasurySigner),
+        }, this.log)
+      : null;
     this.treasuryRuns = cfg.TREASURY_CONTRACT && cfg.TREASURY_TOKEN && cfg.TREASURY_SIGNER_URL && cfg.TREASURY_SIGNER_TOKEN && cfg.ONECLICK_QUOTE_PUBLIC_KEY
       ? new TreasuryRuns(this.pool, this.log, {
           chain: new NearTreasuryChain(rpc, relayer, nonces, cfg.RELAYER_ACCOUNT, cfg.TREASURY_CONTRACT, cfg.TREASURY_TOKEN),
-          signer: new HttpTreasurySigner(cfg.TREASURY_SIGNER_URL, cfg.TREASURY_SIGNER_TOKEN),
+          signer: new HttpTreasurySigner(cfg.TREASURY_SIGNER_URL, cfg.TREASURY_SIGNER_TOKEN, 20_000, cfg.TREASURY_SIGNER_AUDIENCE ? googleCaller(cfg.TREASURY_SIGNER_AUDIENCE) : null),
           oneclick,
           quoteKey: cfg.ONECLICK_QUOTE_PUBLIC_KEY,
           treasury: cfg.TREASURY_CONTRACT,
@@ -823,24 +859,41 @@ export class WorkerRuntime {
     this.timer = setInterval(() => void tick(), 500);
     const pollDeposits = async () => {
       try {
-        const leader = await this.redis.set('lock:deposits', process.pid.toString(), 'PX', 14_000, 'NX');
-        if (leader === 'OK') await this.deposits.pollBatch();
+        const leader = await this.redis.set('lock:deposits', process.pid.toString(), 'PX', 60_000, 'NX');
+        if (leader !== 'OK') return;
+        try {
+          await this.deposits.pollBatch();
+        } finally {
+          await this.redis.del('lock:deposits');
+        }
       } catch (err) {
         this.log.error({ err: (err as Error).message }, 'deposit polling failed');
       }
     };
-    this.depositTimer = setInterval(() => void pollDeposits(), 15_000);
+    this.depositTimer = setInterval(() => void pollDeposits(), 5_000);
+    const trackWithdrawals = async () => {
+      try {
+        if ((await this.redis.set('lock:withdrawal-tracking', process.pid.toString(), 'PX', 60_000, 'NX')) !== 'OK') return;
+        try {
+          await this.withdrawals.trackBatch();
+        } finally {
+          await this.redis.del('lock:withdrawal-tracking');
+        }
+      } catch (err) {
+        this.log.error({ err: (err as Error).message }, 'withdrawal tracking failed');
+      }
+    };
+    this.withdrawalTrackTimer = setInterval(() => void trackWithdrawals(), 5_000);
     const track = async () => {
       try {
         const leader = await this.redis.set('lock:tracking', process.pid.toString(), 'PX', 14_000, 'NX');
         if (leader !== 'OK') return;
-        await this.withdrawals.trackBatch();
         await this.invoicePayments.trackBatch();
         await this.recoveries.tick();
         await this.sandbox.settleBatch();
         await this.notifier.watchPasswords();
       } catch (err) {
-        this.log.error({ err: (err as Error).message }, 'withdrawal or invoice payment tracking failed');
+        this.log.error({ err: (err as Error).message }, 'invoice payment tracking failed');
       }
     };
     this.trackTimer = setInterval(() => void track(), 15_000);
@@ -890,6 +943,14 @@ export class WorkerRuntime {
     this.callSweepTimer = setInterval(() => void sweepCalls(), 30_000);
     void sweepCalls();
     this.reconcileTimer = setInterval(() => void safety(), 300_000);
+    const checkFees = async () => {
+      try {
+        if ((await this.redis.set('lock:fee-checks', process.pid.toString(), 'PX', 590_000, 'NX')) === 'OK') await this.feeChecks.run();
+      } catch (err) {
+        this.log.error({ err: (err as Error).message }, 'fee check failed');
+      }
+    };
+    this.feeTimer = setInterval(() => void checkFees(), 600_000);
     const watch = async () => {
       try {
         const leader = await this.redis.set('lock:watch', process.pid.toString(), 'PX', this.cfg.WATCH_INTERVAL_MS * 6, 'NX');
@@ -1095,6 +1156,28 @@ export class WorkerRuntime {
         this.treasuryRunBusy = false;
       }
     };
+    const watchSecurity = async () => {
+      try {
+        if ((await this.redis.set('lock:security-watch', process.pid.toString(), 'PX', 55_000, 'NX')) !== 'OK') return;
+        await this.security?.watch().catch((err: Error) => this.log.error({ err: err.message.slice(0, 120) }, 'contract watch failed'));
+        await this.security?.send();
+        await this.alertTexts.text().catch((err: Error) => this.log.error({ err: err.message.slice(0, 120) }, 'alert text failed'));
+        await this.treasuryRecoveries?.run();
+      } catch (err) {
+        this.log.error({ err: (err as Error).message.slice(0, 120) }, 'security watch failed');
+      }
+    };
+    this.securityTimer = setInterval(() => void watchSecurity(), 60_000);
+    if (this.security)
+      this.securityActTimer = setInterval(() => {
+        if (this.securityActBusy) return;
+        this.securityActBusy = true;
+        void this.security!.act()
+          .catch((err: Error) => this.log.error({ err: err.message.slice(0, 120) }, 'security actions failed'))
+          .finally(() => {
+            this.securityActBusy = false;
+          });
+      }, 3_000);
     this.confidentialSendTimer = setInterval(() => {
       if (this.confidentialSendBusy) return;
       this.confidentialSendBusy = true;
@@ -1114,7 +1197,9 @@ export class WorkerRuntime {
     if (this.timer) clearInterval(this.timer);
     if (this.depositTimer) clearInterval(this.depositTimer);
     if (this.trackTimer) clearInterval(this.trackTimer);
+    if (this.withdrawalTrackTimer) clearInterval(this.withdrawalTrackTimer);
     if (this.backupTimer) clearInterval(this.backupTimer);
+    if (this.feeTimer) clearInterval(this.feeTimer);
     if (this.reconcileTimer) clearInterval(this.reconcileTimer);
     if (this.callSweepTimer) clearInterval(this.callSweepTimer);
     if (this.sourceWatchTimer) clearInterval(this.sourceWatchTimer);
@@ -1129,6 +1214,8 @@ export class WorkerRuntime {
     if (this.strk20Timer) clearInterval(this.strk20Timer);
     if (this.privatePayoutTimer) clearInterval(this.privatePayoutTimer);
     if (this.treasuryRunTimer) clearInterval(this.treasuryRunTimer);
+    if (this.securityTimer) clearInterval(this.securityTimer);
+    if (this.securityActTimer) clearInterval(this.securityActTimer);
     if (this.confidentialSendTimer) clearInterval(this.confidentialSendTimer);
     if (this.starknetDepositTimer) clearInterval(this.starknetDepositTimer);
     if (this.starknetDepositScanTimer) clearInterval(this.starknetDepositScanTimer);

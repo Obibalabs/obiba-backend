@@ -8,7 +8,9 @@ import { Banner, Button, Field, Freshness, KeyValues, LoadError, NotConfigured, 
 import { api, ApiError, useResource } from '@/lib/api';
 import { HEALTH, KILL_SWITCH_LABEL } from '@/lib/labels';
 import { duration } from '@/lib/time';
-import type { SettingsView } from '@/lib/types';
+import { SecurityActionList } from '@/features/security-actions';
+import { formatUnits } from '@/lib/format';
+import type { SecurityView, SettingsView } from '@/lib/types';
 
 const DURATIONS = [
   { value: '15', label: '15 minutes' },
@@ -19,15 +21,15 @@ const DURATIONS = [
 ];
 
 export default function SettingsPage() {
-  const tab = useTab(['controls', 'recovery', 'release']);
+  const tab = useTab(['controls', 'contracts', 'recovery', 'release']);
   const res = useResource<SettingsView>('/v1/ops/settings');
   const s = res.data;
   return (
     <>
-      <PageHeader title="Settings & recovery" description="Effective processing controls, release identity and recovery evidence. Secrets are shown only as references." actions={<Freshness observedAt={s?.observedAt} refreshing={res.refreshing} onRefresh={res.refresh} />} />
-      <Tabs tabs={[{ key: 'controls', label: 'Processing controls', count: s ? s.controls.switches.filter((x) => x.active).length || null : null }, { key: 'recovery', label: 'Backup and recovery' }, { key: 'release', label: 'Release and configuration' }]} />
+      <PageHeader title="Controls" actions={<Freshness observedAt={s?.observedAt} refreshing={res.refreshing} onRefresh={res.refresh} />} />
+      <Tabs tabs={[{ key: 'controls', label: 'Processing controls', count: s ? s.controls.switches.filter((x) => x.active).length || null : null }, { key: 'contracts', label: 'Contracts' }, { key: 'recovery', label: 'Backup and recovery' }, { key: 'release', label: 'Release and configuration' }]} />
       {res.error && !s && <LoadError error={res.error} onRetry={res.refresh} />}
-      {!s ? <Skeleton className="h-80 w-full" /> : tab === 'controls' ? <Controls s={s} onChanged={res.refresh} /> : tab === 'recovery' ? <Recovery s={s} /> : <Release s={s} />}
+      {!s ? <Skeleton className="h-80 w-full" /> : tab === 'controls' ? <Controls s={s} onChanged={res.refresh} /> : tab === 'contracts' ? <Contracts /> : tab === 'recovery' ? <Recovery s={s} /> : <Release s={s} />}
     </>
   );
 }
@@ -35,7 +37,7 @@ export default function SettingsPage() {
 function Controls({ s, onChanged }: { s: SettingsView; onChanged: () => void }) {
   const { can } = useSession();
   const [target, setTarget] = useState<{ name: string; active: boolean } | null>(null);
-  if (!s.controls.ok) return <Banner tone="critical" title="Control store unreachable">The current state of processing controls is unknown. Do not assume processing is enabled.</Banner>;
+  if (!s.controls.ok) return <Banner tone="critical" title="Controls cannot be reached">Payments may be paused.</Banner>;
   return (
     <>
       <Banner tone="neutral" className="mb-6">Pausing stops new work of that kind. It cannot cancel anything already submitted to NEAR or a provider. Every pause expires on its own; resuming early needs a reason, and you should check reconciliation first.</Banner>
@@ -43,7 +45,7 @@ function Controls({ s, onChanged }: { s: SettingsView; onChanged: () => void }) 
         {s.controls.switches.map((k) => {
           const meta = KILL_SWITCH_LABEL[k.name] ?? { title: k.name, effect: '' };
           return (
-            <div key={k.name} className="grid items-center gap-4 px-5 py-4 sm:grid-cols-[1fr_180px_auto]">
+            <div key={k.name} className="grid items-center gap-4 py-4 sm:grid-cols-[1fr_180px_auto]">
               <div>
                 <div className="text-sm font-semibold text-ink">{meta.title}</div>
                 <div className="text-sm text-muted">{meta.effect}</div>
@@ -91,7 +93,7 @@ function ControlDialog({ target, onClose, onDone }: { target: { name: string; ac
     try {
       if (target.active) await api(`/v1/kill-switches/${target.name}`, { method: 'DELETE', body: { note: note.trim() } });
       else await api(`/v1/kill-switches/${target.name}`, { method: 'PUT', body: { minutes: Number(minutes), note: note.trim() } });
-      toast({ tone: target.active ? 'positive' : 'critical', title: target.active ? `${meta.title} resumed` : `${meta.title} paused`, body: 'The control store accepted the change. It is recorded in the audit trail.' });
+      toast({ tone: target.active ? 'positive' : 'critical', title: target.active ? `${meta.title} resumed` : `${meta.title} paused`, body: 'Saved' });
       onDone();
     } catch (e) {
       setError(e instanceof ApiError ? e.message : 'The request failed.');
@@ -114,13 +116,13 @@ function ControlDialog({ target, onClose, onDone }: { target: { name: string; ac
         </>
       }
     >
-      <div className="mb-4 rounded-md bg-raised px-4 py-3 text-sm text-ink-3">
+      <div className="mb-4 text-base text-ink-2">
         <div className="mb-1 font-medium text-ink-2">Effect</div>
         {target.active ? <p>New {meta.title.toLowerCase()} are accepted again immediately.</p> : <p>{meta.effect} Work already submitted continues and is not cancelled.</p>}
       </div>
       {target.active && recon && recon.state !== 'HEALTHY' && (
         <Banner tone="caution" className="mb-4" title={`Reconciliation is ${HEALTH[recon.state].label.toLowerCase()}`}>
-          Resume only after the cause is understood and a fresh reconciliation passes.
+          Resume only when the cause is fixed.
         </Banner>
       )}
       <div className="space-y-4">
@@ -138,6 +140,66 @@ function ControlDialog({ target, onClose, onDone }: { target: { name: string; ac
   );
 }
 
+function Contracts() {
+  const res = useResource<SecurityView>('/v1/ops/security');
+  const v = res.data;
+  if (res.error && !v) return <LoadError error={res.error} onRetry={res.refresh} />;
+  if (!v) return <Skeleton className="h-60 w-full" />;
+  const c = v.contracts;
+  const when = (ns: string) => <Time iso={new Date(Number(BigInt(ns) / 1_000_000n)).toISOString()} />;
+  return (
+    <>
+      <Banner tone="neutral" className="mb-6">Pausing a contract or cancelling a contract change needs a signer&rsquo;s own key. This console shows the state but holds no signing key.</Banner>
+      {!c ? (
+        <NotConfigured title="Contract state">The contract watch has not reported yet.</NotConfigured>
+      ) : (
+        <div className="grid items-start gap-8 xl:grid-cols-2">
+          <Section title="State" description={v.observedAt ? <>Read <Time iso={v.observedAt} relative /></> : undefined}>
+            <Panel className="py-2">
+              <KeyValues
+                rows={[
+                  { label: 'Payments', value: c.pay.paused ? <Status tone="critical">Paused</Status> : <Status tone="positive">Running</Status> },
+                  ...(c.treasury ? [{ label: 'Business Treasury', value: c.treasury.paused ? <Status tone="critical">Paused</Status> : <Status tone="positive">Running</Status> }] : []),
+                  { label: 'Signers', value: c.governance.signers.join(', ') },
+                  { label: 'Emergency key', value: c.governance.guardian },
+                  ...(c.governance.suspended ? [{ label: 'Suspended signer', value: <Status tone="critical">{c.governance.suspended}</Status> }] : []),
+                  ...c.balances.map((b) => ({ label: b.account, value: <Status tone={b.low ? 'critical' : 'positive'}>{`${formatUnits(b.free, 24, { maxFraction: 3 })} NEAR free`}</Status> })),
+                ]}
+              />
+            </Panel>
+          </Section>
+          <Section title="Contract changes">
+            {c.governance.proposals.length === 0 ? (
+              <Panel className="py-4 text-sm text-ink-3">No changes are proposed.</Panel>
+            ) : (
+              <Panel className="divide-y divide-hairline">
+                {c.governance.proposals.map((p) => (
+                  <div key={p.id} className="py-3 text-sm">
+                    <div className="flex items-baseline justify-between gap-4">
+                      <span className="font-medium text-ink-2">{(p.action.type ?? 'change').replaceAll('_', ' ')}</span>
+                      <Status tone={p.ready_at_ns ? 'critical' : 'caution'}>{p.ready_at_ns ? 'Approved' : `${p.approvals.length} approved`}</Status>
+                    </div>
+                    <div className="text-xs text-muted">
+                      Proposal {p.id} by {p.proposer} · {p.ready_at_ns ? <>takes effect {when(p.ready_at_ns)}</> : <>expires {when(p.expires_at_ns)}</>}
+                    </div>
+                  </div>
+                ))}
+              </Panel>
+            )}
+          </Section>
+        </div>
+      )}
+      {v.actions.length > 0 && (
+        <Section title="Recent security actions" className="mt-8">
+          <Panel>
+            <SecurityActionList rows={v.actions} showTarget />
+          </Panel>
+        </Section>
+      )}
+    </>
+  );
+}
+
 function Recovery({ s }: { s: SettingsView }) {
   return (
     <>
@@ -147,8 +209,8 @@ function Recovery({ s }: { s: SettingsView }) {
         <NotConfigured title="Recovery key custody">{s.recovery.keyCustody.note}</NotConfigured>
       </div>
       <Section title="Policy" className="mt-8">
-        <Panel className="px-5 py-4 text-sm text-ink-3">
-          {s.recovery.policy} An uploaded backup is not proof that it can be restored; only a passing restore drill is. Decryption material is never displayed here.
+        <Panel className="py-4 text-sm text-ink-3">
+          {s.recovery.policy}
         </Panel>
       </Section>
     </>
@@ -159,7 +221,7 @@ function Release({ s }: { s: SettingsView }) {
   return (
     <div className="grid items-start gap-8 xl:grid-cols-2">
       <Section title="Release">
-        <Panel className="px-5 py-2">
+        <Panel className="py-2">
           <KeyValues
             rows={[
               { label: 'Release', value: s.release ? <span className="font-mono text-[12.5px]">{s.release}</span> : <Status tone="muted">Not set</Status> },
@@ -169,28 +231,28 @@ function Release({ s }: { s: SettingsView }) {
           />
         </Panel>
       </Section>
-      <Section title="Configuration references" description="References only. Values are held in Secret Manager and never reach the browser.">
-        <Panel className="px-5 py-2">
+      <Section title="Configuration references">
+        <Panel className="py-2">
           <KeyValues rows={s.references.map((r) => ({ label: r.name, value: r.value }))} />
         </Panel>
       </Section>
       <Section title="Applied migrations" className="xl:col-span-2">
         {!s.migrations.ok ? (
-          <Banner tone="caution">The migration ledger is not readable by the operations role, so the applied schema version is unknown.</Banner>
+          <Banner tone="caution">Database version unknown</Banner>
         ) : (
           <Panel className="overflow-x-auto">
             <table className="w-full min-w-[560px] text-left">
               <thead>
-                <tr className="border-b border-line bg-raised text-xs text-muted">
-                  <th className="h-9 px-5 font-medium">Migration</th>
-                  <th className="h-9 px-5 text-right font-medium">Applied</th>
+                <tr className="border-b border-line text-sm text-muted">
+                  <th className="h-9 font-medium">Migration</th>
+                  <th className="h-9 text-right font-medium">Applied</th>
                 </tr>
               </thead>
               <tbody>
                 {s.migrations.rows.map((m) => (
                   <tr key={m.name} className="border-b border-hairline last:border-b-0">
-                    <td className="px-5 py-2.5 font-mono text-[12.5px] text-ink-2">{m.name}</td>
-                    <td className="px-5 py-2.5 text-right text-sm text-ink-3"><Time iso={m.appliedAt} /></td>
+                    <td className="py-2.5 font-mono text-[12.5px] text-ink-2">{m.name}</td>
+                    <td className="py-2.5 text-right text-sm text-ink-3"><Time iso={m.appliedAt} /></td>
                   </tr>
                 ))}
               </tbody>

@@ -15,7 +15,7 @@ const Schema = z
   TREASURY_ACCOUNT: account,
   TOKENS: z.string().transform(parseTokenSpecs),
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug']).default('info'),
-  BLOCK_SOURCE: z.enum(['off', 'neardata', 'rpc', 'filtered']).default('off'),
+  BLOCK_SOURCE: z.enum(['off', 'neardata', 'rpc', 'filtered', 'accounts']).default('off'),
   NEARDATA_URL: z.string().url().optional(),
   NEARDATA_API_KEY: z.string().min(8).optional(),
   RPC_MAX_RPS: z.coerce.number().min(0).max(1000).default(0),

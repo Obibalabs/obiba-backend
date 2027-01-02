@@ -1,4 +1,4 @@
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import type { StellarWallets, VerifiedCaller } from '@obiba/confidential';
 import { withUserTx } from '@obiba/db';
 import {
@@ -10,6 +10,7 @@ import {
   type IncomingDepositReason,
   type IncomingDepositScope,
   type IncomingDepositSource,
+  type OriginAsset,
 } from '@obiba/intents';
 import { depositScanner } from '@obiba/starknet-service';
 import type { StarknetBackendService } from '../starknet.service';
@@ -117,6 +118,151 @@ export class RouteDepositSource implements IncomingDepositSource {
       return { watching, deposits };
     });
   }
+}
+
+const QUOTED_HIDDEN = ['CREATED', 'AWAITING_DEPOSIT', 'AUTHORIZATION_REJECTED', 'SOURCE_FAILED', 'EXPIRED'];
+export const QUOTED_DELAYED_AFTER_MS = 10 * 60_000;
+
+export function quotedOutcome(status: string): IncomingDepositOutcome {
+  if (status === 'CREDITED' || status === 'CONFIDENTIAL_VERIFIED') return { state: 'CREDITED' };
+  if (status === 'REFUNDED') return { state: 'FAILED', reason: 'RETURNED' };
+  if (status === 'FAILED') return { state: 'FAILED', reason: 'NOT_MATCHED' };
+  if (status === 'INCOMPLETE') return { state: 'OPEN', held: true, reason: 'INCOMPLETE' };
+  if (status === 'REVIEW_REQUIRED' || status === 'REFUND_PENDING' || status === 'SHIELDING_FAILED') return { state: 'OPEN', held: true, reason: 'REVIEW' };
+  return { state: 'OPEN' };
+}
+
+interface QuotedRow {
+  id: string;
+  origin_asset: string;
+  source_network: string | null;
+  amount_in: string;
+  token_decimals: number | null;
+  status: string;
+  tx_hashes: { origin?: string[] } | null;
+  privacy_mode: string | null;
+  seen_at: Date;
+  updated_at: Date;
+}
+
+export class QuotedDepositSource implements IncomingDepositSource {
+  readonly id = 'quoted_deposits';
+
+  constructor(
+    private readonly pool: Pool,
+    private readonly origins: ReadonlyMap<string, OriginAsset>,
+    private readonly now: () => Date = () => new Date(),
+  ) {}
+
+  networks(scope: IncomingDepositScope) {
+    if (scope.privacy !== 'public' || this.origins.size === 0) return [];
+    return [...new Map([...this.origins.values()].map((o) => [o.network, { chain: o.chain as string, network: o.network }])).values()];
+  }
+
+  async read(scope: IncomingDepositScope): Promise<IncomingDepositFeed> {
+    const rows = await withUserTx(this.pool, scope.uid, async (c) =>
+      (
+        await c.query<QuotedRow>(
+          `select d.id, d.origin_asset, d.source_network, d.amount_in, d.token_decimals, d.status, d.tx_hashes, d.privacy_mode, d.updated_at,
+                  coalesce((select min(e.at) from ops.deposit_events e where e.deposit_id = d.id and e.to_status not in ('CREATED', 'AWAITING_DEPOSIT')), d.updated_at) as seen_at
+             from ops.deposits d
+            where d.status <> all($3) and d.provider = 'oneclick' and d.deposit_route_id is null and d.checkout_id is null
+              and case when $1 = 'BUSINESS' then d.business_id = $2
+                  else d.uid = ops.current_uid() and d.business_id is null and coalesce(d.privacy_mode, 'public') = 'public'
+                    and coalesce(d.personal_account_id::text, (select r.credits_account_id::text from ops.receive_context('PERSONAL', $2) r)) = $2 end
+            order by d.created_at desc limit $4`,
+          [scope.kind, scope.account, QUOTED_HIDDEN, LIMIT],
+        )
+      ).rows,
+    );
+    return {
+      watching: this.networks(scope).map((n) => ({ ...n, live: true })),
+      deposits: rows.flatMap((row): IncomingDeposit[] => {
+        const origin = this.origins.get(row.origin_asset);
+        const network = row.source_network ?? origin?.network;
+        if (!network) return [];
+        const outcome = quotedOutcome(row.status);
+        return [{
+          id: `quoted:${row.id}`,
+          chain: origin?.chain ?? network,
+          network,
+          networkName: origin?.networkName ?? origin?.label.split(' on ')[1] ?? network,
+          assetSymbol: origin?.symbol ?? origin?.label.split(' on ')[0] ?? null,
+          assetDecimals: row.token_decimals ?? origin?.decimals ?? 6,
+          amount: row.amount_in,
+          txHash: row.tx_hashes?.origin?.[0] ?? '',
+          creditsTo: scope.kind === 'BUSINESS' ? 'TREASURY' : 'PUBLIC',
+          ...incomingDepositPhase(outcome, row.seen_at, this.now(), { live: true, delayedAfterMs: QUOTED_DELAYED_AFTER_MS }),
+          detectedAt: row.seen_at.toISOString(),
+          completedAt: outcome.state === 'CREDITED' ? row.updated_at.toISOString() : null,
+        }];
+      }),
+    };
+  }
+}
+
+export class NearDepositSource implements IncomingDepositSource {
+  readonly id = 'near_account';
+
+  constructor(
+    private readonly pool: Pool,
+    private readonly spec: { network: string; networkName: string; ownSuffix: string },
+    private readonly watch: (uid: string) => void = () => undefined,
+  ) {}
+
+  networks(scope: IncomingDepositScope) {
+    return scope.kind === 'PERSONAL' && scope.privacy === 'public' ? [{ chain: 'near', network: this.spec.network }] : [];
+  }
+
+  async read(scope: IncomingDepositScope): Promise<IncomingDepositFeed> {
+    const found = await withUserTx(this.pool, scope.uid, async (c) => {
+      const account = await nearDepositAccount(c, scope.account);
+      if (!account) return null;
+      const rows = (
+        await c.query<{ amount: string; created_at: Date; tx_hash: string; receipt_id: string }>(
+          `select a.amount, a.created_at, a.tx_hash, a.receipt_id
+             from ledger.my_activity_detail(100, null) a
+            where a.domain = 'REAL' and a.kind = 'chain_transfer' and a.amount::numeric > 0 and a.currency = 'USDC'
+              and a.tx_hash is not null and a.op_id is null and a.counterparty_name is null
+              and a.counterparty <> 'intents.near' and right(a.counterparty, length($1)) <> $1
+              and not exists (select 1 from ops.deposit_settlements s where s.uid = ops.current_uid() and s.tx_hash = a.tx_hash)
+            order by a.created_at desc limit $2`,
+          [this.spec.ownSuffix, LIMIT],
+        )
+      ).rows;
+      return rows;
+    });
+    if (!found) return { watching: [], deposits: [] };
+    this.watch(scope.uid);
+    return {
+      watching: [{ chain: 'near', network: this.spec.network, live: true }],
+      deposits: found.map((row): IncomingDeposit => ({
+        id: `near:${row.receipt_id}`,
+        chain: 'near',
+        network: this.spec.network,
+        networkName: this.spec.networkName,
+        assetSymbol: 'USDC',
+        assetDecimals: 6,
+        amount: row.amount,
+        txHash: row.tx_hash,
+        creditsTo: 'PUBLIC',
+        phase: 'SUCCESSFUL',
+        reason: null,
+        detectedAt: row.created_at.toISOString(),
+        completedAt: row.created_at.toISOString(),
+      })),
+    };
+  }
+}
+
+export async function nearDepositAccount(c: PoolClient, personalAccountId: string): Promise<string | null> {
+  const { rows } = await c.query<{ account_id: string }>(
+    `select a.account_id from chain.accounts a
+      where a.uid = ops.current_uid() and a.status = 'active'
+        and exists (select 1 from ops.receive_context('PERSONAL', $1) r where r.privacy = 'public' and r.credits_account_id::text = $1)`,
+    [personalAccountId],
+  );
+  return rows[0]?.account_id ?? null;
 }
 
 export class StarknetDepositSource implements IncomingDepositSource {

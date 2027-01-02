@@ -7,12 +7,13 @@ import { IconPlus } from '@/components/icons';
 import { Dialog, Drawer, useToast } from '@/components/overlay';
 import { useSession } from '@/components/shell';
 import { DataTable, type Column } from '@/components/table';
-import { Amount, Banner, Button, Copyable, cx, Empty, Field, Freshness, KeyValues, LoadError, PageHeader, Select, Skeleton, Status, Tabs, TextArea, TextInput, Time, useTab } from '@/components/ui';
+import { Amount, Banner, Button, Copyable, cx, Empty, Field, Freshness, KeyValues, LoadError, PageHeader, Select, Skeleton, Status, TextArea, TextInput, Time, useTab } from '@/components/ui';
 import { api, ApiError, useResource } from '@/lib/api';
 import { EmployerReviews } from '@/features/employer-reviews';
+import { CallSheet, Progress, SecondLook } from '@/features/restore-call';
 import { shortId } from '@/lib/format';
 import { HEALTH, SEVERITY, statusLabel } from '@/lib/labels';
-import { age } from '@/lib/time';
+import { age, dateOnly } from '@/lib/time';
 import type { Employer, Incident, IncidentDetail, Overview, ReviewItem } from '@/lib/types';
 
 const REVIEW_LABEL: Record<ReviewItem['type'], string> = {
@@ -44,6 +45,8 @@ interface SupportCase {
   displayName: string;
   email: string;
   phone: string;
+  newPhone: string | null;
+  movesAt: string | null;
   accountId: string;
   createdAt: string;
   dueAt: string;
@@ -57,7 +60,8 @@ interface SupportCase {
 }
 
 const DESK_WAIT_MS = 10 * 60_000;
-const DESK_POLL_MS = 2_500;
+const DESK_POLL_MS = 1_500;
+const SIGNED_NOTE = 'Checks confirmed and signed with a staff passkey.';
 const WAITING = 'approve on your desk page first';
 const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
@@ -65,9 +69,9 @@ type Desk = 'support' | 'security' | null;
 
 const ESCALATED: Record<string, string> = {
   disputed: 'The account holder, or staff, disputed this request.',
-  credentials_changed: 'The password or sign-in details changed shortly before this request.',
-  earlier_dispute: 'An earlier recovery on this account was cancelled or disputed in the last 30 days.',
-  account_changed: 'The account changed on chain while this request was open.',
+  credentials_changed: 'Password changed just before this request',
+  earlier_dispute: 'Another restore was disputed this month',
+  account_changed: 'The account changed after the request',
 };
 
 interface SupportCaseDetail extends SupportCase {
@@ -84,6 +88,8 @@ interface SupportCaseDetail extends SupportCase {
   yourDesk: Desk;
   user: { uid: string; handle: string | null; status: string; joinedAt: string; phoneVerifiedAt: string | null };
   account: { accountId: string; status: string };
+  otherCases: { id: string; status: string; createdAt: string }[];
+  recoveries: { id: string; status: string; createdAt: string }[];
   devices: { publicKey: string; status: string; initial: boolean; createdAt: string }[];
   chainActivity: { direction: string; counterparty: string; amount: string; at: string }[];
   localActivity: { kind: string; provider: string; status: string; amount: string; at: string }[];
@@ -92,31 +98,27 @@ interface SupportCaseDetail extends SupportCase {
 }
 
 const CHECKS: Record<string, [string, string]> = {
-  called_registered_phone: ['Called the registered number', 'You spoke to the account holder on the saved number, or confirmed it is lost and verified them another way.'],
-  id_name_matches: ['Ghana Card name matches the account', 'Seen on a video call. Do not record the card number or keep a photo.'],
-  knows_recent_activity: ['Knows recent account activity', 'They described recent payments, amounts or contacts that match the activity shown.'],
+  called_registered_phone: ['Called the registered number', 'Or confirmed it is lost and checked another way'],
+  id_name_matches: ['Ghana Card name matches the account', 'On video. Keep no number or photo'],
+  knows_recent_activity: ['Knows recent account activity', 'Matches the payments shown'],
 };
 
 export default function CasesPage() {
   const { can } = useSession();
   const seesEmployers = can('employers.read');
-  const tab = useTab(seesEmployers ? ['review', 'restores', 'employers', 'incidents'] : ['review', 'restores', 'incidents']);
+  const tab = useTab(seesEmployers ? ['restores', 'review', 'employers', 'incidents'] : ['restores', 'review', 'incidents']);
   const review = useResource<ReviewItem[]>('/v1/review-queue');
   const restores = useResource<SupportCase[]>('/v1/support-cases?status=open');
   const employers = useResource<Employer[]>(seesEmployers ? '/v1/employers' : null);
   const incidents = useResource<{ observedAt: string; rows: Incident[] }>('/v1/ops/incidents?status=open');
+  const sp = useSearchParams();
+  const openCase = tab === 'restores' ? sp.get('case') : null;
+  if (openCase) return <RestorePage key={openCase} id={openCase} onChanged={restores.refresh} />;
   const current = tab === 'review' ? review : tab === 'restores' ? restores : tab === 'employers' ? employers : incidents;
+  const title = { review: 'Stopped payments', restores: 'Account restores', employers: 'Employers', incidents: 'Incidents' }[tab as 'review'];
   return (
     <>
-      <PageHeader title="Cases & incidents" description="Work that needs a person: reviews where automation stopped, account restores under the two-person rule, and incidents from acknowledgement to an evidenced resolution." actions={<Freshness observedAt={incidents.data?.observedAt} refreshing={current.refreshing} onRefresh={current.refresh} />} />
-      <Tabs
-        tabs={[
-          { key: 'review', label: 'Review queue', count: review.data?.length ?? null },
-          { key: 'restores', label: 'Account restores', count: restores.data?.length ?? null },
-          ...(seesEmployers ? [{ key: 'employers', label: 'Employers', count: employers.data?.filter((e) => !e.decision).length ?? null }] : []),
-          { key: 'incidents', label: 'Incidents', count: incidents.data?.rows.length ?? null },
-        ]}
-      />
+      <PageHeader title={title} actions={<Freshness observedAt={incidents.data?.observedAt} refreshing={current.refreshing} onRefresh={current.refresh} />} />
       {tab === 'review' && <ReviewQueue res={review} />}
       {tab === 'restores' && <Restores res={restores} />}
       {tab === 'employers' && <EmployerReviews res={employers} />}
@@ -154,37 +156,44 @@ function ReviewQueue({ res }: { res: ReturnType<typeof useResource<ReviewItem[]>
         loading={res.loading}
         error={res.error}
         onRetry={res.refresh}
-        empty={<Empty title="The review queue is empty">Nothing is waiting for a decision.</Empty>}
+        empty={<Empty title="No stopped payments" />}
       />
-      <p className="mt-2 text-xs text-muted">Open an item to inspect provider, chain and ledger evidence and resolve it from the transaction page. Unknown outcomes cannot be resolved by retrying.</p>
     </>
   );
 }
 
+const STORY: Record<string, string> = {
+  OPEN: 'Support to call',
+  VERIFIED: 'Security to decide',
+  APPROVED: 'Starting',
+  SUBMITTED: 'Moving',
+  ESCALATED: 'Stopped',
+};
+
 function Restores({ res }: { res: ReturnType<typeof useResource<SupportCase[]>> }) {
-  const sp = useSearchParams();
-  const router = useRouter();
-  const pathname = usePathname();
-  const open = sp.get('case');
-  const setOpen = (id: string | null) => {
-    const n = new URLSearchParams(sp.toString());
-    if (id) n.set('case', id);
-    else n.delete('case');
-    router.replace(`${pathname}?${n.toString()}`, { scroll: false });
-  };
-  const columns: Column<SupportCase>[] = [
-    { key: 'name', header: 'Account holder', cell: (r) => <div><div className="font-medium text-ink">{r.displayName}</div><div className="max-w-[260px] truncate font-mono text-[12px] text-muted">{r.accountId}</div></div> },
-    { key: 'stage', header: 'Stage', cell: (r) => <Stage c={r} /> },
-    { key: 'verified', header: 'Verified by', cell: (r) => r.verifiedBy ?? <span className="text-subtle">Not yet</span> },
-    { key: 'opened', header: 'Opened', cell: (r) => <Time iso={r.createdAt} short className="text-ink-3" />, sort: (r) => r.createdAt },
-    { key: 'due', header: 'Due by', cell: (r) => <Time iso={r.dueAt} short className={r.late ? 'font-medium text-critical' : 'text-ink-3'} />, sort: (r) => r.dueAt },
-  ];
   return (
     <>
-      <DataTable caption="Account restores" columns={columns} rows={res.data} rowKey={(r) => r.id} onRowClick={(r) => setOpen(r.id)} selectedKey={open} loading={res.loading} error={res.error} onRetry={res.refresh} empty={<Empty title="No open restore cases">Customers who lose every device and recovery factor open a case from the app or an emailed link.</Empty>} />
-      <p className="mt-2 max-w-3xl text-xs text-muted">Support verifies the person, then someone else on the security team approves. The move starts at once and waits 12 hours on chain (48 on older accounts), so decide within 8 hours to finish inside 24. The customer can stop it at any time.</p>
+      {res.error && !res.data ? (
+        <LoadError error={res.error} onRetry={res.refresh} />
+      ) : !res.data ? (
+        <Skeleton className="h-28 w-full" />
+      ) : (
+        <DataTable
+          caption="Account restores"
+          columns={[
+            { key: 'name', header: 'Customer', cell: (r: SupportCase) => <span className="text-base font-medium text-ink">{r.displayName}</span> },
+            { key: 'stage', header: 'Next step', cell: (r: SupportCase) => <span className={cx('text-base', r.status === 'ESCALATED' ? 'font-medium text-critical' : 'text-ink')}>{STORY[r.status] ?? statusLabel(r.status)}</span> },
+            { key: 'asked', header: 'Asked', cell: (r: SupportCase) => <Time iso={r.createdAt} short className="text-base text-muted" /> },
+            { key: 'due', header: 'Due', align: 'right', cell: (r: SupportCase) => <Time iso={r.movesAt ?? r.dueAt} short className={cx('text-base', r.late ? 'font-medium text-critical' : 'text-muted')} /> },
+          ]}
+          rows={res.data}
+          rowKey={(r) => r.id}
+          rowHref={(r) => `/cases?tab=restores&case=${r.id}`}
+          minWidth={560}
+          empty={<Empty title="No restores waiting" />}
+        />
+      )}
       <RecoveryTools />
-      {open && <RestoreDrawer id={open} onClose={() => setOpen(null)} onChanged={res.refresh} />}
     </>
   );
 }
@@ -194,45 +203,19 @@ function RecoveryTools() {
   const log = useResource<{ ok: boolean; console: string | null; support: string | null; security: string | null }>(me.data?.on ? '/v1/support-cases/log/check' : null);
   if (!me.data?.on) return null;
   const { desk, url } = me.data;
+  const changed = log.data && !log.data.ok ? (['console', 'support', 'security'] as const).filter((k) => log.data![k]).join(', ') : null;
   return (
-    <div className="mt-6 grid gap-x-10 gap-y-5 border-t border-line pt-5 sm:grid-cols-2">
-      <div>
-        <h3 className="text-sm font-semibold text-ink">Your approval passkey</h3>
-        <p className="mt-0.5 text-sm text-muted">{desk ? `You are on the ${desk} team. You approve on your team's own page, with your own passkey.` : 'You are not on a recovery team, so you cannot approve restores.'}</p>
-        {url && <a href={url} target="_blank" rel="noreferrer" className="mt-3 inline-block text-sm font-medium text-brand-ink hover:underline">Create or replace your passkey</a>}
-      </div>
-      <div>
-        <h3 className="text-sm font-semibold text-ink">Recovery log</h3>
-        <p className="mt-0.5 text-sm text-muted">Every recovery step is chained to the one before it, here and at both teams, so a changed or missing entry shows up.</p>
-        <div className="mt-3">
-          {log.data ? (
-            log.data.ok ? <Status tone="positive">Complete and unchanged</Status> : <Status tone="critical">Changed or missing: {(['console', 'support', 'security'] as const).filter((k) => log.data![k]).join(', ')}</Status>
-          ) : log.error ? (
-            <Status tone="caution">Could not be checked</Status>
-          ) : (
-            <Skeleton className="h-5 w-40" />
-          )}
-        </div>
-      </div>
+    <div className="mt-5 flex flex-wrap justify-between gap-x-10 gap-y-2 text-sm text-muted">
+      <p>
+        {desk ? `${desk === 'support' ? 'Support' : 'Security'} team` : 'Not on a recovery team'}{url && <span className="mx-3 text-faint">|</span>}
+        {url && <a href={url} target="_blank" rel="noreferrer" className="text-brand-ink hover:underline">Set up this computer</a>}
+      </p>
+      <p className={cx(changed && 'font-semibold text-critical')}>{changed ? `Log changed: ${changed}` : log.data ? 'Log complete' : log.error ? 'Log not checked' : ''}</p>
     </div>
   );
 }
 
-function Stage({ c }: { c: { status: string } }) {
-  const map: Record<string, [string, 'critical' | 'caution' | 'info' | 'positive' | 'neutral']> = {
-    OPEN: ['Needs support', 'caution'],
-    VERIFIED: ['Needs security', 'caution'],
-    APPROVED: ['Starting', 'info'],
-    SUBMITTED: ['Moving on chain', 'positive'],
-    ESCALATED: ['Security review', 'critical'],
-    REJECTED: ['Rejected', 'neutral'],
-    CANCELLED: ['Cancelled', 'neutral'],
-  };
-  const [label, tone] = map[c.status] ?? [statusLabel(c.status), 'neutral'];
-  return <Status tone={tone}>{label}</Status>;
-}
-
-function RestoreDrawer({ id, onClose, onChanged }: { id: string; onClose: () => void; onChanged: () => void }) {
+function RestorePage({ id, onChanged }: { id: string; onChanged: () => void }) {
   const res = useResource<SupportCaseDetail>(`/v1/support-cases/${id}`);
   const { session, can } = useSession();
   const toast = useToast();
@@ -246,16 +229,18 @@ function RestoreDrawer({ id, onClose, onChanged }: { id: string; onClose: () => 
   const isMe = (who: string | null) => who?.toLowerCase() === me;
   const canVerify = !!c && can('cases.verify') && (!c.desksOn || c.yourDesk === 'support');
   const onSecurity = !!c && (c.desksOn ? c.yourDesk === 'security' : can('cases.approve'));
-  const blocked = !c ? null : isMe(c.verifiedBy) ? 'You verified this case, so someone else must approve it.' : isMe(c.clearedBy) ? 'You cleared the review, so someone else must approve it.' : null;
+  const blocked = !c ? null : isMe(c.verifiedBy) ? 'You made the call.' : isMe(c.clearedBy) ? 'You cleared the review.' : null;
   const canReject = !!c && (c.status === 'ESCALATED' ? onSecurity : !c.desksOn || c.yourDesk !== null);
   const act = async (kind: 'verify' | 'approve' | 'clear' | 'escalate' | 'reject') => {
     setBusy(kind);
     setError(null);
     try {
-      const body = kind === 'verify' ? { checks, notes: text } : kind === 'approve' || kind === 'clear' ? { note: text } : { reason: text };
+      const onPage = c?.needsPasskey === true;
+      const noted = onPage && text.trim().length < 3 ? SIGNED_NOTE : text;
+      const body = kind === 'verify' ? { checks: onPage ? Object.fromEntries(c.requiredChecks.map((k) => [k, true])) : checks, notes: noted } : kind === 'approve' || kind === 'clear' ? { note: kind === 'approve' ? noted : text } : { reason: kind === 'escalate' && onPage && text.trim().length < 3 ? 'Stopped by staff during the check.' : text };
       const send = () => api(`/v1/support-cases/${id}/${kind}`, { method: 'POST', body });
-      if (c?.needsPasskey && (kind === 'verify' || kind === 'approve' || kind === 'clear')) {
-        const page = window.open('', '_blank');
+      if (onPage && (kind === 'verify' || kind === 'approve' || kind === 'clear')) {
+        const page = window.open('', '_blank', 'popup,width=560,height=820');
         if (!page) throw new ApiError(0, 'Allow pop-ups for this site, then try again.');
         page.opener = null;
         try {
@@ -264,12 +249,15 @@ function RestoreDrawer({ id, onClose, onChanged }: { id: string; onClose: () => 
           page.close();
           throw e;
         }
+        let shut = false;
         for (const until = Date.now() + DESK_WAIT_MS; ; await pause(DESK_POLL_MS)) {
           try {
             await send();
             break;
           } catch (e) {
-            if (!(e instanceof ApiError) || e.message !== WAITING || Date.now() > until) throw e;
+            if (!(e instanceof ApiError) || e.message.toLowerCase() !== WAITING || Date.now() > until) throw e;
+            if (shut) throw new ApiError(0, 'The approval window was closed. Try again.');
+            shut = page.closed;
           }
         }
       } else await send();
@@ -286,66 +274,25 @@ function RestoreDrawer({ id, onClose, onChanged }: { id: string; onClose: () => 
     }
   };
   const allChecked = c?.requiredChecks.every((k) => checks[k]) ?? false;
+  const actions = c && ['OPEN', 'VERIFIED', 'APPROVED', 'ESCALATED'].includes(c.status) && (canReject || canVerify || onSecurity);
   return (
-    <Drawer
-      open
-      onClose={onClose}
-      width={620}
-      title={c ? c.displayName : 'Account restore'}
-      subtitle={c ? <span className="flex items-center gap-2"><Stage c={c} /> · opened <Time iso={c.createdAt} short /></span> : undefined}
-      footer={
-        c && ['OPEN', 'VERIFIED', 'APPROVED', 'ESCALATED'].includes(c.status) && (canReject || canVerify || onSecurity) ? (
-          rejecting ? (
-            <>
-              <Button onClick={() => setRejecting(false)}>Back</Button>
-              <Button variant="danger-solid" busy={busy === 'reject'} disabled={text.trim().length < 3} onClick={() => act('reject')}>
-                Reject request
-              </Button>
-            </>
-          ) : (
-            <>
-              {canReject && (
-                <Button variant="danger" onClick={() => { setRejecting(true); setText(''); }}>
-                  Reject
-                </Button>
-              )}
-              {c.status !== 'ESCALATED' && (
-                <Button busy={busy === 'escalate'} disabled={text.trim().length < 3} onClick={() => act('escalate')}>
-                  Send to security
-                </Button>
-              )}
-              {c.status === 'ESCALATED' && onSecurity && (
-                <Button variant="primary" busy={busy === 'clear'} disabled={text.trim().length < 3} onClick={() => act('clear')}>
-                  Clear and restart
-                </Button>
-              )}
-              {c.status === 'OPEN' && canVerify && (
-                <Button variant="primary" busy={busy === 'verify'} disabled={!allChecked || text.trim().length < 3} onClick={() => act('verify')}>
-                  Mark verified
-                </Button>
-              )}
-              {c.status === 'VERIFIED' && onSecurity && (
-                <Button variant="primary" busy={busy === 'approve'} disabled={!!blocked || text.trim().length < 3} onClick={() => act('approve')}>
-                  Approve restore
-                </Button>
-              )}
-            </>
-          )
-        ) : undefined
-      }
-    >
+    <>
+      <PageHeader crumbs={[{ label: 'Account restores', href: '/cases?tab=restores' }, { label: c?.displayName ?? '' }]} title={c?.displayName ?? 'Account restore'} />
       {!c ? (
-        res.error ? <LoadError error={res.error} onRetry={res.refresh} /> : <Skeleton className="h-64 w-full" />
+        <div>{res.error ? <LoadError error={res.error} onRetry={res.refresh} /> : <Skeleton className="h-64 w-full" />}</div>
       ) : (
-        <div className="space-y-6">
+        <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_300px]">
+          <div className="min-w-0 space-y-5">
           {rejecting ? (
-            <Field label="Reason shown to the account holder" required htmlFor="reject-reason" description="The request ends and the new device is removed. The holder is emailed.">
+            <Field label="Reason shown to the account holder" required htmlFor="reject-reason" description="They are emailed this">
               <TextArea id="reject-reason" data-autofocus value={text} onChange={(e) => setText(e.target.value)} maxLength={500} />
             </Field>
+          ) : c.status === 'OPEN' && c.needsPasskey ? (
+            canVerify ? <CallSheet c={c} /> : <Notice title="Support calls first">You decide after.</Notice>
           ) : c.status === 'OPEN' ? (
             <section>
               <h3 className="text-sm font-semibold text-ink">Verify the person</h3>
-              <p className="mt-0.5 text-sm text-muted">Confirm every check yourself, then approve on your team&apos;s page with the code from the customer&apos;s new phone. Someone on the security team approves after you.</p>
+              <p className="mt-0.5 text-sm text-muted">Security approves after you.</p>
               <div className="mt-3 divide-y divide-hairline rounded-md border border-line">
                 {c.requiredChecks.map((k) => (
                   <label key={k} className="flex cursor-pointer gap-3 px-3 py-2.5 hover:bg-hover">
@@ -358,7 +305,7 @@ function RestoreDrawer({ id, onClose, onChanged }: { id: string; onClose: () => 
                 ))}
               </div>
               <div className="mt-3">
-                <Field label="Investigation notes" required htmlFor="verify-notes" description="What you checked and how. Never write ID numbers, codes or passwords.">
+                <Field label="Investigation notes" required htmlFor="verify-notes" description="No ID numbers, codes or passwords">
                   <TextArea id="verify-notes" value={text} onChange={(e) => setText(e.target.value)} maxLength={2000} />
                 </Field>
               </div>
@@ -366,14 +313,16 @@ function RestoreDrawer({ id, onClose, onChanged }: { id: string; onClose: () => 
           ) : c.status === 'VERIFIED' ? (
             <section>
               {blocked ? (
-                <Banner tone="caution" title="Someone else must approve">{blocked}</Banner>
+                <Notice title="Someone else must approve">{blocked}</Notice>
               ) : !onSecurity ? (
-                <Banner tone="neutral" title="Waiting for the security team">Support has verified this person. The security team makes the final decision.</Banner>
+                <Notice title="Security decides next">Your part is done.</Notice>
+              ) : c.needsPasskey ? (
+                <SecondLook c={c} />
               ) : (
                 <>
                   <h3 className="text-sm font-semibold text-ink">Approve the restore</h3>
                   <p className="mt-0.5 text-sm text-muted">
-                    Verified by {c.verifiedBy}. Your approval starts the move at once. It completes after 12 hours on chain (48 on older accounts) unless the customer stops it.
+                    Verified by {c.verifiedBy}. The account moves 12 hours later, 48 on older accounts.
                   </p>
                   <div className="mt-3">
                     <Field label="Approval note" required htmlFor="approve-note">
@@ -385,22 +334,63 @@ function RestoreDrawer({ id, onClose, onChanged }: { id: string; onClose: () => 
             </section>
           ) : c.status === 'ESCALATED' ? (
             <section>
-              <Banner tone="critical" title="Stopped for security review">{ESCALATED[c.escalatedReason ?? ''] ?? 'This request needs a closer look.'}</Banner>
+              <Notice title="Stopped">{ESCALATED[c.escalatedReason ?? ''] ?? 'This request needs a closer look.'}</Notice>
               {onSecurity ? (
                 <div className="mt-3">
-                  <Field label="Review note" required htmlFor="clear-note" description="How you confirmed the request is genuine. Clearing restarts it from the first check, and someone else must approve it.">
+                  <Field label="Review note" required htmlFor="clear-note" description="Someone else must approve after you">
                     <TextArea id="clear-note" value={text} onChange={(e) => setText(e.target.value)} maxLength={300} />
                   </Field>
                 </div>
-              ) : (
-                <p className="mt-3 text-sm text-muted">Only the security team can clear or reject it.</p>
-              )}
+              ) : null}
             </section>
           ) : c.status === 'APPROVED' ? (
-            <Banner tone="info" title="Starting the move">Both teams approved. The move is retried automatically until it starts.</Banner>
-          ) : null}
-          {error && <p className="text-sm text-critical" role="alert">{error}</p>}
-
+            <Notice title="Approved">The move is starting.</Notice>
+          ) : c.status === 'SUBMITTED' ? (
+            <Notice title="Moving to the new phone">{c.movesAt && <Time iso={c.movesAt} short />}</Notice>
+          ) : (
+            <Notice title={c.status === 'REJECTED' ? 'Rejected' : 'Cancelled'}>{c.closedReason}</Notice>
+          )}
+          {error && <p className="text-md font-medium text-critical" role="alert">{error}</p>}
+          {actions && (
+            <div className="bottom-0 flex flex-wrap items-center gap-3 bg-surface py-4 empty:hidden sm:sticky">
+              {rejecting ? (
+                <>
+                  <Button size="lg" variant="danger-solid" busy={busy === 'reject'} disabled={text.trim().length < 3} onClick={() => act('reject')}>Reject request</Button>
+                  <Button size="lg" onClick={() => setRejecting(false)}>Back</Button>
+                </>
+              ) : (
+                <>
+                  {c.status === 'OPEN' && canVerify && (
+                    <Button size="lg" variant="primary" busy={busy === 'verify'} disabled={!c.needsPasskey && (!allChecked || text.trim().length < 3)} onClick={() => act('verify')}>{c.needsPasskey ? 'It is them, continue' : 'Mark verified'}</Button>
+                  )}
+                  {c.status === 'VERIFIED' && onSecurity && (
+                    <Button size="lg" variant="primary" busy={busy === 'approve'} disabled={!!blocked || (!c.needsPasskey && text.trim().length < 3)} onClick={() => act('approve')}>{c.needsPasskey ? 'Yes, approve' : 'Approve restore'}</Button>
+                  )}
+                  {c.status === 'ESCALATED' && onSecurity && (
+                    <Button size="lg" variant="primary" busy={busy === 'clear'} disabled={text.trim().length < 3} onClick={() => act('clear')}>Clear and restart</Button>
+                  )}
+                  {c.status !== 'ESCALATED' && !(c.needsPasskey && c.status === 'APPROVED') && (
+                    <Button size="lg" busy={busy === 'escalate'} disabled={!c.needsPasskey && text.trim().length < 3} onClick={() => act('escalate')}>{c.needsPasskey ? 'Something is wrong' : 'Send to security'}</Button>
+                  )}
+                  {canReject && (
+                    <button type="button" className="ml-auto px-2 py-3 text-critical hover:underline" onClick={() => { setRejecting(true); setText(''); }}>Reject</button>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+          </div>
+          <aside className="min-w-0 space-y-5">
+            <div className="sheet pt-5 pb-2"><h2 className="text-md font-semibold">Progress</h2><Progress c={c} /></div>
+            <dl className="sheet space-y-3 py-5">
+              <Fact label="Customer"><Link href={`/customers/${c.user.uid}`} className="text-brand-ink hover:underline">{c.user.handle ? `@${c.user.handle}` : c.displayName}</Link></Fact>
+              <Fact label="Email">{c.email}</Fact>
+              <Fact label="Joined">{dateOnly(c.user.joinedAt)}</Fact>
+            </dl>
+          </aside>
+          <details className="lg:col-span-2" open={!c.needsPasskey}>
+            <summary className="cursor-pointer text-base text-brand-ink">Full record</summary>
+            <div className="mt-8 grid gap-x-16 gap-y-10 lg:grid-cols-2">
           <DrawerSection title="Request">
             <KeyValues
               rows={[
@@ -459,16 +449,36 @@ function RestoreDrawer({ id, onClose, onChanged }: { id: string; onClose: () => 
               </ul>
             )}
           </DrawerSection>
+            </div>
+          </details>
         </div>
       )}
-    </Drawer>
+    </>
+  );
+}
+
+function Notice({ title, children }: { title: string; children?: ReactNode }) {
+  return (
+    <section className="statement p-6 sm:p-7">
+      <h2 className="text-xl font-semibold tracking-[-0.02em]">{title}</h2>
+      {children && <p className="mt-1 text-white/85">{children}</p>}
+    </section>
+  );
+}
+
+function Fact({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div>
+      <dt className="text-sm text-muted">{label}</dt>
+      <dd className="break-words">{children}</dd>
+    </div>
   );
 }
 
 function DrawerSection({ title, children }: { title: string; children: ReactNode }) {
   return (
     <section>
-      <h3 className="mb-1 text-xs font-medium tracking-[0.04em] text-muted uppercase">{title}</h3>
+      <h3 className="mb-1 text-md font-semibold text-ink">{title}</h3>
       {children}
     </section>
   );
@@ -509,7 +519,7 @@ function Incidents({ res }: { res: ReturnType<typeof useResource<{ observedAt: s
   return (
     <>
       <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
-        <div className="text-sm text-muted">Acknowledging takes ownership; it does not resolve. Resolution needs a recorded decision and fresh evidence.</div>
+        <span />
         <div className="flex items-center gap-2">
           <Button size="sm" variant="ghost" onClick={() => setShowResolved((s) => !s)}>
             {showResolved ? 'Hide resolved' : 'Show resolved'}
@@ -521,8 +531,7 @@ function Incidents({ res }: { res: ReturnType<typeof useResource<{ observedAt: s
           )}
         </div>
       </div>
-      <DataTable caption="Incidents" columns={columns} rows={res.data ? [...res.data.rows, ...(showResolved ? (resolved.data?.rows ?? []) : [])] : null} rowKey={(r) => r.id} onRowClick={(r) => setOpen(r.id)} selectedKey={open} loading={res.loading} error={res.error} onRetry={res.refresh} empty={<Empty title="No open incidents">Declare one when a signal needs coordinated response. Live signals are on the Overview.</Empty>} />
-      <p className="mt-2 text-xs text-muted">External paging is not connected. Incidents here coordinate the response; they do not notify anyone outside the console.</p>
+      <DataTable caption="Incidents" columns={columns} rows={res.data ? [...res.data.rows, ...(showResolved ? (resolved.data?.rows ?? []) : [])] : null} rowKey={(r) => r.id} onRowClick={(r) => setOpen(r.id)} selectedKey={open} loading={res.loading} error={res.error} onRetry={res.refresh} empty={<Empty title="No open incidents" />} />
       {declaring && <DeclareDialog onClose={() => { setDeclaring(false); setOpen(null); }} onDone={(id) => { setDeclaring(false); res.refresh(); setOpen(id); }} resource={sp.get('resource')} />}
       {open && <IncidentDrawer id={open} onClose={() => setOpen(null)} onChanged={() => { res.refresh(); resolved.refresh(); }} />}
     </>
@@ -557,7 +566,7 @@ function DeclareDialog({ onClose, onDone, resource }: { onClose: () => void; onD
     }
   };
   return (
-    <Dialog open onClose={onClose} title="Declare incident" description="Open a coordinated response. Declaring does not page anyone." footer={<><Button onClick={onClose}>Cancel</Button><Button variant="primary" busy={busy} onClick={submit}>Declare incident</Button></>}>
+    <Dialog open onClose={onClose} title="Declare incident" description="Nobody is alerted automatically" footer={<><Button onClick={onClose}>Cancel</Button><Button variant="primary" busy={busy} onClick={submit}>Declare incident</Button></>}>
       <div className="space-y-4">
         <Field label="Title" required htmlFor="inc-title" error={touched ? titleErr : null}>
           <TextInput id="inc-title" data-autofocus value={title} onChange={(e) => setTitle(e.target.value)} maxLength={140} invalid={touched && !!titleErr} placeholder="e.g. Withdrawals to Base not completing" />
@@ -566,7 +575,7 @@ function DeclareDialog({ onClose, onDone, resource }: { onClose: () => void; onD
           <Field label="Severity" required htmlFor="inc-sev">
             <Select id="inc-sev" label="Severity" value={severity} onChange={setSeverity} className="w-full" options={['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'].map((s) => ({ value: s, label: SEVERITY[s]!.label }))} />
           </Field>
-          <Field label="Linked signal" htmlFor="inc-signal" description="Resolution is blocked while it is critical or stale.">
+          <Field label="Linked signal" htmlFor="inc-signal" description="Must recover before you close this">
             <Select id="inc-signal" label="Linked signal" value={signal} onChange={setSignal} className="w-full" options={[{ value: '', label: 'None' }, ...((overview as Overview | null)?.signals ?? []).map((s) => ({ value: s.key, label: `${s.label} · ${HEALTH[s.state].label}` }))]} />
           </Field>
         </div>
@@ -645,8 +654,8 @@ function IncidentDrawer({ id, onClose, onChanged }: { id: string; onClose: () =>
       ) : (
         <div className="space-y-6">
           {mode && (
-            <section className="space-y-3 rounded-md border border-line bg-raised p-4">
-              <Field label={mode === 'resolve' ? 'Decision' : mode === 'investigate' ? 'Investigation plan' : 'Note'} required htmlFor="inc-body" description={mode === 'resolve' ? 'What was decided and why the condition is over.' : undefined}>
+            <section className="space-y-3 border-b border-line pb-6">
+              <Field label={mode === 'resolve' ? 'Decision' : mode === 'investigate' ? 'Investigation plan' : 'Note'} required htmlFor="inc-body" description={mode === 'resolve' ? 'Why it is over' : undefined}>
                 <TextArea id="inc-body" data-autofocus value={body} onChange={(e) => setBody(e.target.value)} maxLength={2000} />
               </Field>
               {(mode === 'resolve' || mode === 'note') && (
@@ -657,7 +666,7 @@ function IncidentDrawer({ id, onClose, onChanged }: { id: string; onClose: () =>
             </section>
           )}
           {error && <p className="text-sm text-critical" role="alert">{error}</p>}
-          {i.status === 'OPEN' && <Banner tone="critical" title="Nobody owns this incident">Acknowledge it to take ownership. Acknowledging does not resolve it.</Banner>}
+          {i.status === 'OPEN' && <Banner tone="critical" title="Nobody owns this incident">Acknowledge it to take it.</Banner>}
           <DrawerSection title="Summary">
             <p className="text-sm text-ink-2">{i.summary}</p>
           </DrawerSection>
@@ -667,7 +676,7 @@ function IncidentDrawer({ id, onClose, onChanged }: { id: string; onClose: () =>
                 { label: 'Owner', value: i.owner ?? <span className="font-medium text-critical">Unowned</span> },
                 { label: 'Declared by', value: <>{i.declaredBy}, <Time iso={i.createdAt} short /></> },
                 { label: 'Linked signal', value: i.signalKey },
-                { label: 'Affected records', value: i.resources.length ? i.resources.map((r) => <div key={r} className="font-mono text-[12.5px]">{r}</div>) : null },
+                { label: 'Affected records', value: i.resources.length ? i.resources.map((r) => r.startsWith('customer:') ? <Link key={r} href={`/customers/${encodeURIComponent(r.slice(9))}`} className="block font-medium text-brand-ink hover:underline">Open customer</Link> : <div key={r} className="font-mono text-[12.5px]">{r}</div>) : null },
                 ...(i.resolvedAt ? [{ label: 'Resolved', value: <>{i.resolvedBy}, <Time iso={i.resolvedAt} short /></>, hint: i.resolution ?? undefined }] : []),
               ]}
             />

@@ -1,9 +1,10 @@
 import type Redis from 'ioredis';
 import type { Pool, PoolClient } from 'pg';
+import { cloudCaller } from '@obiba/near';
 import { GoogleAuth } from 'google-auth-library';
 import { withTx } from '@obiba/db';
 import {
-  DESKS, SUPPORT_CHECKS, SUPPORT_CREDENTIAL_QUIET_DAYS, SUPPORT_OPEN_STATES, passkeyFromCose, publishUserEvents, supportChecksPassed, supportStaffLate, supportTargetAt,
+  DESKS, recoveryExpiryNs, SUPPORT_CHECKS, SUPPORT_CREDENTIAL_QUIET_DAYS, SUPPORT_OPEN_STATES, passkeyFromCose, publishUserEvents, supportChecksPassed, supportStaffLate, supportTargetAt,
   type Desk, type EscalationReason, type RecoveryStaff, type SignedDecision,
 } from '@obiba/domain';
 import { AdminError } from './admin';
@@ -39,9 +40,13 @@ export class HttpSupportGuardian implements SupportGuardian {
     return this.ask('support-recovery-cancel', recoveryId);
   }
 
-  private async ask(path: string, recoveryId: string): Promise<SupportGuardianResponse> {
-    const client = await this.auth.getIdTokenClient(this.audience);
-    const res = await client.request<SupportGuardianResponse>({ url: `${this.url}/v1/${path}`, method: 'POST', data: { recovery_id: recoveryId }, timeout: 10_000 });
+  securityAction(actionId: string) {
+    return this.ask('security-action', actionId, 'action_id');
+  }
+
+  private async ask(path: string, id: string, field = 'recovery_id'): Promise<SupportGuardianResponse> {
+    const client = await cloudCaller(this.auth, this.audience);
+    const res = await client.request<SupportGuardianResponse>({ url: `${this.url}/v1/${path}`, method: 'POST', data: { [field]: id }, timeout: 10_000 });
     return res.data;
   }
 }
@@ -60,11 +65,15 @@ export class DevSupportGuardian implements SupportGuardian {
     return this.ask('support-recovery-cancel', recoveryId);
   }
 
-  private async ask(path: string, recoveryId: string): Promise<SupportGuardianResponse> {
+  securityAction(actionId: string) {
+    return this.ask('security-action', actionId, 'action_id');
+  }
+
+  private async ask(path: string, id: string, field = 'recovery_id'): Promise<SupportGuardianResponse> {
     const res = await fetch(`${this.url}/v1/${path}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${this.token}` },
-      body: JSON.stringify({ recovery_id: recoveryId }),
+      body: JSON.stringify({ [field]: id }),
       signal: AbortSignal.timeout(10_000),
       redirect: 'error',
     });
@@ -99,6 +108,8 @@ interface CaseRow {
   display_name: string;
   email: string;
   phone_e164: string;
+  new_phone_e164: string | null;
+  moves_at: Date | null;
   account_status: string;
   contract_version: number;
   new_passkey: string | null;
@@ -110,7 +121,7 @@ interface CaseRow {
 }
 
 const CASE_SELECT = `select s.id, s.uid, s.account_id, s.new_public_key, s.status, s.checks, s.notes, s.verified_by, s.verified_at, s.approved_by, s.approved_at,
-       s.closed_by, s.closed_reason, s.recovery_id, s.created_at, u.display_name, u.email, u.phone_e164, a.status as account_status, a.contract_version,
+       s.closed_by, s.closed_reason, s.recovery_id, s.created_at, s.new_phone_e164, (select m.executable_at from ops.recoveries m where m.id = s.recovery_id) as moves_at, u.display_name, u.email, u.phone_e164, a.status as account_status, a.contract_version,
        array(select v.desk from ops.recovery_approvals v where v.case_id = s.id and v.superseded_at is null order by v.created_at) as approvals, p.public_key as new_passkey,
        s.told_at, s.escalated_at, s.escalated_reason, s.cleared_by
   from ops.support_cases s join identity.users u on u.uid = s.uid join chain.accounts a on a.account_id = s.account_id
@@ -130,6 +141,8 @@ function summary(r: CaseRow, now: number) {
     displayName: r.display_name,
     email: r.email,
     phone: r.phone_e164,
+    newPhone: r.new_phone_e164,
+    movesAt: r.moves_at?.toISOString() ?? null,
     accountId: r.account_id,
     createdAt: r.created_at.toISOString(),
     dueAt: supportTargetAt(r.created_at).toISOString(),
@@ -211,6 +224,12 @@ export class SupportService {
     if (!desk || row.contract_version !== 2) throw new AdminError(409, `case is ${row.status.toLowerCase()}`);
     this.onDesk(actor, desk);
     if (row.status === 'VERIFIED') await this.passOn(id);
+    if (row.status === 'OPEN' && !row.told_at) {
+      await this.tell();
+      const now = await this.read(id);
+      if (now.status !== 'OPEN') throw new AdminError(409, `case is ${now.status.toLowerCase()}`);
+      if (!now.told_at) throw new AdminError(503, 'the customer has not been told yet; try again in a minute');
+    }
     return { url: `${team.desks[desk].url}/staff#${id}` };
   }
 
@@ -609,11 +628,12 @@ export class SupportService {
       const row = await this.lock(c, id);
       if (row.status !== 'APPROVED' || row.recovery_id) return null;
       if (row.contract_version === 2 && !DESKS.every((d) => row.approvals.includes(d))) return null;
+      const issued = (await c.query<{ at: string }>("select decision->'decision'->>'issuedAt' as at from ops.recovery_approvals where case_id = $1 and desk = 'support' and superseded_at is null", [id])).rows[0]?.at;
       const busy = await c.query('select 1 from ops.recoveries where uid = $1 and status = any($2)', [row.uid, ACTIVE_RECOVERY]);
       if (busy.rowCount) return null;
       const r = await c.query<{ id: string }>(
-        "insert into ops.recoveries(uid, account_id, new_public_key, status, method, support_case_id) values ($1, $2, $3, 'REQUESTED', 'SUPPORT', $4) returning id",
-        [row.uid, row.account_id, row.new_public_key, id],
+        `insert into ops.recoveries(uid, account_id, new_public_key, status, method, support_case_id, approval_expires_ns) values ($1, $2, $3, 'REQUESTED', 'SUPPORT', $4, $5) returning id`,
+        [row.uid, row.account_id, row.new_public_key, id, issued ? recoveryExpiryNs(Number(issued)) : null],
       );
       await c.query('update ops.support_cases set recovery_id = $2, updated_at = now() where id = $1', [id, r.rows[0]!.id]);
       return { recoveryId: r.rows[0]!.id, uid: row.uid };
@@ -640,7 +660,7 @@ export class SupportService {
       await this.audit(c, 'system', 'support_case.guardian', id, { recovery_id: created.recoveryId });
     });
     if (reason?.includes('credentials_unchanged')) await this.escalate(id, 'credentials_changed');
-    else if (reason?.includes('desks_signed')) await this.escalate(id, 'account_changed');
+    else if (reason?.includes('desks_signed') || reason?.includes('approval_in_time')) await this.escalate(id, 'account_changed');
     return reason === null;
   }
 }

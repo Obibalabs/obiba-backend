@@ -10,6 +10,7 @@ export interface ReceiptOutcome {
 
 export interface BlockOutcomes {
   height: bigint;
+  at?: Date | null;
   outcomes: ReceiptOutcome[];
 }
 
@@ -79,8 +80,13 @@ interface NeardataReo {
   tx_hash?: string | null;
 }
 
+function blockTime(nanos: unknown): Date | null {
+  if (typeof nanos !== 'string' || !/^\d{16,20}$/.test(nanos)) return null;
+  return new Date(Number(BigInt(nanos) / 1_000_000n));
+}
+
 export function parseNeardataBlock(raw: unknown): BlockOutcomes {
-  const d = raw as { block?: { header?: { height?: number } }; shards?: Array<{ receipt_execution_outcomes?: NeardataReo[] }> };
+  const d = raw as { block?: { header?: { height?: number; timestamp_nanosec?: string } }; shards?: Array<{ receipt_execution_outcomes?: NeardataReo[] }> };
   const height = d.block?.header?.height;
   if (typeof height !== 'number' || !Number.isSafeInteger(height) || !Array.isArray(d.shards)) throw new Error('invalid neardata block');
   const outcomes: ReceiptOutcome[] = [];
@@ -98,7 +104,7 @@ export function parseNeardataBlock(raw: unknown): BlockOutcomes {
       });
     }
   }
-  return { height: BigInt(height), outcomes };
+  return { height: BigInt(height), at: blockTime(d.block?.header?.timestamp_nanosec), outcomes };
 }
 
 export class RpcBlockSource implements BlockSource {
@@ -109,7 +115,7 @@ export class RpcBlockSource implements BlockSource {
   }
 
   async block(height: bigint): Promise<BlockOutcomes | null> {
-    let block: { chunks: Array<{ chunk_hash: string; height_included: number }> };
+    let block: { header?: { timestamp_nanosec?: string }; chunks: Array<{ chunk_hash: string; height_included: number }> };
     try {
       block = await this.rpc.call('block', { block_id: Number(height) });
     } catch (err) {
@@ -127,7 +133,7 @@ export class RpcBlockSource implements BlockSource {
         }
       }
     }
-    return { height, outcomes };
+    return { height, at: blockTime(block.header?.timestamp_nanosec), outcomes };
   }
 }
 

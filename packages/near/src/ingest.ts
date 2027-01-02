@@ -33,6 +33,7 @@ const OBIBA_EVENTS = new Set([
   'recovery_completed',
   'frozen',
   'guardian_change_proposed',
+  'upgrade_scheduled',
   'token_enabled',
   'paused',
 ]);
